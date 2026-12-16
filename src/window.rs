@@ -18,15 +18,38 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+/// The window's class, for a window manager to match it by (RAL-211): on X11 and XWayland its
+/// `WM_CLASS` is `local.rally.view`, `Local.rally.view`, which KWin gives as the resource class
+/// `local.rally.view`. Like the macOS bundle's `local.rally.cli`, it names no person or place.
+pub const WINDOW_CLASS: &str = "local.rally.view";
+
 /// Where the window's size and position are kept, beside the pairing.
 pub const STATE_FILE: &str = "view-window.json";
 /// The webview's own data (its cookies and cache), beside the pairing.
 pub const DATA_DIR: &str = "view-window";
 /// The window process's output, beside the pairing.
 pub const LOG_FILE: &str = "view-window.log";
-/// Where an open window listens, beside the pairing, so a second `rally view --window` steers it
-/// instead of opening another.
+/// Where an open window listens, so a second `rally view --window` steers it instead of opening
+/// another: `view-window.sock` beside the pairing when there's no `XDG_RUNTIME_DIR`.
 pub const SOCKET_FILE: &str = "view-window.sock";
+
+/// Where the window for the pairing at `config` listens (RAL-211). Under the session's own
+/// `runtime` directory (`$XDG_RUNTIME_DIR/rally/`, made 0700) when there is one, so another session,
+/// such as a nested desktop with a runtime directory of its own, can't reach a window it didn't
+/// open; named for the pairing, so two pairings' windows on one desktop stay apart. Without one,
+/// `view-window.sock` beside the pairing, as before.
+pub fn socket_for(config: &Path, runtime: Option<&Path>) -> PathBuf {
+    use sha2::{Digest, Sha256};
+    match runtime.filter(|dir| dir.is_absolute()) {
+        Some(dir) => {
+            let pairing = std::path::absolute(config).unwrap_or_else(|_| config.to_owned());
+            let id = hex::encode(Sha256::digest(pairing.as_os_str().as_encoded_bytes()));
+            dir.join("rally")
+                .join(format!("view-window-{}.sock", &id[..16]))
+        }
+        None => config.with_file_name(SOCKET_FILE),
+    }
+}
 
 /// Whether `route` is one the window may be sent to with `--at`: a viewer route such as
 /// `inbox/5846`, `team/deft-pelican` or `story/YGG-43`, of letters, digits and `/._-` only, so it
@@ -179,7 +202,12 @@ impl Files {
             state: config.with_file_name(STATE_FILE),
             data: config.with_file_name(DATA_DIR),
             log: config.with_file_name(LOG_FILE),
-            socket: config.with_file_name(SOCKET_FILE),
+            socket: socket_for(
+                config,
+                std::env::var_os("XDG_RUNTIME_DIR")
+                    .map(PathBuf::from)
+                    .as_deref(),
+            ),
         }
     }
 }
@@ -319,6 +347,17 @@ mod gui {
         if UnixStream::connect(socket).is_ok() {
             return Err("a viewer window is already open".into());
         }
+        if let Some(dir) = socket.parent()
+            && dir.file_name().is_some_and(|name| name == "rally")
+            && !dir.exists()
+        {
+            // Our own directory under the runtime one: only this account may use it.
+            std::fs::create_dir_all(dir)
+                .and_then(|()| {
+                    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+                })
+                .map_err(|e| format!("can't make {}: {e}", dir.display()))?;
+        }
         let _ = std::fs::remove_file(socket);
         let listener = UnixListener::bind(socket)
             .map_err(|e| format!("can't listen at {}: {e}", socket.display()))?;
@@ -346,6 +385,10 @@ mod gui {
 
     pub fn run(url: &str, route: Option<String>, files: &Files) -> Result<(), String> {
         let geometry = Geometry::load(&files.state);
+        // GTK takes the window's class from the program's name, which is otherwise `rally`, as for
+        // every other rally command.
+        #[cfg(target_os = "linux")]
+        glib::set_prgname(Some(WINDOW_CLASS));
         // tao panics when there's no desktop to open on (no display, or GTK can't start), so that's
         // caught and said in one line, without the panic's own message.
         let quiet = std::panic::take_hook();
@@ -597,6 +640,41 @@ mod tests {
         assert_eq!(read_message("show inbox/1\";alert(1)"), None);
         assert_eq!(read_message("open http://x/"), None);
         assert_eq!(read_message(""), None);
+    }
+
+    #[test]
+    fn the_socket_is_the_sessions_own_and_the_pairings() {
+        let config = Path::new("/home/x/.config/rally/client.json");
+        let runtime = Path::new("/run/user/1000");
+        let here = socket_for(config, Some(runtime));
+        assert_eq!(here.parent().unwrap(), runtime.join("rally"));
+        let name = here.file_name().unwrap().to_str().unwrap();
+        assert!(
+            name.starts_with("view-window-") && name.ends_with(".sock") && name.len() == 33,
+            "{name}"
+        );
+        assert_eq!(
+            socket_for(config, Some(runtime)),
+            here,
+            "the same each time"
+        );
+        let nested = socket_for(config, Some(Path::new("/tmp/nested-run")));
+        assert_ne!(
+            nested, here,
+            "another session's runtime directory is another socket"
+        );
+        let other = socket_for(Path::new("/scratch/client.json"), Some(runtime));
+        assert_ne!(other, here, "another pairing is another window");
+        assert_eq!(
+            socket_for(config, None),
+            config.with_file_name(SOCKET_FILE),
+            "no runtime directory: beside the pairing"
+        );
+        assert_eq!(
+            socket_for(config, Some(Path::new("relative"))),
+            config.with_file_name(SOCKET_FILE),
+            "a relative one isn't trusted"
+        );
     }
 
     #[test]

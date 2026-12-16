@@ -32,6 +32,10 @@ ureq = { version = "3.5.1", default-features = false, features = ["rustls"] }
 uuid = "1.29.0"
 wry = { version = "0.58.2", optional = true }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# The window's program name, which GTK makes its X11 window class (RAL-211). The version wry's GTK uses.
+glib = { version = "0.22", optional = true }
+
 [dev-dependencies]
 tempfile = "3.27.0"
 
@@ -39,4 +43,4 @@ tempfile = "3.27.0"
 # `rally view --window` (RAL-208): the viewer in a window of its own, a system webview
 # (WebKitGTK on Linux, WKWebView on macOS). `--no-default-features` builds without it.
 default = ["window"]
-window = ["dep:wry", "dep:tao"]
+window = ["dep:wry", "dep:tao", "dep:glib"]

@@ -3796,6 +3796,7 @@ dependencies = [
  "axum-server",
  "clap",
  "getrandom 0.4.3",
+ "glib",
  "hex",
  "hyper-util",
  "marshal-entities",
