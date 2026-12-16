@@ -1591,3 +1591,14 @@ principles named were durable, accurate and reactive. Found in rally 0x7 by plus
   the id and nickname of whichever session ran the test. That only ever reached the throwaway daemon, but the
   test depended on who ran it. Done when: the shim gets no inherited `CLAUDE*`, `MARSHAL_*` or `MYKO_*` variable,
   is given a fixed test session id, and the e2e asserts that id.
+- [ ] **RAL-209: `cargo deny` passes again under the new RustSec advisories.** From the watchman (2026-12-16): the
+  advisory database moved, and main's own Cargo.lock failed `cargo deny check` (RAL-207's PR was red on it).
+  Done when: serde_json is past RUSTSEC's three (1.0.157) and url past RUSTSEC-2026-0592 (2.5.9), by update;
+  only an advisory with no reachable fix is ignored, in deny.toml with why it isn't reachable in Rally and a
+  review date (curve25519-dalek's RUSTSEC-2026-0620: its AVX-512 backend is nightly-only in 4.1.3); and
+  `cargo deny check` passes with hosted CI green.
+- [ ] **RAL-210: CI pulls Postgres from the ECR mirror of Docker Hub's library.** From the watchman (2026-12-16):
+  hosted `check` failed before any test on every PR, Docker Hub refusing the runner's anonymous pull of
+  `postgres:16` ("authentication required"). Done when: the workflow's service image is
+  `public.ecr.aws/docker/library/postgres:16` (the same image and tag, no credentials) with a comment saying why,
+  and `check` is green on its own PR.
