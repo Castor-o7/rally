@@ -1625,3 +1625,11 @@ principles named were durable, accurate and reactive. Found in rally 0x7 by plus
   socket is under `$XDG_RUNTIME_DIR/rally/` (0700), named for the pairing, and beside the pairing only without a
   runtime directory; with unit tests of the socket's place and a headless check that another runtime directory
   opens its own window. Nothing else about the window changes.
+- [ ] **RAL-212: A rally has legs, and a story serves one.** From voyage 0xE's "why" (YggdrasilSystem
+  docs/rally-bridge/06-why-and-how-hard.md, 2026-12-16): the cockpit draws each working branch's thread to the leg
+  its story serves, so stories carry a leg. Done when: the operator or the watchman gives the open rally legs (an
+  id and a one-line title) with `open-rally --leg ID=TITLE` or `rally-leg add|remove`, held by the service to
+  those who may open a rally; a team or the watchman says a story's leg with `new-story --leg` or `rally leg
+  <STORY> <ID>` (or `--clear`), only a leg the open rally has; `/v1/rallies` gives the open rally's legs,
+  `/v1/stories` and `rally show` a story's, and `rally brief` each leg's claimed stories and whether nobody is on
+  it; with ledger, CLI and service tests. The service runs it once it's deployed.

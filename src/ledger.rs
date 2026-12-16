@@ -366,6 +366,29 @@ pub enum Change {
         remove: bool,
         note: String,
     },
+    /// Someone adds a leg to the open rally, one of the goals its work serves, or with `remove`
+    /// takes one out (RAL-212). A leg is a short id, such as `2`, and a one-line title, such as
+    /// "Why". Adding an id the rally has already retitles it. Declared; the service takes it only
+    /// from those who may open a rally. The rally's legs change from this record on.
+    RallyLeg {
+        leg: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        title: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        remove: bool,
+        note: String,
+    },
+    /// A team, or the watchman, says which leg of the open rally a story serves (RAL-212), or with
+    /// an empty `leg` that it serves none. Declared: the newest record says. It changes nothing
+    /// else about the story.
+    StoryLeg {
+        story: String,
+        #[serde(default)]
+        leg: String,
+        team: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        note: String,
+    },
     /// The watchman starts gating a batch of commits together, a "train" (RAL-157): the cars, each
     /// a story with the commit its team sent and the sha it was picked as, the base it was built on
     /// (optionally another batch still gating), and the one sha the gate runs on. Declared; the
@@ -574,6 +597,7 @@ impl Change {
             | Self::CloseRally { .. }
             | Self::RallySession { .. }
             | Self::RallyProject { .. }
+            | Self::RallyLeg { .. }
             | Self::Event { .. }
             | Self::BatchStart { .. }
             | Self::BatchEnd { .. }
@@ -597,6 +621,7 @@ impl Change {
             | Self::RequestRead { story, .. }
             | Self::WithdrawRead { story, .. }
             | Self::Assign { story, .. }
+            | Self::StoryLeg { story, .. }
             | Self::Correct { story, .. } => story,
         }
     }
@@ -692,6 +717,9 @@ pub struct Story {
     /// story merges.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub assigned: Option<Assignment>,
+    /// The leg of the open rally it serves (RAL-212), as last declared.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub leg: Option<String>,
     pub history: Vec<HistoryEntry>,
     /// The declared names of everyone who ever claimed or submitted it, compared as
     /// [`same_name`] does, so that checking a verifier doesn't search the whole history.
@@ -1020,6 +1048,22 @@ pub struct Rally {
     /// Projects added to or removed from the rally since it opened, oldest first (RAL-135).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub project_changes: Vec<RallyProjectEntry>,
+    /// Its legs (RAL-212), the goals its work serves, in the order they were first added.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub legs: Vec<Leg>,
+}
+
+/// One leg of a rally (RAL-212): its id and one-line title, and the record that last set it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Leg {
+    pub leg: String,
+    pub title: String,
+    pub seq: u64,
+}
+
+/// Whether `leg` is a leg's id: 1 to 16 letters, digits or hyphens (RAL-212).
+pub fn is_leg_id(leg: &str) -> bool {
+    !leg.is_empty() && leg.len() <= 16 && leg.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
 }
 
 /// One project added to or removed from an open rally (RAL-135).
@@ -2122,6 +2166,23 @@ impl Ledger {
         if own_team(change).is_some_and(|team| same_name(team, OPERATOR)) {
             return Err(LedgerError::ReservedTeam);
         }
+        // A story serves a leg the open rally has (RAL-212).
+        if let Change::StoryLeg { leg, .. } = change
+            && !leg.is_empty()
+        {
+            let open = self.open_rally().ok_or(LedgerError::NoRallyOpen)?;
+            if !open.legs.iter().any(|l| &l.leg == leg) {
+                let have: Vec<&str> = open.legs.iter().map(|l| l.leg.as_str()).collect();
+                return Err(LedgerError::InvalidChange(format!(
+                    "the open rally has no leg {leg}; its legs are: {}",
+                    if have.is_empty() {
+                        "none yet".to_owned()
+                    } else {
+                        have.join(", ")
+                    }
+                )));
+            }
+        }
         // A team doesn't read its own story (RAL-57).
         if let Change::Verify {
             team: Some(reader), ..
@@ -2499,6 +2560,7 @@ impl Ledger {
                     sessions: Vec::new(),
                     opened_with: None,
                     project_changes: Vec::new(),
+                    legs: Vec::new(),
                 });
                 self.last_seq = seq;
                 return Ok(());
@@ -2592,6 +2654,34 @@ impl Ledger {
                     remove,
                     note,
                 });
+                self.last_seq = seq;
+                return Ok(());
+            }
+            Change::RallyLeg {
+                leg, title, remove, ..
+            } => {
+                require_kind(record, Kind::Declared)?;
+                let open = self
+                    .rallies
+                    .last_mut()
+                    .filter(|rally| rally.closed.is_none())
+                    .ok_or(LedgerError::NoRallyOpen)?;
+                let at = open.legs.iter().position(|l| l.leg == leg);
+                match (remove, at) {
+                    (true, None) => {
+                        return Err(LedgerError::InvalidChange(format!(
+                            "the open rally has no leg {leg}, so it can't be removed"
+                        )));
+                    }
+                    (true, Some(at)) => {
+                        open.legs.remove(at);
+                    }
+                    (false, Some(at)) => {
+                        open.legs[at].title = title;
+                        open.legs[at].seq = seq;
+                    }
+                    (false, None) => open.legs.push(Leg { leg, title, seq }),
+                }
                 self.last_seq = seq;
                 return Ok(());
             }
@@ -2948,6 +3038,7 @@ impl Ledger {
                     parts: BTreeMap::new(),
                     parts_of: None,
                     assigned: None,
+                    leg: None,
                     history: Vec::new(),
                     authors: BTreeSet::new(),
                 },
@@ -3019,6 +3110,7 @@ fn transition(
         | Change::CloseRally { .. }
         | Change::RallySession { .. }
         | Change::RallyProject { .. }
+        | Change::RallyLeg { .. }
         | Change::Event { .. }
         | Change::BatchStart { .. }
         | Change::BatchEnd { .. }
@@ -3072,6 +3164,10 @@ fn transition(
                     note: note.clone(),
                 });
             }
+        }
+        Change::StoryLeg { leg, .. } => {
+            require_kind(record, Kind::Declared)?;
+            story.leg = (!leg.is_empty()).then(|| leg.clone());
         }
         Change::Release { team, .. } => {
             require_kind(record, Kind::Declared)?;
@@ -3663,6 +3759,7 @@ fn check_fields(change: &Change) -> Result<(), LedgerError> {
             | Change::CloseRally { .. }
             | Change::RallySession { .. }
             | Change::RallyProject { .. }
+            | Change::RallyLeg { .. }
             | Change::Event { .. }
             | Change::BatchStart { .. }
             | Change::BatchEnd { .. }
@@ -3918,6 +4015,36 @@ fn check_fields(change: &Change) -> Result<(), LedgerError> {
             }
             &[("headline", headline)]
         }
+        Change::RallyLeg {
+            leg,
+            title,
+            remove,
+            note,
+        } => {
+            if !is_leg_id(leg) {
+                return Err(LedgerError::InvalidChange(format!(
+                    "a leg is 1 to 16 letters, digits or hyphens, such as 2, not {leg:?}"
+                )));
+            }
+            if *remove && !title.is_empty() {
+                return Err(LedgerError::InvalidChange(
+                    "a leg is removed by its id alone, with no title".into(),
+                ));
+            }
+            if *remove {
+                &[("note", note)]
+            } else {
+                &[("title", title), ("note", note)]
+            }
+        }
+        Change::StoryLeg { leg, team, .. } => {
+            if !leg.is_empty() && !is_leg_id(leg) {
+                return Err(LedgerError::InvalidChange(format!(
+                    "a leg is 1 to 16 letters, digits or hyphens, such as 2, not {leg:?}"
+                )));
+            }
+            &[("team", team)]
+        }
         Change::RallyProject { project, note, .. } => {
             // A prefix as `open_rally` takes one (RAL-135).
             if project.is_empty()
@@ -4142,6 +4269,12 @@ fn limited_text(change: &Change) -> Vec<(&'static str, &str)> {
             text.extend(teams.iter().map(|team| ("team", team.as_str())));
         }
         Change::RallyProject { note, .. } => text.push(("note", note)),
+        Change::RallyLeg { title, note, .. } => {
+            text.extend([("title", title.as_str()), ("note", note)])
+        }
+        Change::StoryLeg { team, note, .. } => {
+            text.extend([("team", team.as_str()), ("note", note)])
+        }
         // Session nicknames are held to a team name's limits (RAL-110).
         Change::RallySession {
             session,
@@ -5082,6 +5215,97 @@ mod tests {
         let close = json!({"change": "close_rally", "note": "done"});
         ledger.apply(4, &session(close)).unwrap();
         assert_eq!(ledger.rallies()[0].sessions.len(), 2);
+    }
+
+    /// RAL-212: legs are added to, retitled in or removed from the open rally, and only an open
+    /// one; a story says the leg it serves, only one the open rally has, and the newest says.
+    #[test]
+    fn a_rally_has_legs_and_a_story_serves_one() {
+        let by = |body: serde_json::Value| record(Kind::Declared, "lucid-stag", body);
+        let leg = |id: &str, title: &str| json!({"change": "rally_leg", "leg": id, "title": title, "note": "a goal"});
+        let serve = |story: &str, id: &str| json!({"change": "story_leg", "story": story, "leg": id, "team": "jade-blenny"});
+        let mut ledger = Ledger::default();
+        assert_eq!(
+            ledger.check(1, &by(leg("1", "How hard"))),
+            Err(LedgerError::NoRallyOpen)
+        );
+        ledger
+            .apply(
+                1,
+                &by(json!({"change": "open_rally", "name": "0xE", "projects": ["RAL"]})),
+            )
+            .unwrap();
+        for bad in [
+            leg("", "x"),
+            leg("a b", "x"),
+            leg(&"1".repeat(17), "x"),
+            leg("1", " "),
+            json!({"change": "rally_leg", "leg": "1", "title": "x", "remove": true, "note": "x"}),
+            json!({"change": "rally_leg", "leg": "1", "title": "x", "note": " "}),
+            json!({"change": "rally_leg", "leg": "1", "title": "x", "note": "x", "extra": 1}),
+        ] {
+            assert!(ledger.check(2, &by(bad.clone())).is_err(), "{bad}");
+        }
+        assert!(
+            ledger
+                .check(2, &record(Kind::Verified, "lucid-stag", leg("1", "x")))
+                .is_err(),
+            "declared only"
+        );
+        ledger.apply(2, &by(leg("1", "How hard"))).unwrap();
+        ledger.apply(3, &by(leg("2", "Why"))).unwrap();
+        ledger.apply(4, &by(leg("3", "Honest at scale"))).unwrap();
+        ledger
+            .apply(5, &by(leg("2", "Why, the constellation")))
+            .unwrap();
+        let removed = json!({"change": "rally_leg", "leg": "3", "remove": true, "note": "later"});
+        ledger.apply(6, &by(removed.clone())).unwrap();
+        assert!(ledger.check(7, &by(removed)).is_err(), "no leg 3 now");
+        let legs: Vec<(&str, &str)> = ledger
+            .open_rally()
+            .unwrap()
+            .legs
+            .iter()
+            .map(|l| (l.leg.as_str(), l.title.as_str()))
+            .collect();
+        assert_eq!(legs, [("1", "How hard"), ("2", "Why, the constellation")]);
+
+        ledger
+            .apply(
+                7,
+                &by(json!({"change": "new_story", "story": "RAL-1", "title": "t"})),
+            )
+            .unwrap();
+        assert!(
+            ledger.check(8, &by(serve("RAL-1", "3"))).is_err(),
+            "not a leg it has"
+        );
+        assert!(
+            ledger.check(8, &by(serve("RAL-9", "1"))).is_err(),
+            "no such story"
+        );
+        let anon = json!({"change": "story_leg", "story": "RAL-1", "leg": "1", "team": " "});
+        assert!(ledger.check(8, &by(anon)).is_err(), "someone says so");
+        ledger.apply(8, &by(serve("RAL-1", "1"))).unwrap();
+        ledger.apply(9, &by(serve("RAL-1", "2"))).unwrap();
+        let story = ledger.story("RAL-1").unwrap();
+        assert_eq!(story.leg.as_deref(), Some("2"), "the newest says");
+        assert_eq!(story.state, State::Ready, "it changes nothing else");
+        ledger.apply(10, &by(serve("RAL-1", ""))).unwrap();
+        assert_eq!(ledger.story("RAL-1").unwrap().leg, None, "cleared");
+        // Kept with the rally when it closes.
+        ledger
+            .apply(11, &by(json!({"change": "close_rally", "note": "done"})))
+            .unwrap();
+        assert_eq!(ledger.rallies()[0].legs.len(), 2);
+        assert!(
+            ledger.check(12, &by(serve("RAL-1", "1"))).is_err(),
+            "no rally open"
+        );
+        assert!(
+            ledger.check(12, &by(serve("RAL-1", ""))).is_ok(),
+            "clearing needs none"
+        );
     }
 
     /// RAL-135: a project is added to or removed from the open rally, and only an open one; the

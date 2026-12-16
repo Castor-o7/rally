@@ -766,6 +766,15 @@ fn with_rally_openers_only_those_credentials_open_or_close_a_rally() {
             .contains(&json!("MUS")),
         "{rallies}"
     );
+    // RAL-212: so is adding a leg; saying which leg a story serves isn't.
+    let leg = json!({"change": "rally_leg", "leg": "2", "title": "Why", "note": "a goal"});
+    let refused = write(&a1, "w", "declared", leg.clone());
+    assert_eq!(refused.status, 403, "{}", refused.body);
+    assert!(refused.body.contains("legs"), "{}", refused.body);
+    let added = write(&watchman, "w", "declared", leg);
+    assert_eq!(added.status, 200, "{}", added.body);
+    let rallies: Value = serde_json::from_str(&call(&a1, "GET", "/v1/rallies", None).body).unwrap();
+    assert_eq!(rallies["open"]["legs"][0]["title"], "Why", "{rallies}");
     // RAL-130: assigning a story is held to the same rule.
     let story = json!({"change": "ready", "story": "RAL-9"});
     assert_eq!(write(&a1, "w", "declared", story).status, 200);
@@ -775,6 +784,15 @@ fn with_rally_openers_only_those_credentials_open_or_close_a_rally() {
     assert!(refused.body.contains("assigns a story"), "{}", refused.body);
     let assigned = write(&watchman, "w", "declared", assign);
     assert_eq!(assigned.status, 200, "{}", assigned.body);
+    let serves = json!({"change": "story_leg", "story": "RAL-9", "leg": "2", "team": "rally"});
+    let served = write(&a1, "w", "declared", serves);
+    assert_eq!(
+        served.status, 200,
+        "any team says its story's leg: {}",
+        served.body
+    );
+    let stories: Value = serde_json::from_str(&call(&a1, "GET", "/v1/stories", None).body).unwrap();
+    assert_eq!(stories["stories"]["RAL-9"]["leg"], "2", "{stories}");
     // RAL-157: so is recording a batch the watchman gates.
     let sha = |c: char| c.to_string().repeat(40);
     let batch = json!({"change": "batch_start", "project": "RAL",
