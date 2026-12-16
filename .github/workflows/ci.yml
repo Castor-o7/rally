@@ -16,7 +16,10 @@ jobs:
     services:
       # The ledger's tests need Postgres, and fail rather than skip without it.
       postgres:
-        image: postgres:16
+        # Docker Hub's official postgres:16, from its mirror on Amazon ECR Public (RAL-210): the same
+        # image and tag, pulled without credentials. Docker Hub began refusing the runner's anonymous
+        # pull ("authentication required", 2026-12-16), which failed every check before a test ran.
+        image: public.ecr.aws/docker/library/postgres:16
         env:
           POSTGRES_PASSWORD: postgres
         ports:

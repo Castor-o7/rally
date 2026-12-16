@@ -1591,3 +1591,8 @@ principles named were durable, accurate and reactive. Found in rally 0x7 by plus
   the id and nickname of whichever session ran the test. That only ever reached the throwaway daemon, but the
   test depended on who ran it. Done when: the shim gets no inherited `CLAUDE*`, `MARSHAL_*` or `MYKO_*` variable,
   is given a fixed test session id, and the e2e asserts that id.
+- [ ] **RAL-210: CI pulls Postgres from the ECR mirror of Docker Hub's library.** From the watchman (2026-12-16):
+  hosted `check` failed before any test on every PR, Docker Hub refusing the runner's anonymous pull of
+  `postgres:16` ("authentication required"). Done when: the workflow's service image is
+  `public.ecr.aws/docker/library/postgres:16` (the same image and tag, no credentials) with a comment saying why,
+  and `check` is green on its own PR.
