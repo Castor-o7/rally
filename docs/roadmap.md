@@ -1610,3 +1610,11 @@ principles named were durable, accurate and reactive. Found in rally 0x7 by plus
   `--at inbox/<record>|team/<name>|story/<ID>` opens it marked and scrolled to that item (for the cockpit's
   "Open in Rally"), and a second call reuses an open window rather than stacking one; with unit tests of the
   route, geometry and reuse rules, a headless Chrome test of the routes, and a still of the window signed in.
+- [ ] **RAL-207: `rally roster` prints the roster Rally reads.** From the watchman (2026-12-16, rally 0xD),
+  for the Yggdrasil cockpit's helper, which tried `<command> roster` and found none since upstream 0.60.2's
+  `marshal-shim` dropped it. Done when: `rally roster` reads every source in `RALLY_ROSTER_FROM` (by default
+  Rally reading Marshal's daemon itself, RAL-199) as `stalls` and `brief` do, merged and stale rows left out,
+  and prints `{read_at, sessions, stale_sessions, read_with, passed_over}`, `marshal-roster`'s shape plus
+  what it was read with; it needs no pairing, registers nothing and puts no row on the roster; with no
+  roster it exits non-zero with `rally: no roster: <source>: <why>; …`; `rally` listed as a source is
+  never run; with tests on fake shims and an unreachable daemon, and an ignored e2e against a real one.
