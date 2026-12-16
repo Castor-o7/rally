@@ -228,17 +228,18 @@ pub fn start(
     // A window that can't open (no display, no webview) ends at once: say so, from its log.
     std::thread::sleep(std::time::Duration::from_millis(1500));
     if let Ok(Some(status)) = child.try_wait() {
+        // Its last line says why: one line, as a caller showing the reason wants it.
         let log = std::fs::read_to_string(&files.log).unwrap_or_default();
-        let last: Vec<&str> = log.lines().rev().take(3).collect();
-        let last: Vec<&str> = last.into_iter().rev().collect();
-        return Err(format!(
-            "the window closed at once ({status}): {}",
-            if last.is_empty() {
-                format!("nothing in {}", files.log.display())
-            } else {
-                last.join(" / ")
-            }
-        ));
+        let why = log
+            .lines()
+            .rev()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .map_or_else(
+                || format!("nothing in {}", files.log.display()),
+                str::to_owned,
+            );
+        return Err(format!("the window closed at once ({status}): {why}"));
     }
     Ok(child.id())
 }
@@ -345,7 +346,16 @@ mod gui {
 
     pub fn run(url: &str, route: Option<String>, files: &Files) -> Result<(), String> {
         let geometry = Geometry::load(&files.state);
-        let event_loop = EventLoopBuilder::<Ask>::with_user_event().build();
+        // tao panics when there's no desktop to open on (no display, or GTK can't start), so that's
+        // caught and said in one line, without the panic's own message.
+        let quiet = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        let made = std::panic::catch_unwind(|| EventLoopBuilder::<Ask>::with_user_event().build());
+        std::panic::set_hook(quiet);
+        let event_loop = made.map_err(|_| {
+            "can't open a window: no desktop to open it on (is DISPLAY or WAYLAND_DISPLAY set?)"
+                .to_owned()
+        })?;
         let mut builder = WindowBuilder::new()
             .with_title("Rally")
             .with_inner_size(LogicalSize::new(geometry.width, geometry.height))
