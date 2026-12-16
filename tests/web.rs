@@ -3729,3 +3729,74 @@ fn the_roster_puts_live_sessions_first_and_folds_stale_ones_away() {
         "{probe}"
     );
 }
+
+/// RAL-208: `#/inbox/<record>`, the route `rally view --window --at` opens, marks that item and opens
+/// a folded inbox for it; one that isn't open, or a team the rally doesn't show, is said under the
+/// header rather than nothing happening; and leaving the route clears both.
+#[test]
+fn a_route_marks_the_item_it_names_or_says_it_isnt_there() {
+    let Some(chrome) = browser() else { return };
+    let viewer = start_ticking();
+    let status = inbox_status(&viewer, 3);
+    let seq = status["ledger"]["inbox"]["items"][1]["seq"]
+        .as_u64()
+        .unwrap();
+    let probe = format!(
+        r##"(async () => {{
+      const wait = async (test) => {{
+        for (let i = 0; i < 200 && !test(); i++) await new Promise((r) => setTimeout(r, 50));
+        return test();
+      }};
+      await wait(() => document.querySelectorAll("#inbox .inbox-item").length === 3);
+      const seen = () => {{
+        const note = document.getElementById("focus-note");
+        return {{
+          marked: [...document.querySelectorAll("[data-focus]")].map((n) => n.dataset.seq || n.tagName),
+          note: note.hidden ? null : note.textContent,
+          inboxShown: !document.getElementById("inbox-body").hidden,
+        }};
+      }};
+      const go = async (hash, test) => {{
+        location.hash = hash;
+        await wait(test);
+        return seen();
+      }};
+      foldInbox(true, false);
+      const item = await go("#/inbox/{seq}", () => document.querySelector("[data-focus]"));
+      // A redraw patches the mark away, and the next draw puts it back.
+      show(structuredClone(lastStatus), Date.now());
+      const redrawn = seen();
+      const gone = await go("#/inbox/999999", () => !document.getElementById("focus-note").hidden);
+      const team = await go("#/team/no-such-team", () => /no-such-team/.test(document.getElementById("focus-note").textContent));
+      const home = await go("#/", () => document.getElementById("focus-note").hidden);
+      return {{ item, redrawn, gone, team, home }};
+    }})()"##
+    );
+    let seen = in_browser(&viewer, &chrome, Some(&probe));
+    let p = &seen["probe"];
+    for at in ["item", "redrawn"] {
+        assert_eq!(p[at]["marked"], json!([seq.to_string()]), "{at}: {seen}");
+        assert_eq!(p[at]["note"], Value::Null, "{at}: {seen}");
+        assert_eq!(
+            p[at]["inboxShown"], true,
+            "a folded inbox opens for it: {seen}"
+        );
+    }
+    assert_eq!(p["gone"]["marked"], json!([]), "{seen}");
+    assert!(
+        p["gone"]["note"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("#999999 isn't open"),
+        "{seen}"
+    );
+    assert!(
+        p["team"]["note"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("No team no-such-team"),
+        "{seen}"
+    );
+    assert_eq!(p["home"]["marked"], json!([]), "{seen}");
+    assert_eq!(p["home"]["note"], Value::Null, "{seen}");
+}

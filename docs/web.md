@@ -24,6 +24,39 @@ running is in `view-run.json`, both in the same folder. The viewer reads with th
 `--restart` replaces it. With `--no-open`, it prints the one-time address instead of opening a browser, and `--browser "flatpak run
 com.google.Chrome"` opens it in a browser other than the desktop's default.
 
+## In a window of its own: `rally view --window` (RAL-208)
+
+```bash
+rally view --window                     # the same viewer, in a plain window instead of a browser
+rally view --window --at inbox/5846     # opened at an inbox item, marked and scrolled to
+rally view --window --at team/deft-pelican
+rally view --window --at story/YGG-43   # its project's page, at the story
+```
+
+It starts the viewer as `rally view` does, asks it for a one-time code, and opens a window holding the system's
+webview (WebKitGTK on Linux, WKWebView on macOS), with no address bar, tabs or menus. The window loads the code's
+page and presses its **Sign in** button itself, so its session is an ordinary one, made from the read-only
+pairing like any browser's. Move and resize it like any window: its size and place are kept in `view-window.json`
+beside the pairing and it opens there next time. Its cookies and cache are in `view-window/` there, and its output
+in `view-window.log`. It keeps to the viewer: a link anywhere else opens in the desktop's browser.
+
+The command returns once the window is open, printing `{"window": <process>, ...}`, and the window carries on
+on its own; it exits non-zero, saying why, if the window couldn't open. While a window is open another
+`rally view --window` doesn't open a second: it brings that one forward, at the route given with `--at`, through
+`view-window.sock` beside the pairing (only your account can use it), and prints `{"window": "reused", ...}`.
+
+`--at` takes a viewer route: `inbox/<record>`, `team/<name>`, `story/<ID>`, or the routes the viewer already had,
+`project/<PREFIX>`, `past/<record>` and `rally/<record>`. Letters, digits and `/._-` only. The same routes work in a
+browser as `#/inbox/<record>` and so on. One that names something the page doesn't show (an item ticked off, a
+team not in this rally) says so under the header.
+
+On Linux it needs WebKitGTK 4.1 (`webkit2gtk-4.1` on Arch and Manjaro; `libwebkit2gtk-4.1-dev` to build on Debian
+and Ubuntu). On a Wayland desktop a window can't learn or choose its place, so the window runs through XWayland
+(`GDK_BACKEND=x11`) when there's an X display. It turns WebKitGTK's DMA-BUF renderer off
+(`WEBKIT_DISABLE_DMABUF_RENDERER=1`), which on NVIDIA's driver, and on a headless display, can't make its buffers
+and leaves the window empty. Either variable set already is left as it is. `cargo build --no-default-features`
+builds Rally without the window, for a machine with no desktop.
+
 ## By hand
 
 ```bash

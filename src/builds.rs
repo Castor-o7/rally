@@ -132,6 +132,7 @@ pub const CLIENT_MODULES: &[&str] = &[
     "view",
     "wait_green",
     "wake",
+    "window",
 ];
 
 /// The part a changed path belongs to. A source file this build doesn't know (one added since)

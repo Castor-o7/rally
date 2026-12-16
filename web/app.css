@@ -492,3 +492,17 @@ tbody tr.cue-activity, .activity li.cue-activity { animation: cue-trace 2.4s eas
 .pill.urgent { color: var(--bad); border-color: var(--bad); }
 .pill { display: inline-block; padding: 0 6px; border: 1px solid var(--text-2); border-radius: 999px;
   font-size: 12px; text-transform: uppercase; letter-spacing: 0.06em; }
+
+/* What `rally view --window --at` points at (RAL-208): an inbox item, a team's row or a story. */
+[data-focus="yes"] {
+  outline: 2px solid var(--arc-2);
+  outline-offset: 3px;
+  border-radius: 6px;
+}
+/* A table's wrapper clips an outline at its sides, so a marked row is tinted instead. */
+tr[data-focus="yes"] {
+  outline: none;
+}
+tr[data-focus="yes"] > td {
+  background: rgba(0, 166, 200, 0.16);
+}

@@ -1189,6 +1189,7 @@ function storyList(stories) {
   const list = el("ul", "stories");
   for (const story of stories) {
     const item = el("li");
+    if (story.id) item.dataset.story = story.id;
     item.append(el("span", "story-id", story.id || "·"), " ", story.title);
     if (story.last_changed) item.append(" ", el("span", "muted", "last changed " + story.last_changed));
     list.append(item);
@@ -1498,8 +1499,75 @@ function patchStyle(live, fresh) {
   }
 }
 
+// The item the address points at (RAL-208): #/inbox/<record>, #/team/<name> or #/story/<ID>, which
+// `rally view --window --at` opens. An inbox item or a team shows on the overview, and a story on its
+// project's page.
+function currentFocus() {
+  const match = /^#\/(inbox|team|story)\/([^/]+)$/.exec(location.hash);
+  if (!match) return null;
+  let key = "";
+  try { key = decodeURIComponent(match[2]); } catch (error) { return null; }
+  if (match[1] === "story" && !/^[A-Za-z0-9]+-[0-9]+$/.test(key)) return null;
+  return { kind: match[1], key, hash: location.hash };
+}
+
+// What the focus names on the page now, if it's drawn.
+function focusTarget(focus) {
+  if (focus.kind === "inbox") {
+    return [...document.querySelectorAll("#inbox li.inbox-item")].find((row) => row.dataset.seq === focus.key);
+  }
+  if (focus.kind === "story") {
+    return [...document.querySelectorAll("#project-page li[data-story]")].find((row) => row.dataset.story === focus.key);
+  }
+  // A team: its first row in the teams tables, by the name its first cell starts with (the roster's
+  // cell goes on, after a line break, with where the session connected).
+  return [...document.querySelectorAll("#teams tr")].find((row) => {
+    const first = row.querySelector("td");
+    const text = first && document.createTreeWalker(first, NodeFilter.SHOW_TEXT).nextNode();
+    return Boolean(text) && text.nodeValue.trim() === focus.key;
+  });
+}
+
+// Says, under the header, that what the address points at isn't on the page; `null` clears it.
+function focusNote(text) {
+  const note = document.getElementById("focus-note");
+  if (!note) return;
+  note.hidden = !text;
+  if (text && note.textContent !== text) note.textContent = text;
+}
+
+// Marks what the address points at, after every draw (a draw patches the mark away), and scrolls to
+// it once per address. A folded inbox is opened for it, for now, not remembered.
+let focusScrolled = null;
+function markFocus() {
+  for (const marked of document.querySelectorAll("[data-focus]")) marked.removeAttribute("data-focus");
+  const focus = currentFocus();
+  if (!focus) {
+    focusNote(null);
+    return;
+  }
+  if (focus.kind === "inbox") {
+    const body = document.getElementById("inbox-body");
+    if (body && body.hidden && focusScrolled !== focus.hash) foldInbox(false, false);
+  }
+  const target = focusTarget(focus);
+  focusNote(target || !lastStatus || !(lastStatus.ledger && lastStatus.ledger.available) ? null
+    : { inbox: "Inbox item #" + focus.key + " isn't open: it may have been ticked off.",
+        team: "No team " + focus.key + " is shown in this rally.",
+        story: focus.key + " isn't on its project's roadmap here." }[focus.kind]);
+  if (!target) return;
+  target.dataset.focus = "yes";
+  if (focusScrolled !== focus.hash) {
+    focusScrolled = focus.hash;
+    target.scrollIntoView({ block: "center" });
+  }
+}
+
 function show(status, now) {
-  const match = /^#\/project\/([^/]+)$/.exec(location.hash);
+  const focus = currentFocus();
+  const storyPrefix = focus && focus.kind === "story" ? focus.key.replace(/-[0-9]+$/, "") : null;
+  const match = storyPrefix !== null ? [null, encodeURIComponent(storyPrefix)]
+    : /^#\/project\/([^/]+)$/.exec(location.hash);
   const pastSeq = currentPast();
   const page = document.getElementById("project-page");
   const overview = document.getElementById("overview");
@@ -1523,11 +1591,13 @@ function show(status, now) {
     drawPatched("teams", () => renderTeams(status, now));
     drawPatched("muster", () => renderMuster(status, now));
   }
+  markFocus();
 }
 
 window.addEventListener("hashchange", () => {
+  window.scrollTo(0, 0); // a new page starts at its top, or at the item it points at
+  focusScrolled = null;
   if (lastStatus) show(lastStatus, Date.now());
-  window.scrollTo(0, 0); // a new page starts at its top
 });
 
 // When the page last drew what it read, for the live indicator, or why it couldn't (RAL-90).

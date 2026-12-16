@@ -64,6 +64,7 @@ Where you use Rally:
   the rally (the open one, or one suggested from the roster with the command to open it), each team's
   state, open claims, waiting submissions, blockers and questions to the operator in one read.
 - **Open the viewer**: `rally view` starts it if needed and opens it signed in; `--restart` and `--stop` too.
+  `rally view --window [--at inbox/<record>|team/<name>|story/<ID>]` opens it in a window of its own instead.
 - **Open and close a rally**: `rally open-rally --name "..." --project <PREFIX>... --team <team>...` starts a
   clean board for the viewer, and `rally close-rally --note "..."` keeps it as a past rally. `rally rallies` lists them.
 - **Record a major event** of the open rally, such as an incident that cost the muster time:
