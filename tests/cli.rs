@@ -2118,3 +2118,126 @@ fn the_watchmans_brief_lists_the_jobs_in_flight() {
         "{seen}"
     );
 }
+
+/// RAL-212: a rally opens with legs, gains or loses one, and a story says which it serves, at
+/// `new-story` or after; `show`, `rallies` and `brief` say so, and the brief names a leg with
+/// nobody on it.
+#[test]
+fn a_rally_has_legs_and_a_story_serves_one() {
+    let db = Ledger::new();
+    let roadmap = db.dir.path().join("roadmap.md");
+    std::fs::write(&roadmap, "# Roadmap\n").unwrap();
+    let roadmap = roadmap.to_str().unwrap();
+    let opened = ok(
+        &db,
+        "lucid-stag",
+        &[
+            "open-rally",
+            "--name",
+            "0xE",
+            "--project",
+            "RAL",
+            "--leg",
+            "1=How hard",
+            "--leg",
+            "2=Why",
+        ],
+    );
+    assert_eq!(opened["legs"].as_array().map(Vec::len), Some(2), "{opened}");
+    let bad = refused(
+        &db,
+        "lucid-stag",
+        &["rally-leg", "add", "a b", "--title", "x", "--note", "x"],
+    );
+    assert!(bad.contains("letters, digits or hyphens"), "{bad}");
+    assert!(
+        refused(&db, "lucid-stag", &["rally-leg", "add", "3", "--note", "x"]).contains("--title")
+    );
+    ok(
+        &db,
+        "lucid-stag",
+        &[
+            "rally-leg",
+            "add",
+            "3",
+            "--title",
+            "Honest at scale",
+            "--note",
+            "x",
+        ],
+    );
+    ok(
+        &db,
+        "lucid-stag",
+        &["rally-leg", "remove", "3", "--note", "not yet"],
+    );
+
+    let made = ok(
+        &db,
+        "jade-blenny",
+        &[
+            "new-story",
+            "RAL",
+            "--title",
+            "Legs",
+            "--roadmap",
+            roadmap,
+            "--leg",
+            "2",
+        ],
+    );
+    let story = made["story"].as_str().unwrap().to_owned();
+    assert!(made["leg"]["recorded"].is_u64(), "{made}");
+    ok(
+        &db,
+        "jade-blenny",
+        &["claim", &story, "--team", "jade-blenny"],
+    );
+    let other = ok(
+        &db,
+        "rugged-gull",
+        &["new-story", "RAL", "--title", "Sap", "--roadmap", roadmap],
+    );
+    let other = other["story"].as_str().unwrap().to_owned();
+    let wrong = refused(
+        &db,
+        "lucid-stag",
+        &["leg", &other, "3", "--team", "watchman"],
+    );
+    assert!(
+        wrong.contains("no leg 3") && wrong.contains("1, 2"),
+        "{wrong}"
+    );
+    ok(
+        &db,
+        "lucid-stag",
+        &["leg", &other, "1", "--team", "watchman", "--note", "tagged"],
+    );
+    ok(
+        &db,
+        "rugged-gull",
+        &["leg", &other, "--clear", "--team", "rugged-gull"],
+    );
+
+    let shown = ok(&db, "x", &["show", &story]);
+    assert_eq!(shown["detail"]["leg"], "2", "{shown}");
+    assert!(
+        ok(&db, "x", &["show", &other])["detail"]
+            .get("leg")
+            .is_none()
+    );
+    let rallies = ok(&db, "x", &["rallies"]);
+    let legs: Vec<&str> = rallies["open"]["legs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| l["title"].as_str().unwrap())
+        .collect();
+    assert_eq!(legs, ["How hard", "Why"], "{rallies}");
+    let brief = ok(&db, "x", &["brief"]);
+    let legs = brief["legs"].as_array().unwrap();
+    assert_eq!(legs[0]["leg"], "1");
+    assert_eq!(legs[0]["nobody_on_it"], true, "{brief}");
+    assert_eq!(legs[1]["claimed"], serde_json::json!([story]), "{brief}");
+    assert_eq!(legs[1]["nobody_on_it"], false);
+}

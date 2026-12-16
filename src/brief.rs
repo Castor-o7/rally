@@ -143,9 +143,29 @@ pub fn brief(ledger: &Ledger, hashes: &[String], key: Option<&OperatorKey>, now_
                 "at_ms": entry.map(|entry| entry.at_ms),
                 "age_ms": entry.map(|entry| age(now_ms, entry.at_ms)),
                 "requested_reads": story.requested_reads.len(),
+                "leg": story.leg,
             })
         })
         .collect();
+    // RAL-212: the open rally's legs, each with the claimed stories that serve it, so a leg with
+    // nobody on it shows. Declared, as the legs and the stories' legs are.
+    let legs: Vec<Value> = rally
+        .map(|rally| {
+            rally
+                .legs
+                .iter()
+                .map(|leg| {
+                    let serving: Vec<&Value> = claims
+                        .iter()
+                        .filter(|claim| claim["leg"].as_str() == Some(leg.leg.as_str()))
+                        .collect();
+                    json!({"leg": leg.leg, "title": leg.title, "kind": "declared",
+                           "claimed": serving.iter().map(|c| &c["story"]).collect::<Vec<_>>(),
+                           "nobody_on_it": serving.is_empty()})
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     let (claims, claims_total) = bounded(claims);
 
     // Every submission waiting for a reader, whoever is or was the watchman.
@@ -269,6 +289,7 @@ pub fn brief(ledger: &Ledger, hashes: &[String], key: Option<&OperatorKey>, now_
         "watchmen": designation["watchmen"],
         "teams": teams, "teams_total": teams_total,
         "claims": claims, "claims_total": claims_total,
+        "legs": legs,
         "waiting": waiting["waiting"], "waiting_total": waiting["total"],
         "readers": waiting["readers"],
         "blockers": blockers["blockers"], "blockers_open": blockers["open"],

@@ -611,6 +611,40 @@ enum Command {
         /// A team in the rally: a team name or a Marshal session nickname. Repeat for each.
         #[arg(long = "team")]
         teams: Vec<String>,
+        /// A leg of the rally, a goal its work serves, as ID=TITLE, such as `2=Why` (RAL-212).
+        /// Repeat for each, in order.
+        #[arg(long = "leg", value_name = "ID=TITLE")]
+        legs: Vec<String>,
+    },
+    /// Add a leg to the open rally, one of the goals its work serves, or remove one (RAL-212).
+    /// A leg is a short id, such as 2, and a one-line title. Adding an id it has retitles it. Only
+    /// those who may open a rally may do it.
+    RallyLeg {
+        /// `add` or `remove`
+        action: String,
+        /// The leg's id: 1 to 16 letters, digits or hyphens, such as 2.
+        leg: String,
+        /// With `add`: its one-line title, such as "Why".
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long)]
+        note: String,
+    },
+    /// Say which leg of the open rally a story serves (RAL-212), or with --clear that it serves
+    /// none. A team or the watchman may; the newest says.
+    Leg {
+        story: String,
+        /// The leg's id, such as 2.
+        #[arg(required_unless_present = "clear")]
+        leg: Option<String>,
+        /// Who says so: your team, or watchman.
+        #[arg(long)]
+        team: String,
+        #[arg(long)]
+        note: Option<String>,
+        /// Say it serves no leg.
+        #[arg(long, conflicts_with = "leg")]
+        clear: bool,
     },
     /// Close the open rally, saying why (RAL-76). It's kept whole as a past rally.
     CloseRally {
@@ -716,6 +750,9 @@ enum Command {
         /// beside the pairing or the built-in list.
         #[arg(long)]
         projects: Option<PathBuf>,
+        /// The leg of the open rally the story serves, such as 2 (RAL-212).
+        #[arg(long)]
+        leg: Option<String>,
     },
     /// Prompts for the watchman from Marshal's roster and Rally's records (RAL-7): each row of the
     /// design's stall table that holds for a team, and whether every team is waiting at once, as
@@ -4708,11 +4745,83 @@ fn run(cli: Cli) -> Result<String, Box<dyn std::error::Error>> {
             name,
             projects,
             teams,
+            legs,
         } => {
             let projects: Vec<String> = projects.iter().map(|p| p.trim().to_uppercase()).collect();
             let mut body = json!({"change": "open_rally", "name": name, "projects": projects});
             if !teams.is_empty() {
                 body["teams"] = json!(teams);
+            }
+            if legs.is_empty() {
+                (Kind::Declared, body)
+            } else {
+                // The rally, then each leg as its own record (RAL-212), each checked first so a
+                // bad one opens nothing.
+                let legs = legs
+                    .iter()
+                    .map(|pair| match pair.split_once('=') {
+                        Some((leg, title))
+                            if rally::ledger::is_leg_id(leg.trim()) && !title.trim().is_empty() =>
+                        {
+                            Ok((leg.trim().to_owned(), title.trim().to_owned()))
+                        }
+                        _ => Err(format!("--leg takes ID=TITLE, such as 2=Why, not {pair:?}")),
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                let config = config_path(cli.config)?;
+                let writer = cli.name.ok_or("--as or RALLY_NAME is needed to write")?;
+                let credential = cli.credential.as_deref();
+                let mut out =
+                    write_declared(location.as_ref(), &config, &writer, credential, body)?;
+                let mut recorded = Vec::new();
+                for (leg, title) in legs {
+                    let body = json!({"change": "rally_leg", "leg": leg, "title": title,
+                                      "note": "opened with the rally"});
+                    recorded.push(write_declared(
+                        location.as_ref(),
+                        &config,
+                        &writer,
+                        credential,
+                        body,
+                    )?);
+                }
+                out["legs"] = json!(recorded);
+                return Ok(out.to_string());
+            }
+        }
+        Command::RallyLeg {
+            action,
+            leg,
+            title,
+            note,
+        } => {
+            let remove = match action.trim() {
+                "add" => false,
+                "remove" => true,
+                other => return Err(format!("rally-leg takes add or remove, not {other:?}").into()),
+            };
+            let mut body = json!({"change": "rally_leg", "leg": leg.trim(), "note": note});
+            match (remove, title) {
+                (true, Some(_)) => {
+                    return Err("a leg is removed by its id alone: drop --title".into());
+                }
+                (false, None) => return Err("rally-leg add needs --title".into()),
+                (true, None) => body["remove"] = json!(true),
+                (false, Some(title)) => body["title"] = json!(title),
+            }
+            (Kind::Declared, body)
+        }
+        Command::Leg {
+            story,
+            leg,
+            team,
+            note,
+            clear: _,
+        } => {
+            let mut body = json!({"change": "story_leg", "story": story,
+                                  "leg": leg.unwrap_or_default().trim(), "team": team});
+            if let Some(note) = note {
+                body["note"] = json!(note);
             }
             (Kind::Declared, body)
         }
@@ -5141,7 +5250,13 @@ fn run(cli: Cli) -> Result<String, Box<dyn std::error::Error>> {
             roadmap,
             repo,
             projects,
+            leg,
         } => {
+            if let Some(leg) = &leg
+                && !rally::ledger::is_leg_id(leg)
+            {
+                return Err(format!("--leg is a leg's id, such as 2, not {leg:?}").into());
+            }
             let config = config_path(cli.config)?;
             let (roadmap, _) = roadmap_path(
                 roadmap,
@@ -5150,7 +5265,7 @@ fn run(cli: Cli) -> Result<String, Box<dyn std::error::Error>> {
                 &config,
                 origin_repo,
             )?;
-            return new_story(
+            let made = new_story(
                 &prefix,
                 &title,
                 (&roadmap, repo.as_deref()),
@@ -5158,7 +5273,27 @@ fn run(cli: Cli) -> Result<String, Box<dyn std::error::Error>> {
                 &config,
                 cli.name.as_deref(),
                 cli.credential.as_deref(),
-            );
+            )?;
+            let Some(leg) = leg else { return Ok(made) };
+            // The story is numbered; now the leg it serves, as its own record (RAL-212).
+            let mut made: Value = serde_json::from_str(&made)?;
+            let story = made["story"].as_str().unwrap_or_default().to_owned();
+            let name = cli.name.as_deref().unwrap_or_default();
+            let body = json!({"change": "story_leg", "story": story, "leg": leg, "team": name});
+            made["leg"] = match write_declared(
+                location.as_ref(),
+                &config,
+                name,
+                cli.credential.as_deref(),
+                body,
+            ) {
+                Ok(recorded) => recorded,
+                Err(error) => {
+                    json!({"error": format!("{story} is numbered, but its leg wasn't recorded: {error}; \
+                                                       rally leg {story} {leg} --team <team>")})
+                }
+            };
+            return Ok(made.to_string());
         }
         Command::Next {
             team,
@@ -5599,6 +5734,34 @@ fn run(cli: Cli) -> Result<String, Box<dyn std::error::Error>> {
         );
     }
     Ok(out.to_string())
+}
+
+/// Writes one declared record, as `name`, to the service or the store, and gives what it said.
+fn write_declared(
+    location: Option<&Location>,
+    config: &Path,
+    name: &str,
+    credential: Option<&str>,
+    body: Value,
+) -> Result<Value, Box<dyn std::error::Error>> {
+    match Backend::choose(location, config, true)? {
+        Backend::File(store) => {
+            let credential = credential
+                .ok_or("--credential or RALLY_CREDENTIAL is needed to write with --db")?;
+            let source = Source {
+                credential: credential.to_owned(),
+                declared_name: Some(name.to_owned()),
+            };
+            let record = Record::new(Kind::Declared, source, now_ms()?, body)?;
+            Ok(json!({"recorded": store.append(&record)?}))
+        }
+        Backend::Service(pairing) => {
+            let request =
+                json!({"kind": Kind::Declared, "declared_name": name, "body": body}).to_string();
+            let reply = client::request(&pairing, "POST", "/v1/records", Some(&request), &[])?;
+            Ok(reply_value(&reply)?)
+        }
+    }
 }
 
 /// What `rally merge` says beside its record (RAL-171): the conditions in force naming the story,

@@ -198,6 +198,10 @@ pub fn stories(ledger: &Ledger, story: Option<&str>, page: &Page) -> Result<Valu
         if let Some(assigned) = &detail.assigned {
             shown["assigned"] = json!(assigned);
         }
+        // The leg of the open rally it serves (RAL-212), declared.
+        if let Some(leg) = &detail.leg {
+            shown["leg"] = json!(leg);
+        }
         if !detail.parts.is_empty() {
             shown["parts"] = json!(parts_text(detail));
             shown["part_list"] = json!(detail.parts);
@@ -240,6 +244,9 @@ pub fn stories(ledger: &Ledger, story: Option<&str>, page: &Page) -> Result<Valu
             }
             if story.merged_commit.is_some() {
                 row["merged"] = json!(true);
+            }
+            if let Some(leg) = &story.leg {
+                row["leg"] = json!(leg);
             }
             // Declared by whoever assigned it (RAL-130); it claims nothing.
             if let Some(assigned) = &story.assigned {

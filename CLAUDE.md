@@ -74,6 +74,10 @@ Where you use Rally:
   They also add or remove a session in the open rally with `rally rally-session add|remove <nickname> --note "..."`,
   and confirm a restart with `--succeeds <old nickname>`. They add or remove a project as a team joins or
   leaves with `rally rally-project add|remove <PREFIX> --note "..."`.
+- **A rally's legs**, the goals its work serves (RAL-212): the operator or the watchman adds them with
+  `rally open-rally ... --leg "2=Why"` or `rally rally-leg add|remove <ID> [--title "..."] --note "..."`. Say which
+  leg your story serves with `rally new-story <PREFIX> --title "..." --leg <ID>`, or later with
+  `rally leg <STORY> <ID> --team <team>` (`--clear` for none). `rally brief` lists each leg's claimed stories.
 - **Record what's standing**: `rally hold`, `rally condition` and `rally grant` (with `--direct` or
   `--relayed-by`), ended with `rally end-standing <N> --note "why"`. Declared only: a recorded grant
   confers no authority, so approvals still come from the operator directly.
