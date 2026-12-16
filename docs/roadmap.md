@@ -1618,3 +1618,10 @@ principles named were durable, accurate and reactive. Found in rally 0x7 by plus
   what it was read with; it needs no pairing, registers nothing and puts no row on the roster; with no
   roster it exits non-zero with `rally: no roster: <source>: <why>; …`; `rally` listed as a source is
   never run; with tests on fake shims and an unreachable daemon, and an ignored e2e against a real one.
+- [ ] **RAL-211: The view window has a stable class, and a nested session can't steer it.** From Josh via the
+  watchman (2026-12-16): the cockpit's zen hides the frames of windows it matches by class, and the window was
+  plain `rally`; and a nested test KWin raised Josh's open window, since the steer socket sat beside the pairing.
+  Done when: the window's class is `local.rally.view` (X11 `WM_CLASS`, KWin's resource class), documented; the
+  socket is under `$XDG_RUNTIME_DIR/rally/` (0700), named for the pairing, and beside the pairing only without a
+  runtime directory; with unit tests of the socket's place and a headless check that another runtime directory
+  opens its own window. Nothing else about the window changes.

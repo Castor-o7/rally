@@ -42,8 +42,16 @@ in `view-window.log`. It keeps to the viewer: a link anywhere else opens in the 
 
 The command returns once the window is open, printing `{"window": <process>, ...}`, and the window carries on
 on its own; it exits non-zero, saying why, if the window couldn't open. While a window is open another
-`rally view --window` doesn't open a second: it brings that one forward, at the route given with `--at`, through
-`view-window.sock` beside the pairing (only your account can use it), and prints `{"window": "reused", ...}`.
+`rally view --window` doesn't open a second: it brings that one forward, at the route given with `--at`, and prints
+`{"window": "reused", ...}`. It finds the window by a socket in the session's runtime directory,
+`$XDG_RUNTIME_DIR/rally/view-window-<id>.sock` (the folder 0700, the socket 0600), the id taken from the pairing's
+path (RAL-211). So only a call in the same desktop session, with the same pairing, reaches it: a nested desktop
+with a runtime directory of its own, or another pairing (`--config` or `RALLY_CONFIG`), opens a window of its own.
+Without `XDG_RUNTIME_DIR` the socket is `view-window.sock` beside the pairing.
+
+A window manager can match the window by its class, `local.rally.view` (RAL-211). On X11 and XWayland, the way it
+runs on a Wayland desktop with an X display, its `WM_CLASS` is `"local.rally.view", "Local.rally.view"`, which KWin
+gives as the resource class `local.rally.view`. Its title is `Rally`.
 
 `--at` takes a viewer route: `inbox/<record>`, `team/<name>`, `story/<ID>`, or the routes the viewer already had,
 `project/<PREFIX>`, `past/<record>` and `rally/<record>`. Letters, digits and `/._-` only. The same routes work in a
