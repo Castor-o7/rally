@@ -116,6 +116,56 @@ fn read_one(command: &str) -> Result<Value, String> {
     }
 }
 
+/// `rally roster` (RAL-207): the roster as Rally reads it, for a reader outside Rally (the
+/// Yggdrasil cockpit's helper among them). Every source in `list` is read and merged as
+/// [`roster`] does, stale rows left out and counted, and the result is shaped as `marshal-roster`
+/// prints it, `{read_at, sessions}`, with `stale_sessions`, `read_with` and `passed_over` beside.
+/// `rally` itself is never run as a source: listed, it would read itself without end. `Err` says,
+/// for each source, why none gave a roster.
+pub fn roster_now(list: &[String], now_ms: i64) -> Result<Value, String> {
+    let (selves, sources): (Vec<String>, Vec<String>) =
+        list.iter().cloned().partition(|command| is_rally(command));
+    let mut skipped: Vec<(String, String)> = selves
+        .into_iter()
+        .map(|command| (command, "is this command, so it isn't run".to_owned()))
+        .collect();
+    let read = if sources.is_empty() {
+        Err(Vec::new())
+    } else {
+        roster(&sources)
+    };
+    match read {
+        Ok(found) => {
+            skipped.extend(found.passed_over);
+            Ok(serde_json::json!({
+                "read_at": now_ms,
+                "sessions": found.value["sessions"],
+                "stale_sessions": found.value["stale_sessions"],
+                "read_with": found.sources,
+                "passed_over": passed(&skipped),
+            }))
+        }
+        Err(failed) => {
+            skipped.extend(failed);
+            let why: Vec<String> = skipped
+                .iter()
+                .map(|(command, reason)| format!("{command}: {reason}"))
+                .collect();
+            Err(if why.is_empty() {
+                "no roster: no source to read it from".to_owned()
+            } else {
+                format!("no roster: {}", why.join("; "))
+            })
+        }
+    }
+}
+
+fn is_rally(command: &str) -> bool {
+    Path::new(command)
+        .file_name()
+        .is_some_and(|name| name == "rally")
+}
+
 /// Why a roster row is stale rather than a live session (RAL-202), with the label of the fact it
 /// rests on, or `None` when it's live as far as the roster says. Stale is a row the daemon holds
 /// that nothing live backs: one it records as bound to no connection (a hook registered it, or its

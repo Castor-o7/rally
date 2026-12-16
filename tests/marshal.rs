@@ -155,6 +155,46 @@ fn rally_reads_a_real_daemon_s_roster_and_puts_no_row_on_it() {
 }
 
 #[test]
+#[ignore = "needs upstream Marshal 0.60.2's marshal-daemon and marshal-shim"]
+fn rally_roster_prints_a_real_daemon_s_roster_in_marshal_roster_s_shape() {
+    // RAL-207: what `rally roster` prints, against the throwaway daemon.
+    let (_daemon, address) = daemon();
+    let config = tempfile::tempdir().expect("a config dir");
+    let cwd = tempfile::tempdir().expect("a session dir");
+    let _shim = shim(&address, config.path(), cwd.path());
+    let until = Instant::now() + Duration::from_secs(20);
+    let printed = loop {
+        let out = Command::new(env!("CARGO_BIN_EXE_rally"))
+            .arg("roster")
+            .env("RALLY_MARSHAL_ADDRESS", &address)
+            .env_remove("RALLY_ROSTER_FROM")
+            .output()
+            .expect("rally runs");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let printed: Value = serde_json::from_slice(&out.stdout).expect("JSON");
+        if !sessions(&printed).is_empty() {
+            break printed;
+        }
+        assert!(
+            Instant::now() < until,
+            "the shim's session never reached `rally roster`"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    println!("rally roster: {printed:#}");
+    assert!(printed["read_at"].as_i64().is_some_and(|at| at > 0));
+    assert_eq!(printed["read_with"], json!(["marshal"]));
+    let rows = sessions(&printed);
+    assert_eq!(rows.len(), 1, "one shim, one row, and none for Rally");
+    assert_eq!(rows[0]["session_id"], TEST_SESSION_ID);
+    assert_eq!(rows[0]["recorded"]["bound_to_connection"], true);
+}
+
+#[test]
 #[ignore = "part of the RAL-199 e2e run against Marshal"]
 fn an_unreachable_daemon_is_said_at_once_and_a_silent_one_within_the_limit() {
     let address = format!("ws://127.0.0.1:{}", free_port());

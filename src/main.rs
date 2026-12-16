@@ -347,6 +347,12 @@ enum Command {
         #[arg(long, env = "RALLY_LEVI", default_value = "levi")]
         levi: PathBuf,
     },
+    /// Marshal's roster as Rally reads it (RAL-207), read-only: every source in RALLY_ROSTER_FROM
+    /// (by default Rally reading Marshal's daemon itself, RAL-199), merged, stale rows left out,
+    /// printed as JSON in `marshal-roster`'s shape, `{read_at, sessions}`, with `stale_sessions`,
+    /// `read_with` and `passed_over` beside. It registers nothing and puts no row on the roster.
+    /// Needs no pairing. Fails, saying why for each source, when none gives a roster.
+    Roster,
     /// The operator designates the watchman, or with --end ends the designation (RAL-51). It prints
     /// the statement, then signs it with `ssh-keygen -Y sign` and the key given, which asks for
     /// Touch ID when the key is Secretive's. See docs/designation.md.
@@ -1244,6 +1250,22 @@ fn main() -> ExitCode {
             Err(error) => {
                 eprintln!("rally: {}", escape_for_terminal(&error));
                 ExitCode::from(2)
+            }
+        };
+    }
+    if let Command::Roster = &cli.command {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_millis() as i64);
+        return match rally::shims::roster_now(&rally::shims::from_env(), now_ms) {
+            Ok(roster) => {
+                let text = serde_json::to_string_pretty(&roster).unwrap_or_default();
+                println!("{}", escape_for_terminal(&text));
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("rally: {}", escape_for_terminal(&error));
+                ExitCode::FAILURE
             }
         };
     }
@@ -4214,6 +4236,7 @@ fn run(cli: Cli) -> Result<String, Box<dyn std::error::Error>> {
         Command::Init { .. } => unreachable!("handled before the ledger is opened"),
         Command::SessionStart { .. }
         | Command::Levi { .. }
+        | Command::Roster
         | Command::CheckGithubToken { .. }
         | Command::WaitGreen { .. } => {
             unreachable!("handled in main")
