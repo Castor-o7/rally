@@ -26,9 +26,17 @@ serde = { version = "1.0.229", features = ["derive", "rc"] }
 serde_json = "1.0.154"
 sha2 = "0.11.1"
 ssh-key = { version = "0.6.7", default-features = false, features = ["std", "ecdsa", "p256", "ed25519"] }
+tao = { version = "0.38.0", optional = true }
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "sync", "time"] }
 ureq = { version = "3.5.1", default-features = false, features = ["rustls"] }
 uuid = "1.29.0"
+wry = { version = "0.58.2", optional = true }
 
 [dev-dependencies]
 tempfile = "3.27.0"
+
+[features]
+# `rally view --window` (RAL-208): the viewer in a window of its own, a system webview
+# (WebKitGTK on Linux, WKWebView on macOS). `--no-default-features` builds without it.
+default = ["window"]
+window = ["dep:wry", "dep:tao"]

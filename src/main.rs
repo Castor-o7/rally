@@ -23,6 +23,7 @@ use rally::views::{self, Page};
 use rally::web::{
     self, BackupWatch, DEFAULT_PROJECTS, LedgerReader, LocalSummaries, PastReader, Project,
 };
+use rally::window;
 
 /// A ledger of progress for a muster of agents.
 #[derive(Parser)]
@@ -161,7 +162,8 @@ enum Command {
               default_values_t = web::DEFAULT_ROSTER_FROM.map(String::from))]
         roster_from: Vec<String>,
     },
-    /// Open the viewer in your browser, signed in, starting it first if it isn't running (RAL-82).
+    /// Open the viewer in your browser, or with --window in a window of its own (RAL-208), signed
+    /// in, starting it first if it isn't running (RAL-82).
     /// It's restarted when it runs another build or other settings. Settings given here are
     /// remembered in view-settings.json beside the pairing, so next time `rally view` alone is enough.
     /// The viewer keeps running after this ends; its output is in view.log there.
@@ -195,9 +197,21 @@ enum Command {
         key_file: Option<PathBuf>,
         /// The browser to open it in, such as `flatpak run com.google.Chrome`, instead of the
         /// desktop's default (xdg-open).
-        #[arg(long)]
+        #[arg(long, conflicts_with = "window")]
         browser: Option<String>,
+        /// Open it in a window of its own instead of a browser: a plain, movable, resizable window
+        /// that remembers its size and place (RAL-208). It signs in as a browser would.
+        #[arg(long, conflicts_with_all = ["stop", "no_open"])]
+        window: bool,
+        /// With --window, the viewer route to open at: `inbox/<record>`, `team/<name>`,
+        /// `story/<ID>` or `project/<PREFIX>`. A window that's already open is brought forward
+        /// and goes there, rather than a second one opening.
+        #[arg(long, requires = "window", value_name = "ROUTE")]
+        at: Option<String>,
     },
+    /// The window `rally view --window` opens, reading the viewer's address from its input.
+    #[command(hide = true)]
+    ViewWindow,
     /// On the service's host, add a machine and write its pair code to a private file.
     AddMachine {
         name: String,
@@ -3842,6 +3856,14 @@ fn host_ticker(location: Location, credential: String) -> web::Ticker {
     })
 }
 
+/// Where `rally view` opens the viewer: a browser (the desktop's default, or the one named), or a
+/// window of its own (RAL-208).
+enum Open {
+    Browser(Option<String>),
+    /// A window, going to the route if one is given.
+    Window(Option<String>),
+}
+
 /// `rally view` (RAL-82): makes sure the viewer runs this build with these settings, then opens it.
 fn view_command(
     config: &Path,
@@ -3849,7 +3871,7 @@ fn view_command(
     restart: bool,
     stop: bool,
     no_open: bool,
-    browser: Option<String>,
+    open: Open,
 ) -> Result<String, Box<dyn std::error::Error>> {
     // Not viewer.json: that name is the viewer's read-only pairing, beside client.json.
     let saved_path = config.with_file_name(view::SETTINGS_FILE);
@@ -3931,12 +3953,40 @@ fn view_command(
             notes.push(format!("started the viewer (process {pid}) at {bind}"));
         }
     }
+    // An open window is brought forward, and taken to the route, rather than a second opened. Its
+    // session outlives a restart of the viewer, so it needs no code.
+    if let Open::Window(route) = &open {
+        let files = window::Files::beside(config);
+        if window::steer(&files.socket, route.as_deref()) {
+            notes.push(match route {
+                Some(route) => format!("brought the open window forward, at {route}"),
+                None => "brought the open window forward".to_owned(),
+            });
+            return Ok(
+                json!({"viewer": format!("http://{bind}/"), "window": "reused",
+                             "notes": notes})
+                .to_string(),
+            );
+        }
+    }
     let key_file = settings
         .key_file
         .clone()
         .unwrap_or_else(|| config.with_file_name("web-key"));
     let login: Value = serde_json::from_str(&web_login(&bind, &key_file)?)?;
     let url = login["open"].as_str().ok_or("the viewer gave no address")?;
+    let browser = match open {
+        Open::Browser(browser) => browser,
+        Open::Window(route) => {
+            let files = window::Files::beside(config);
+            let global = vec!["--config".to_owned(), config.display().to_string()];
+            let pid = window::start(&exe, &global, url, route.as_deref(), &files)?;
+            notes.push(format!("opened the viewer's window (process {pid})"));
+            return Ok(json!({"viewer": format!("http://{bind}/"), "window": pid,
+                             "notes": notes, "log": files.log})
+            .to_string());
+        }
+    };
     let opened = !no_open && view::open(url, browser.as_deref()).is_ok();
     let mut out = json!({"viewer": format!("http://{bind}/"), "opened": opened, "notes": notes,
                          "log": log});
@@ -4267,7 +4317,18 @@ fn run(cli: Cli) -> Result<String, Box<dyn std::error::Error>> {
             watchman_summaries,
             key_file,
             browser,
+            window,
+            at,
         } => {
+            if let Some(route) = &at
+                && !window::valid_route(route)
+            {
+                return Err(format!(
+                    "--at takes a viewer route such as inbox/5846, team/<name> or story/YGG-43, \
+                     not {route:?}"
+                )
+                .into());
+            }
             if location.is_some() {
                 return Err(
                     "rally view reads through the pairing; on the host, use rally web --db".into(),
@@ -4297,7 +4358,17 @@ fn run(cli: Cli) -> Result<String, Box<dyn std::error::Error>> {
                 watchman_summaries: absolute(watchman_summaries),
                 key_file: absolute(key_file),
             };
-            return view_command(&config, &given, restart, stop, no_open, browser);
+            let open = if window {
+                Open::Window(at)
+            } else {
+                Open::Browser(browser)
+            };
+            return view_command(&config, &given, restart, stop, no_open, open);
+        }
+        Command::ViewWindow => {
+            let config = config_path(cli.config)?;
+            window::run(&window::Files::beside(&config))?;
+            return Ok(json!({"window": "closed"}).to_string());
         }
         Command::Backup { to, max_age_hours } => {
             if location.is_some() {

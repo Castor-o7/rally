@@ -1602,3 +1602,11 @@ principles named were durable, accurate and reactive. Found in rally 0x7 by plus
   `postgres:16` ("authentication required"). Done when: the workflow's service image is
   `public.ecr.aws/docker/library/postgres:16` (the same image and tag, no credentials) with a comment saying why,
   and `check` is green on its own PR.
+- [ ] **RAL-208: `rally view --window`, the viewer in a window of its own.** From Josh (2026-12-16, rally 0xD): a way
+  to view the dashboard without the browser, a minimal window that's movable and resizable. Done when:
+  `rally view --window` starts the viewer as `rally view` does and opens it in a native window (wry and tao: the
+  system webview, so macOS too) with no browser chrome, signed in through the code page's button with the same
+  read-only pairing; it keeps its size and place across runs; links off the viewer go to the desktop's browser;
+  `--at inbox/<record>|team/<name>|story/<ID>` opens it marked and scrolled to that item (for the cockpit's
+  "Open in Rally"), and a second call reuses an open window rather than stacking one; with unit tests of the
+  route, geometry and reuse rules, a headless Chrome test of the routes, and a still of the window signed in.

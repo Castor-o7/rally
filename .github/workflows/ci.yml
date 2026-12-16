@@ -64,9 +64,14 @@ jobs:
           bin="$(ls -d /usr/lib/postgresql/*/bin | sort -V | tail -n 1)"
           test -x "$bin/initdb" && test -x "$bin/pg_ctl"
           echo "RALLY_TEST_PG_BIN=$bin" >> "$GITHUB_ENV"
+      # `rally view --window` (RAL-208) builds against WebKitGTK 4.1.
+      - name: WebKitGTK
+        run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev
       - run: cargo fmt --all -- --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
+      - name: Builds without the window
+        run: cargo check --no-default-features
 
   # Dependency audit (RAL-60): advisories, licences, bans and sources, as configured in deny.toml,
   # where every ignored advisory says why. cargo-deny is built from crates.io at a pinned version,

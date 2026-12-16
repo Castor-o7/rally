@@ -67,3 +67,4 @@ pub mod wait_green;
 pub mod wake;
 pub mod watchman_brief;
 pub mod web;
+pub mod window;
