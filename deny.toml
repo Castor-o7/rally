@@ -20,6 +20,13 @@ ignore = [
     # an unmaintained notice, not a vulnerability: no flaw is reported in the code Rally runs. Drop
     # this entry once myko and postgres-types move to jiff or time.
     { id = "RUSTSEC-2026-0543", reason = "unmaintained, not a vulnerability; only through myko, postgres-types and rquickjs-core; review by 2027-02-17" },
+    # curve25519-dalek 4.1.3, through ssh-key 0.6.7 -> ed25519-dalek 2.2.0. A wrong result from a
+    # scalar multiplication in the AVX-512 backend; every version to 5.0.0 is listed, and ed25519-dalek
+    # 2 can't take 5. In 4.0.0-4.1.3 that backend is compiled in only by a nightly toolchain (the
+    # advisory's own table), and Rally is built with stable everywhere: CI's rust-toolchain@stable,
+    # and rustup's stable on Murph. And as for RUSTSEC-2026-0387, Rally only verifies the operator's
+    # designation signatures, on public data, and never signs. Drop it with ssh-key 0.7 (RAL-209).
+    { id = "RUSTSEC-2026-0620", reason = "AVX-512 backend is nightly-only in 4.1.3 and Rally builds with stable; verify-only; review by 2027-03-16" },
 ]
 
 [licenses]
