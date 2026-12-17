@@ -1732,6 +1732,12 @@ principles named were durable, accurate and reactive. Found in rally 0x7 by plus
   reason naming the missing Actions: read permission; other refusals are retried; docs/evidence.md gives the
   operator's token Actions: read; with stub-GitHub tests of each. The operator's token change comes after the
   deploy, so its effect shows.
+
+- [ ] **RAL-230: A refusal's status says input, permission or state, and one full-hash rule.** From the 0xF
+  triage (item 18: J9, J10). Every refusal was a 409, which reads as a race, and seven modules checked a full commit
+  three different ways. Done when: the service answers 422 for malformed input, 403 for a writer who may not make
+  the change, and 409 for state, by `LedgerError::status`, documented in docs/service.md; and every module that
+  takes a full commit uses `ledger::is_full_commit` (40 or 64 hex digits); with unit and service tests.
 - [ ] **RAL-226: A submission shows its diff against main, and flags reverting someone's merge.** From the 0xF
   audit (triage W11, issue 1.26: a soft-reset revert slipped into a submission), as the watchman scoped it.
   Done when: `rally submit` and `rally amend` read the evidence commit's diff against its merge base with the

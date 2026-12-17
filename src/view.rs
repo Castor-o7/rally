@@ -128,7 +128,7 @@ fn short(build: &str) -> String {
 /// Which build a binary is (RAL-100): the commit it was built from when that was a clean checkout,
 /// since two builds of one commit aren't byte-identical, and otherwise the file's SHA-256.
 pub fn build_id(commit: &str, path: &Path) -> Result<String, String> {
-    if commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if crate::ledger::is_full_commit(commit) {
         return Ok(format!("commit:{commit}"));
     }
     let bytes = std::fs::read(path).map_err(|e| format!("can't read {}: {e}", path.display()))?;

@@ -1393,6 +1393,39 @@ pub enum LedgerError {
     },
 }
 
+impl LedgerError {
+    /// The HTTP status the service refuses with (0xF triage J9): 422 for input that's malformed
+    /// whatever the ledger holds, 403 for a writer who may not make this change, and 409 for a
+    /// change the ledger's current state refuses. Before, every refusal was a 409, which reads as
+    /// a race. None of the three is retried.
+    pub fn status(&self) -> u16 {
+        match self {
+            Self::InvalidChange(_)
+            | Self::InvalidStoryId(..)
+            | Self::EmptyField(_)
+            | Self::TooLong { .. }
+            | Self::ControlCharacter(_)
+            | Self::InvisibleCharacter { .. }
+            | Self::SecretLike { .. }
+            | Self::InvalidCommit { .. }
+            | Self::MissingCommit { .. }
+            | Self::InvalidRallyProjects
+            | Self::InvalidRallyTeams
+            | Self::InvalidAway { .. }
+            | Self::InvalidDesignation(..)
+            | Self::InvalidRequestKey => 422,
+            Self::WrongTeam { .. }
+            | Self::WrongKind { .. }
+            | Self::SelfVerification { .. }
+            | Self::NotTheRequester { .. }
+            | Self::NotTheSubmitter { .. }
+            | Self::ReaderIsAuthor { .. }
+            | Self::NotOwnTeam { .. } => 403,
+            _ => 409,
+        }
+    }
+}
+
 impl fmt::Display for LedgerError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -5008,6 +5041,13 @@ fn has_leading_zero(id: &str) -> bool {
 /// A full commit hash: 40 hex digits, or 64 for a SHA-256 repository. Short hashes are refused,
 /// since one can come to name two commits.
 fn is_commit(commit: &str) -> bool {
+    is_full_commit(commit)
+}
+
+/// The one full-hash rule (0xF triage J10): a commit given in full, 40 hex digits (SHA-1) or 64
+/// (SHA-256), either case. Every module that takes a full commit uses this, so none refuses what
+/// another accepts. Commits are lowercased where they're stored.
+pub fn is_full_commit(commit: &str) -> bool {
     matches!(commit.len(), 40 | 64) && commit.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
@@ -9247,5 +9287,28 @@ mod tests {
                 "{why}"
             );
         }
+    }
+
+    /// 0xF triage J10: one full-hash rule, SHA-1 or SHA-256, either case.
+    #[test]
+    fn a_full_commit_is_40_or_64_hex_digits() {
+        assert!(is_full_commit(&"a".repeat(40)));
+        assert!(is_full_commit(&"A".repeat(64)));
+        assert!(!is_full_commit(&"a".repeat(39)));
+        assert!(!is_full_commit(&"a".repeat(41)));
+        assert!(!is_full_commit(&"g".repeat(40)));
+        assert!(!is_full_commit("abc1234"));
+        assert!(!is_full_commit(""));
+    }
+
+    /// 0xF triage J9: each refusal's HTTP status by its kind.
+    #[test]
+    fn each_refusal_has_the_status_of_its_kind() {
+        assert_eq!(LedgerError::EmptyField("note").status(), 422);
+        assert_eq!(LedgerError::ControlCharacter("note").status(), 422);
+        assert_eq!(LedgerError::InvalidChange("x".into()).status(), 422);
+        assert_eq!(LedgerError::InvalidRequestKey.status(), 422);
+        assert_eq!(LedgerError::InvalidItemTarget(9).status(), 409);
+        assert_eq!(LedgerError::NoRallyOpen.status(), 409);
     }
 }

@@ -133,7 +133,7 @@ pub fn parse(evidence: &str) -> Result<(String, String), String> {
     if !name_ok(owner) || !name_ok(name) {
         return Err("the evidence's repository isn't owner/repo".into());
     }
-    if !matches!(commit.len(), 40 | 64) || !commit.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if !crate::ledger::is_full_commit(commit) {
         return Err("the evidence's commit isn't a full hash".into());
     }
     Ok((repo.to_owned(), commit.to_ascii_lowercase()))
