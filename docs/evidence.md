@@ -69,6 +69,10 @@ reads that head and records it:
 rally read-merged <STORY> --commit <latest merged commit> --note "what changed since the verify" [--team <team>]
 ```
 
+`--commit` takes the full hash, or an abbreviation of at least 4 hex digits that the checkout in the current
+directory expands to one commit (`git rev-parse --verify`; 0xF triage W2). The full hash is what's recorded. An
+ambiguous abbreviation, or one the checkout doesn't have, is refused: fetch, or give the full hash.
+
 It's a verified-kind record of its own, under the reader's own name and credential, shown as `merged_reads` beside
 the verification rather than added to it, so a watchman after the one who verified can write it, and so can the
 verifier. It must name the story's latest recorded merge, which the verification mustn't already cover, and it's

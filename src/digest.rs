@@ -1001,6 +1001,11 @@ struct Section {
 /// so the commit itself is what landed.
 pub type Landed<'a> = &'a dyn Fn(&str, &str) -> Result<Option<(String, String)>, String>;
 
+/// 0xF triage W2: whether commit `landed` in `repo` brought the same change as `verified`, as
+/// `rally rebased` judges it (RAL-225): each compared from the landed commit's first parent, so a
+/// rebase or a clean merge of main that changes nothing more reads as the change verified.
+pub type SameChange<'a> = &'a dyn Fn(&str, &str, &str) -> Result<bool, String>;
+
 /// An open pull request (RAL-105): its number, head commit, base branch and link.
 #[derive(Clone, Debug, PartialEq)]
 pub struct OpenPr {
@@ -1102,6 +1107,9 @@ pub struct Reads<'a> {
     pub stories: &'a Value,
     /// What landed, for those (RAL-31).
     pub landed: Landed<'a>,
+    /// W2: compares what landed with what was verified, when it isn't a commit verified. `None`
+    /// says the plain "not a commit verified".
+    pub same_change: Option<SameChange<'a>>,
     /// What the base's CI said after merges (RAL-102), from [`check_ci`].
     pub ci: &'a [String],
     /// Verified stories whose open pull request is behind its base (RAL-105), from
@@ -1120,7 +1128,12 @@ pub struct Reads<'a> {
 /// never the commit read, so the pull request that landed it is looked up: it's covered when its
 /// head at merge time was read, or when its own merge or squash commit is the one verified. `None`
 /// when covered, or when the story has no verification to compare with.
-fn landed_note(story: &Value, merged: &str, landed: Landed) -> Option<String> {
+fn landed_note(
+    story: &Value,
+    merged: &str,
+    landed: Landed,
+    same_change: Option<SameChange>,
+) -> Option<String> {
     // A service older than RAL-67 gives only the mismatch's verified commit.
     let verified: Vec<&str> = match story["verified_commits"].as_array() {
         Some(commits) => commits.iter().filter_map(Value::as_str).collect(),
@@ -1143,8 +1156,24 @@ fn landed_note(story: &Value, merged: &str, landed: Landed) -> Option<String> {
     let Ok((repo, _)) = crate::evidence::parse(evidence) else {
         return Some("; what landed couldn't be checked: no repository in the evidence".into());
     };
+    // W2: what landed may be a rebase or a merge of main that brought the change verified, and
+    // nothing more; it says so instead of "not a commit verified". An error compares as different.
+    let same_as = |landed: &str| {
+        let same = same_change?;
+        verified
+            .iter()
+            .find(|v| same(&repo, v, landed) == Ok(true))
+            .map(|v| short(v))
+    };
     match landed(&repo, merged) {
         Ok(Some((head, merge))) if covers(&head) || covers(&merge) => None,
+        Ok(Some((head, merge))) if let Some(read) = same_as(&merge) => Some(format!(
+            "; landed {} [observed], the same change as {read}, the commit verified [observed]",
+            short(&head)
+        )),
+        Ok(None) if let Some(read) = same_as(merged) => Some(format!(
+            "; the same change as {read}, the commit verified [observed]"
+        )),
         Ok(Some((head, _))) => Some(format!(
             "; landed {} [observed], not a commit verified, {read}",
             short(&head)
@@ -1324,6 +1353,7 @@ pub fn render(
                     &reads.stories["stories"][&story],
                     &r.text("commit"),
                     reads.landed,
+                    reads.same_change,
                 )
                 .unwrap_or_default();
                 let batch = reads.stories["stories"][&story]["landed_in_batch"]
@@ -2063,6 +2093,7 @@ mod tests {
             handover: &handover,
             stories: &stories,
             landed: &landed,
+            same_change: None,
             ci: &["- RAL-2 merged at bbbbbbb: left the base red".to_owned()],
             behind: &[],
             handover_told: None,
@@ -2112,6 +2143,7 @@ mod tests {
             handover: &handover,
             stories: &stories,
             landed: &landed,
+            same_change: None,
             ci: &[],
             behind: &[],
             handover_told: None,
@@ -2194,6 +2226,7 @@ mod tests {
             handover: &handover,
             stories: &stories,
             landed: &landed,
+            same_change: None,
             ci: &[],
             behind: &[],
             handover_told: None,
@@ -2377,6 +2410,7 @@ mod tests {
             handover: &empty,
             stories: &empty,
             landed: &landed,
+            same_change: None,
             ci: &[],
             behind: &lines,
             handover_told: None,
@@ -2413,6 +2447,7 @@ mod tests {
             handover: &empty,
             stories: &empty,
             landed: &landed,
+            same_change: None,
             ci: &[],
             behind: &[],
             handover_told: None,
@@ -2455,6 +2490,7 @@ mod tests {
             handover: &empty,
             stories: &empty,
             landed: &landed,
+            same_change: None,
             ci: &lines,
             behind: &[],
             handover_told: None,
@@ -2687,6 +2723,7 @@ mod tests {
             handover: &handover,
             stories: &stories,
             landed: &landed,
+            same_change: None,
             ci: &[],
             behind: &[],
             handover_told: None,
@@ -2719,6 +2756,7 @@ mod tests {
                 handover: &handover,
                 stories: &stories,
                 landed: &landed,
+                same_change: None,
                 ci: &[],
                 behind: &[],
                 handover_told: told,
@@ -2890,18 +2928,21 @@ mod tests {
             move |_: &str, _: &str| Ok(Some((head.to_owned(), merge.to_owned())))
         };
         // No verification to compare with.
-        assert_eq!(landed_note(&json!({}), "m", &pr("x", "m")), None);
+        assert_eq!(landed_note(&json!({}), "m", &pr("x", "m"), None), None);
         // A service older than RAL-67: the mismatch's verified commit is used.
         let old = json!({"commit_differs": {"verified": "abc", "merged": "m"},
                          "evidence": {"text": format!("o/r@{}", "a".repeat(40))}});
-        assert!(landed_note(&old, "m", &pr("def", "m")).is_some());
-        assert_eq!(landed_note(&old, "m", &pr("abc", "m")), None);
+        assert!(landed_note(&old, "m", &pr("def", "m"), None).is_some());
+        assert_eq!(landed_note(&old, "m", &pr("abc", "m"), None), None);
         // Merged as the commit verified.
-        assert_eq!(landed_note(&story(&["m"]), "m", &pr("x", "m")), None);
+        assert_eq!(landed_note(&story(&["m"]), "m", &pr("x", "m"), None), None);
         // Squashed from the head read.
-        assert_eq!(landed_note(&story(&["abc"]), "m", &pr("abc", "m")), None);
+        assert_eq!(
+            landed_note(&story(&["abc"]), "m", &pr("abc", "m"), None),
+            None
+        );
         // A push after the read.
-        let note = landed_note(&story(&["abc"]), "m", &pr("def", "m")).unwrap();
+        let note = landed_note(&story(&["abc"]), "m", &pr("def", "m"), None).unwrap();
         assert!(
             note.contains("landed def") && note.contains("abc"),
             "{note}"
@@ -2909,7 +2950,7 @@ mod tests {
         // Pushed straight to the branch, no pull request.
         let none = |_: &str, _: &str| -> Result<Option<(String, String)>, String> { Ok(None) };
         assert!(
-            landed_note(&story(&["abc"]), "m", &none)
+            landed_note(&story(&["abc"]), "m", &none, None)
                 .unwrap()
                 .contains("no pull request")
         );
@@ -2917,7 +2958,7 @@ mod tests {
         let fail = |_: &str, _: &str| -> Result<Option<(String, String)>, String> {
             Err("gh: timed out".into())
         };
-        let note = landed_note(&story(&["abc"]), "m", &fail).unwrap();
+        let note = landed_note(&story(&["abc"]), "m", &fail, None).unwrap();
         assert!(
             note.contains("couldn't be checked: gh: timed out"),
             "{note}"
@@ -2925,10 +2966,46 @@ mod tests {
         // Evidence with no repository.
         let bare = json!({"verified_commits": ["abc"], "evidence": {"text": "x"}});
         assert!(
-            landed_note(&bare, "m", &pr("abc", "m"))
+            landed_note(&bare, "m", &pr("abc", "m"), None)
                 .unwrap()
                 .contains("no repository")
         );
+    }
+
+    /// 0xF triage W2: a rebased or merged-in landing that brought the change verified says so,
+    /// instead of "not a commit verified". The comparison is asked of what landed: the pull
+    /// request's merge or squash commit, or the merged commit when no pull request landed it.
+    #[test]
+    fn what_landed_with_the_change_verified_says_the_same_change() {
+        let story = json!({"verified_commits": ["abc"],
+                           "evidence": {"text": format!("o/r@{}", "a".repeat(40))}});
+        let pr = |_: &str, _: &str| Ok(Some(("def".to_owned(), "mmm".to_owned())));
+        let asked = std::cell::RefCell::new(Vec::new());
+        let same = |repo: &str, verified: &str, landed: &str| {
+            asked
+                .borrow_mut()
+                .push(format!("{repo} {verified} {landed}"));
+            Ok(true)
+        };
+        let note = landed_note(&story, "mmm", &pr, Some(&same)).unwrap();
+        assert!(
+            note.contains("landed def") && note.contains("the same change as abc"),
+            "{note}"
+        );
+        assert!(!note.contains("not a commit verified"), "{note}");
+        assert_eq!(asked.borrow().as_slice(), ["o/r abc mmm".to_string()]);
+        // Pushed straight: the merged commit itself is compared.
+        let none = |_: &str, _: &str| -> Result<Option<(String, String)>, String> { Ok(None) };
+        let note = landed_note(&story, "zzz", &none, Some(&same)).unwrap();
+        assert!(note.contains("the same change as abc"), "{note}");
+        assert!(!note.contains("no pull request"), "{note}");
+        // A different change, or a comparison that failed, keeps the old line.
+        let differs = |_: &str, _: &str, _: &str| Ok(false);
+        let failed = |_: &str, _: &str, _: &str| Err("gh: timed out".to_owned());
+        for check in [&differs as SameChange, &failed] {
+            let note = landed_note(&story, "mmm", &pr, Some(check)).unwrap();
+            assert!(note.contains("not a commit verified"), "{note}");
+        }
     }
 
     /// RAL-67: RAL-22 merged in #123 (head 7fc4bef, merge fef242d) and #127 (squash bee9f46), with
@@ -2944,15 +3021,15 @@ mod tests {
         };
         let evidence = json!({"text": format!("Castor-o7/rally@{}", "a".repeat(40))});
         let before = json!({"verified_commits": ["bee9f46"], "evidence": evidence});
-        assert!(landed_note(&before, "fef242d", &lookup).is_some());
-        assert_eq!(landed_note(&before, "bee9f46", &lookup), None);
+        assert!(landed_note(&before, "fef242d", &lookup, None).is_some());
+        assert_eq!(landed_note(&before, "bee9f46", &lookup, None), None);
         assert_eq!(
-            landed_note(&before, "c0ffee1", &lookup),
+            landed_note(&before, "c0ffee1", &lookup, None),
             None,
             "#127 by its squash commit"
         );
         let after = json!({"verified_commits": ["bee9f46", "7fc4bef"], "evidence": evidence});
-        assert_eq!(landed_note(&after, "fef242d", &lookup), None);
+        assert_eq!(landed_note(&after, "fef242d", &lookup, None), None);
     }
 
     /// RAL-79: a part in review is listed as "<story> part k/n", so readers see it while the
@@ -2971,6 +3048,7 @@ mod tests {
             handover: &empty,
             stories: &empty,
             landed: &landed,
+            same_change: None,
             ci: &[],
             behind: &[],
             handover_told: None,
@@ -2993,6 +3071,7 @@ mod tests {
             handover: &empty,
             stories: &empty,
             landed: &landed,
+            same_change: None,
             ci: &[],
             behind: &[],
             handover_told: None,

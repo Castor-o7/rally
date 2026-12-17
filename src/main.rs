@@ -998,7 +998,9 @@ enum Command {
     /// including a watchman after the one who verified.
     ReadMerged {
         story: String,
-        /// The full hash of the story's latest recorded merge.
+        /// The story's latest recorded merge: its full hash, or an abbreviation that the checkout
+        /// in the current directory expands to one commit (0xF triage W2). The full hash is
+        /// recorded.
         #[arg(long)]
         commit: String,
         #[arg(long)]
@@ -2517,6 +2519,19 @@ fn rebased_value(
     out
 }
 
+/// 0xF triage W2, for the digest: whether `landed` brought the same change as `verified`, judged as
+/// `rally rebased` judges a head already on main (RAL-225): both compared on GitHub from the landed
+/// commit's first parent.
+fn same_change_on_github(repo: &str, verified: &str, landed: &str) -> Result<bool, String> {
+    if !rally::ledger::is_full_commit(verified) || !rally::ledger::is_full_commit(landed) {
+        return Err("compares full commits only".into());
+    }
+    let from = web::first_parent(repo, landed)?.ok_or("the landed commit has no parent")?;
+    let v = web::compare_files(repo, &from, verified)?;
+    let h = web::compare_files(repo, &from, landed)?;
+    Ok(rally::rebased::from_github(&v, &h)["verdict"] == "same change")
+}
+
 /// The designation report: the host's own, unchecked, or the service's.
 fn designation_value(
     location: Option<&Location>,
@@ -3339,6 +3354,7 @@ fn digest_pass(
                             handover: &handover,
                             stories: &stories,
                             landed: &web::pr_head,
+                            same_change: Some(&same_change_on_github),
                             ci: &ci.lines,
                             behind: &behind,
                             handover_told: told,
@@ -3360,6 +3376,7 @@ fn digest_pass(
                         handover: &handover,
                         stories: &stories,
                         landed: &web::pr_head,
+                        same_change: Some(&same_change_on_github),
                         ci: &ci.lines,
                         behind: &behind,
                         handover_told: told,
@@ -5879,6 +5896,8 @@ fn run(cli: Cli) -> Result<String, Box<dyn std::error::Error>> {
             note,
             team,
         } => {
+            // W2: an abbreviation is expanded here, by git, so the ledger keeps full hashes.
+            let commit = rally::gate::expand_commit(&std::env::current_dir()?, &commit)?;
             let mut body =
                 json!({"change": "read_merged", "story": story, "commit": commit, "note": note});
             if let Some(team) = team {
