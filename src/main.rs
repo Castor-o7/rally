@@ -3221,6 +3221,8 @@ fn digest_pass(
             {
                 stories_read = Some(all_stories()?);
             }
+            // RAL-222: a merge corrected since it was taken in is withdrawn, and said so.
+            let withdrawn = rally::digest::withdraw_corrected(&mut kept, &recs);
             let before_ci = kept.ci.clone();
             // Projects whose gate isn't CI on GitHub are told once, not looked for (RAL-161).
             // Projects gated on this machine are told from the gate's files and git (RAL-180).
@@ -3237,6 +3239,8 @@ fn digest_pass(
                 gates,
                 &gate_read,
             );
+            let mut ci = ci;
+            ci.lines.splice(0..0, withdrawn);
             if !ci.lines.is_empty() {
                 row["ci"] = json!(ci.lines);
             }

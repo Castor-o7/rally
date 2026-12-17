@@ -164,6 +164,13 @@ pass checks the base's CI on what landed, until it can say how it went:
   the watchman's [declared]. Merged: DSM-214 (batch 54), DSM-209", naming the batch each landed in where the
   watchman recorded one (`rally batch`). The line waits for a digest that's going anyway, and isn't lost if none
   goes that pass.
+- **A project with no CI at all** (RAL-222), such as YggdrasilSystem, says `"gate": "none"` in the projects
+  list. Its merges aren't looked for on GitHub and aren't told: no "no CI run" line, and no gate line.
+- **A merge record that's corrected** (RAL-222): an `annotate` or `correct` naming a merge record withdraws it,
+  since all a merge record says is that the merge happened. Its CI isn't chased, and "Merged" says it in place
+  of the merge: "RAL-217: merge record 6197 at 9dc6299 corrected by sparkling-pronghorn [declared], so not
+  counted as merged: "WRONG: …"". Corrected a pass after it was taken in, it's dropped from the chase with a
+  line saying so. Record the real merge as a new `merge` once it has happened.
 - **A story with no evidence when its merge is taken in** (claimed again, in parts, or merged before its closing
   submit, as `dsm-record-merges` records every DiscoSim car) takes its repository from its prefix's project in the
   projects list, and its line says so: "(its repository from the projects list [declared])" (RAL-180). Only a
