@@ -1723,6 +1723,26 @@ principles named were durable, accurate and reactive. Found in rally 0x7 by plus
   gives the key; a field a newer build added to a record or its source is noted as newer (read-only), not
   corrupt, extending RAL-213; docs say the key is a retry guard, not authentication, and when to turn the flag
   on; with record, ledger, service and CLI tests, including a retry after a restart.
+- [ ] **RAL-228: CI is read from workflow runs when check runs can't be.** The evidence check on RAL-226 said
+  "check runs can't be read with the service's GitHub token (GitHub answered 403)", so every RAL submission's CI
+  reads `none`: Castor-o7/rally is private and a fine-grained token has no Checks permission. Done when: on that
+  403 the check reads `actions/runs?head_sha=<commit>`, which a fine-grained token reads with Actions: read,
+  combines the workflow runs with the statuses as check runs are, waits for runs not yet started, and says CI was
+  read from workflow runs; refused for want of access too, it records from the statuses at once as before, with a
+  reason naming the missing Actions: read permission; other refusals are retried; docs/evidence.md gives the
+  operator's token Actions: read; with stub-GitHub tests of each. The operator's token change comes after the
+  deploy, so its effect shows.
+- [ ] **RAL-229: Rally's CI under its limit, measured before and after.** From the 0xF triage (item 17): the
+  check job ran at a median of 917 s and a max of 1085 s over the last 30 green runs, against a 20-minute
+  limit (90%). cargo test was 668 s of it (about 311 s compiling, the rest its binaries one after another) and
+  clippy 158 s, all compiled from nothing each run. Done when: dependencies' builds are cached between runs
+  (Swatinem/rust-cache, Marshal's pin), the tests run under cargo-nextest with the doctests on their own
+  (MAR-100's pin), the pass counts are the same (811 passed, 4 ignored), and hosted runs are measured cold and
+  warm against that baseline. Measured (run 49988544021): cold 772 s, warm 551 s (46% of the limit), the
+  same 817 passed and 4 skipped. Left for later: running the tests is now most of the job (267–325 s on the
+  runner's 4 threads, one 48 s test as the floor). A nextest profile with more threads than cores could cut
+  it, since these tests mostly wait on timers and Postgres, but only after a check that it doesn't make them
+  flaky.
 
 - [ ] **RAL-230: A refusal's status says input, permission or state, and one full-hash rule.** From the 0xF
   triage (item 18: J9, J10). Every refusal was a 409, which reads as a race, and seven modules checked a full commit
@@ -1745,3 +1765,7 @@ principles named were durable, accurate and reactive. Found in rally 0x7 by plus
   without the flag a submit carrying one is refused and the CLI doesn't send it; docs say when to turn the flag
   on; with git-backed tests of the soft-reset case, a stale base and an old deletion, and ledger, digest,
   service and CLI tests.
+- [ ] **RAL-232: Only a submit says whether its diff was recorded.** RAL-226 printed `"diff_recorded": false` on
+  every write through the service, noise on a ready or claim, found in the deploy-2 drill. Done when: only a
+  submit or amend, the writes that may carry a diff, says `diff_recorded`; with a service test of a ready, a claim
+  and a submit, which fails without the fix.

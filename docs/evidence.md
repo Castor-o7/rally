@@ -19,11 +19,17 @@ Evidence written as `owner/repo@<full commit>` (40 or 64 hex digits) is checked 
   `pending` is, until the wait runs out, and only then recorded, with the reason (RAL-132).
   When GitHub refuses the check runs with 403 "Resource not accessible by personal access token" (or "by
   integration"), the token can't read them at all: a fine-grained token has no Checks permission, so on a
-  private repository this never passes. The check doesn't try again until the wait runs out; it reads the
-  commit's statuses alone, records at once, and says so in the reason: check runs can't be read with the
-  service's token, so CI was read from commit statuses alone. A commit with no statuses then reads as `none`,
-  with "no CI reported", never as `passed` (RAL-147). Any other refusal of the check runs, such as a rate limit
-  (also a 403) or a bad token (401), is a failed read as before, tried again until the wait runs out.
+  private repository this never passes. Rally then reads the commit's GitHub Actions workflow runs in their
+  place, `GET /repos/{owner}/{repo}/actions/runs?head_sha=<commit>`, which a fine-grained token may read with
+  **Actions: read**, and which carry the same `status` and `conclusion` for CI that runs on Actions (RAL-228).
+  They're combined with the statuses as check runs are, no runs yet is waited for as before, and the reason
+  says CI was read from the workflow runs. When the workflow runs are refused for want of access too, the
+  check doesn't try again until the wait runs out; it reads the commit's statuses alone, records at once, and
+  says so in the reason, naming what the token lacks: check runs can't be read, nor workflow runs, which need
+  the token's Actions: read permission, so CI was read from commit statuses alone. A commit with no statuses
+  then reads as `none`, with "no CI reported", never as `passed` (RAL-147). Any other refusal of either, such
+  as a rate limit (also a 403) or a bad token (401), is a failed read as before, tried again until the wait
+  runs out.
 
 Evidence in any other form is recorded as `checkable: false`, with the reason. What a team didn't test goes in
 its own field, `rally submit --untested "..."`, not in the evidence.
@@ -158,10 +164,11 @@ head.
 
 ### The operator's step
 
-Create a fine-grained token, read-only, for the Castor-o7 repositories only, with **Contents**, **Commit
-statuses**, **Checks**, **Pull requests** and **Metadata**, all read. (Fine-grained tokens offer no **Checks**
-permission today, so private repositories' check runs stay unreadable and their CI is read from commit statuses
-alone, RAL-147.) Then, on Murph:
+Create a fine-grained token, read-only, for the Castor-o7 repositories only, with **Actions**, **Contents**,
+**Commit statuses**, **Pull requests** and **Metadata**, all read. (Fine-grained tokens offer no **Checks**
+permission, so private repositories' check runs stay unreadable; **Actions: read** lets Rally read their workflow
+runs instead, RAL-228. Without it, their CI is read from commit statuses alone, RAL-147. Actions: read grants no
+write, so `rally check-github-token` still passes.) Then, on Murph:
 
 ```sh
 sudo install -o root -g root -m 0644 /dev/stdin /etc/rally/github-token <<< '<the token>'
