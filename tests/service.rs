@@ -4526,3 +4526,120 @@ fn stalls_take_a_projects_own_locks_and_window_and_can_say_nothing() {
         "{out}"
     );
 }
+
+/// RAL-221, through a scratch service: a digest due but undelivered, because the watchman isn't
+/// on the roster, raises one urgent item in the operator's inbox once it has waited
+/// --alarm-after, raises no second one, and closes it once a digest goes.
+#[test]
+fn an_undelivered_digest_tells_the_operator_once_through_the_service() {
+    let service = start();
+    let pairing = service.add("a1", false);
+    let config = service.dir.path().join("client/config.json");
+    assert!(pair(&config, &pairing.code()).status.success());
+    let state = service.dir.path().join("client/digest-alarm.json");
+    // A fake marshal-shim: `gone` has no watchman on its roster and refuses the name; `back` has it.
+    let fake = |name: &str, has: bool| {
+        let path = service.dir.path().join(name).join("marshal-shim");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let (roster, tell) = if has {
+            (
+                r#"{"read_at": 1, "sessions": [{"session_id": "s-w", "nickname": "w"}]}"#,
+                "exit 0",
+            )
+        } else {
+            (
+                r#"{"read_at": 1, "sessions": []}"#,
+                "echo \"Error: no team or session named \\`$2\\` on the roster\" >&2; exit 1",
+            )
+        };
+        rally::script::write(
+            &path,
+            format!(
+                "#!/bin/sh\ncase \"$1\" in\n  roster) printf '%s' '{roster}' ;;\n  tell) {tell} ;;\n  *) exit 2 ;;\nesac\n"
+            ),
+        )
+        .unwrap();
+        path.display().to_string()
+    };
+    let (gone, back) = (fake("gone", false), fake("back", true));
+    let run = |args: &[&str], shim: &str| -> Value {
+        let out = rally()
+            .arg("--config")
+            .arg(&config)
+            .args(["--as", "tester"])
+            .args(args)
+            .env("RALLY_ROSTER_FROM", shim)
+            // Never a live Marshal daemon from a test.
+            .env(rally::marshal::OVERRIDE_ENV, nothing_listens())
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let state_arg = state.display().to_string();
+    let pass = |shim: &str| {
+        run(
+            &[
+                "digest",
+                "--quiet",
+                "1s",
+                "--max",
+                "1s",
+                "--alarm-after",
+                "1s",
+                "--watchman",
+                "w",
+                "--state-file",
+                &state_arg,
+            ],
+            shim,
+        )["watchmen"][0]
+            .clone()
+    };
+    let raised_items = || -> Vec<Value> {
+        run(&["inbox"], &gone)["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|item| item["raised_by"]["team"] == "rally-digest")
+            .cloned()
+            .collect()
+    };
+    let wait = |ms| std::thread::sleep(std::time::Duration::from_millis(ms));
+
+    // The first pass starts at the ledger's head; a record after it makes a digest due.
+    assert_eq!(pass(&gone)["decision"], "nothing new");
+    run(&["ready", "RAL-50"], &gone);
+    pass(&gone);
+    wait(1100);
+    let due = pass(&gone);
+    assert_eq!(due["decision"], "due, but sending failed", "{due}");
+    assert!(due["alarm"].is_null(), "{due}");
+    wait(1100);
+    let raised = pass(&gone);
+    let seq = raised["alarm"]["raised"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("{raised}"));
+    let items = raised_items();
+    assert_eq!(items.len(), 1, "{items:?}");
+    assert_eq!(items[0]["seq"], seq);
+    assert_eq!(items[0]["urgent"], true);
+    assert_eq!(items[0]["raised_by"]["name"], "rally-digest");
+    assert!(
+        items[0]["note"]
+            .as_str()
+            .unwrap()
+            .contains("no team or session named"),
+        "{items:?}"
+    );
+    assert!(pass(&gone)["alarm"].is_null(), "raised twice");
+    assert_eq!(raised_items().len(), 1);
+    let sent = pass(&back);
+    assert_eq!(sent["decision"], "sent", "{sent}");
+    assert_eq!(sent["alarm"]["closed"], seq, "{sent}");
+    assert!(raised_items().is_empty());
+}
