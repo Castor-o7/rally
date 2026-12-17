@@ -36,6 +36,40 @@ When a session was about to write as another (issues log 1.5 and 1.28), what sto
 own permission check, not Rally. Read every record's name and credential as the writer's account of itself, and
 take approvals from the operator directly, as `rally brief` says.
 
+## Every credential file agents use on Murph (RAL-227)
+
+Checked on 2026-12-17 (0xF triage J2). The operator ruled out a separate account, so these files stay where they
+are, owned by `joshd`. **Every session on the account can read every one of them.** Their modes keep out other
+accounts only (and `~` is 700, with `joshd` the only login account). That is the advisory model above: a mode
+is a guard rail, not a wall between sessions.
+
+| File | What it holds | Mode |
+|---|---|---|
+| `~/.config/rally/client.json` | the teams' shared pairing (credential `murph`) | 600 |
+| `~/.config/rally/watchman.json`, `josh.json` | the watchman's and the operator's pairings (`--rally-openers`) | 600 |
+| `~/.config/rally/viewer.json` | the viewer's pairing | 600 |
+| `~/.config/rally/web-key`, `web-key.sessions` | the viewer's web key and its sessions | 600 |
+| `~/.local/state/rally/machines.json` | the service's paired machines | 600 |
+| `~/.local/state/rally/key.pem`, `cert.pem` | the service's TLS key and certificate | 600 |
+| `~/.local/state/rally/db-password` | the `rally` Postgres role's password (`RALLY_DB_PASSWORD_FILE`) | 600 |
+| `~/.config/marshal/local-token` | Marshal's local token | 600 |
+| `~/.config/gh/hosts.yml` | `gh`'s GitHub token (directory 751) | 600 |
+| `~/.ssh/id_ed25519`, `rally-designation`, `marshal-fresh-vm` | private SSH keys | 600 (`.pub` 644) |
+| `~/.claude/.credentials.json`, `~/.claude.json` | the coding agent's own credentials | 600 |
+| Marshal's Postgres | no password: a Unix socket only (`listen_addresses=` empty), `peer` for local users, `scram-sha-256` for the `rally` role, TCP rejected. The socket is 777 inside `/run/user/1000` (700) | — |
+| Backups: `~/.local/state/db-backups`, `rally-backup`, `~/marshal-backups`, `~/muster-backups`, and the lamplighter's `rally-configs-*.tgz` | database dumps (every message and record) and a tarball of the pairings | 600 |
+
+Tightened on 2026-12-17, from 644 to 600: the lamplighter's `rally-configs-20261215.tgz` (it holds the pairings)
+and 15 Marshal database dumps in `~/marshal-backups` (11 `.sql`, 4 `.pgdump`). Nothing
+else that holds a secret was group- or world-readable. Not credentials, so left as they are: `~/.config/marshal`'s
+nickname, health, channel and waiter files (644), and the systemd drop-in `rally.service.d/github-token.conf`,
+which holds only the token file's path.
+
+**Outside the home directory, for the lamplighter (root):** `/etc/rally/github-token`, the service's GitHub token
+(`RALLY_GITHUB_TOKEN_FILE`), is `root:root 644`, readable by every account on the machine. It wants
+`root:joshd 640` or a copy under `~/.local/state/rally/` at 600. `/etc/rally/operator.pub` is a public key, 644 is
+right.
+
 ## What a separate account would change
 
 If the watchman's session, and the operator's tools, ran as a second Unix account that team sessions can't read:
