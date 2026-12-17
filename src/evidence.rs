@@ -27,13 +27,16 @@ pub enum Ci {
 }
 
 /// What one read of a commit's CI found: its state, and whether its check runs were left out
-/// because the token can't read them (RAL-147).
+/// because the token can't read them (RAL-147), and what was read in their place (RAL-228).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CiRead {
     pub ci: Ci,
-    /// GitHub refused the check runs for want of access, which is permanent for the token (a
-    /// fine-grained token has no Checks permission), so the state is the commit statuses' alone.
+    /// GitHub refused the check runs and the workflow runs for want of access, which is
+    /// permanent for the token, so the state is the commit statuses' alone.
     pub statuses_only: bool,
+    /// GitHub refused the check runs for want of access (a fine-grained token has no Checks
+    /// permission), and the commit's workflow runs were read in their place (RAL-228).
+    pub workflow_runs: bool,
 }
 
 impl From<Ci> for CiRead {
@@ -41,13 +44,21 @@ impl From<Ci> for CiRead {
         Self {
             ci,
             statuses_only: false,
+            workflow_runs: false,
         }
     }
 }
 
-/// What the record says when the check runs couldn't be read with the token (RAL-147).
+/// What the record says when neither the check runs nor the workflow runs could be read with the
+/// token (RAL-147, RAL-228): what the token lacks, and what Rally read instead.
 pub const CHECKS_UNREADABLE: &str = "check runs can't be read with the service's GitHub token \
-     (GitHub answered 403: Resource not accessible), so CI was read from commit statuses alone";
+     (GitHub answered 403: Resource not accessible), nor workflow runs, which need the token's \
+     Actions: read permission, which it lacks, so CI was read from commit statuses alone";
+
+/// What the record says when the commit's workflow runs stood in for its check runs (RAL-228).
+pub const FROM_WORKFLOW_RUNS: &str = "check runs can't be read with the service's GitHub token \
+     (GitHub answered 403), so CI was read from the commit's GitHub Actions workflow runs and \
+     statuses";
 
 /// The outcome of one check of a submission's evidence.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -220,6 +231,12 @@ pub fn check(forge: Option<&dyn Forge>, story: &str, evidence: &str) -> Outcome 
     match forge.ci(&repo, &commit) {
         Ok(read) => {
             outcome.ci = Some(read.ci);
+            if read.workflow_runs {
+                outcome.reason = Some(match outcome.reason.take() {
+                    Some(earlier) => format!("{earlier}; {FROM_WORKFLOW_RUNS}"),
+                    None => FROM_WORKFLOW_RUNS.to_owned(),
+                });
+            }
             if read.statuses_only {
                 outcome.statuses_only = true;
                 let why = if read.ci == Ci::None {
@@ -252,6 +269,18 @@ fn checks_inaccessible(body: &Value) -> bool {
     body["message"]
         .as_str()
         .is_some_and(|message| message.starts_with("Resource not accessible by"))
+}
+
+/// A list of workflow runs, as GitHub's `actions/runs` gives it, in the shape of a list of check
+/// runs, which carry the same `status` and `conclusion` (RAL-228).
+fn as_check_runs(workflow_runs: &Value) -> Value {
+    let runs: Vec<Value> = workflow_runs["workflow_runs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|run| serde_json::json!({"status": run["status"], "conclusion": run["conclusion"]}))
+        .collect();
+    serde_json::json!({ "check_runs": runs })
 }
 
 /// One state from GitHub's check runs and combined status: failed if any failed, pending if any
@@ -466,25 +495,42 @@ impl Forge for GitHub {
     }
 
     fn ci(&self, repo: &str, commit: &str) -> Result<CiRead, String> {
-        let (runs, statuses_only) = match self.get(&format!(
+        let refused = |status: u16, value: Value| {
+            format!(
+                "GitHub answered {status}: {}",
+                value["message"].as_str().unwrap_or("no reason given")
+            )
+        };
+        let (mut runs, mut statuses_only, mut workflow_runs) = match self.get(&format!(
             "/repos/{repo}/commits/{commit}/check-runs?per_page=100"
         ))? {
-            (200, runs) => (runs, false),
+            (200, runs) => (runs, false, false),
             // Permanent for this token, so trying again until the wait runs out changes
-            // nothing: read the statuses alone and say so (RAL-147). Any other refusal, such as
-            // a rate limit, is still a failed read that may pass.
-            (403, value) if checks_inaccessible(&value) => (Value::Null, true),
-            (status, value) => {
-                return Err(format!(
-                    "GitHub answered {status}: {}",
-                    value["message"].as_str().unwrap_or("no reason given")
-                ));
-            }
+            // nothing (RAL-147). Any other refusal, such as a rate limit, is still a failed read
+            // that may pass.
+            (403, value) if checks_inaccessible(&value) => (Value::Null, true, false),
+            (status, value) => return Err(refused(status, value)),
         };
+        // A fine-grained token can't have the Checks permission, but with Actions: read it can
+        // read the commit's workflow runs, which carry the same results for GitHub Actions CI
+        // (RAL-228). Refused for want of access too, it's the statuses alone, as before.
+        if statuses_only {
+            match self.get(&format!(
+                "/repos/{repo}/actions/runs?head_sha={commit}&per_page=100"
+            ))? {
+                (200, value) => {
+                    runs = as_check_runs(&value);
+                    (statuses_only, workflow_runs) = (false, true);
+                }
+                (403, value) if checks_inaccessible(&value) => {}
+                (status, value) => return Err(refused(status, value)),
+            }
+        }
         let status = self.ok(&format!("/repos/{repo}/commits/{commit}/status"))?;
         Ok(CiRead {
             ci: combine(&runs, &status),
             statuses_only,
+            workflow_runs,
         })
     }
 }
@@ -1413,9 +1459,29 @@ mod tests {
     /// A stand-in GitHub for a commit naming RAL-147 whose check runs answer `runs` and whose
     /// combined status answers `status`, checked once and then stepped right after submission.
     fn check_with(runs: (u16, &'static str), status: &'static str) -> (Outcome, Step, Vec<Seen>) {
-        let (base, server) = recording_github(3, move |_, path| {
+        check_with_workflows(runs, UNREADABLE, status)
+    }
+
+    /// [`check_with`], with the commit's workflow runs answering `workflows`, asked only when the
+    /// check runs are refused for want of access (RAL-228).
+    fn check_with_workflows(
+        runs: (u16, &'static str),
+        workflows: (u16, &'static str),
+        status: &'static str,
+    ) -> (Outcome, Step, Vec<Seen>) {
+        // The commit, its check runs, then the workflow runs only when those are refused for want
+        // of access, then the statuses unless the workflow runs' read failed.
+        let workflows_read = workflows.0 == 200 || workflows == UNREADABLE;
+        let asked = match (runs == UNREADABLE, workflows_read) {
+            (false, _) => 3,
+            (true, true) => 4,
+            (true, false) => 3,
+        };
+        let (base, server) = recording_github(asked, move |_, path| {
             if path.contains("/check-runs") {
                 runs
+            } else if path.contains("/actions/runs") {
+                workflows
             } else if path.ends_with("/status") {
                 (200, status)
             } else {
@@ -1456,9 +1522,19 @@ mod tests {
         let reason = outcome.reason.clone().unwrap();
         assert!(reason.contains("check runs can't be read with the service's GitHub token"));
         assert!(reason.contains("commit statuses alone"));
+        // RAL-228: it names what the token lacks.
+        assert!(
+            reason.contains("Actions: read permission, which it lacks"),
+            "{reason}"
+        );
         assert_eq!(step, Step::Record(outcome));
         let paths: Vec<&str> = seen.iter().map(|(_, path, _)| path.as_str()).collect();
-        assert_eq!(seen.len(), 3, "{paths:?}");
+        assert_eq!(seen.len(), 4, "{paths:?}");
+        assert!(
+            paths
+                .iter()
+                .any(|path| path.contains("/actions/runs?head_sha="))
+        );
         assert!(paths.iter().any(|path| path.ends_with("/status")));
 
         let (failed, step, _) = check_with(
@@ -1502,6 +1578,71 @@ mod tests {
         let (none, step, _) = check_with((200, r#"{"check_runs":[]}"#), NO_STATUSES);
         assert_eq!(none.ci, Some(Ci::None));
         assert_eq!(none.reason, None);
+        assert_eq!(step, Step::Again);
+    }
+
+    /// RAL-228: check runs refused, a token with Actions: read reads the commit's workflow runs
+    /// in their place, says so, and waits for runs that haven't started as for check runs.
+    #[test]
+    fn unreadable_check_runs_are_read_from_workflow_runs_where_the_token_may() {
+        let run = |status: &str, conclusion: &str| {
+            format!(r#"{{"status":"{status}","conclusion":{conclusion}}}"#)
+        };
+        let cases: [(String, Ci); 4] = [
+            (run("completed", r#""success""#), Ci::Passed),
+            (run("completed", r#""failure""#), Ci::Failed),
+            (run("completed", r#""cancelled""#), Ci::Failed),
+            (run("in_progress", "null"), Ci::Pending),
+        ];
+        for (one, ci) in cases {
+            let body: &'static str = Box::leak(
+                format!(
+                    r#"{{"total_count":2,"workflow_runs":[{},{one}]}}"#,
+                    run("completed", r#""success""#)
+                )
+                .into_boxed_str(),
+            );
+            let (outcome, step, seen) = check_with_workflows(UNREADABLE, (200, body), NO_STATUSES);
+            assert_eq!(outcome.ci, Some(ci), "{body}");
+            assert!(!outcome.statuses_only && !outcome.unread);
+            let reason = outcome.reason.clone().unwrap();
+            assert!(reason.contains("workflow runs"), "{reason}");
+            assert!(!reason.contains("lacks"), "{reason}");
+            let path = &seen
+                .iter()
+                .find(|(_, p, _)| p.contains("/actions/runs"))
+                .unwrap()
+                .1;
+            assert!(
+                path.contains(&format!("head_sha={}", "a".repeat(40)))
+                    || path.contains("head_sha="),
+                "{path}"
+            );
+            if ci == Ci::Pending {
+                assert_eq!(step, Step::Again);
+            } else {
+                assert_eq!(step, Step::Record(outcome));
+            }
+        }
+        // No runs yet is waited for, as with check runs: the workflow may not have started.
+        let (none, step, _) = check_with_workflows(
+            UNREADABLE,
+            (200, r#"{"total_count":0,"workflow_runs":[]}"#),
+            NO_STATUSES,
+        );
+        assert_eq!(none.ci, Some(Ci::None));
+        assert_eq!(step, Step::Again);
+        // A rate limit on the workflow runs is a failed read that may pass.
+        let (limited, step, _) = check_with_workflows(
+            UNREADABLE,
+            (
+                403,
+                r#"{"message":"API rate limit exceeded for user ID 1."}"#,
+            ),
+            NO_STATUSES,
+        );
+        assert!(limited.unread);
+        assert!(limited.reason.unwrap().contains("rate limit"));
         assert_eq!(step, Step::Again);
     }
 
