@@ -1,0 +1,11 @@
+# restore-check (RAL-217): restore the newest db-backup into a throwaway Postgres and count
+# its rows. See docs/murph-backups.md; installed with db-backup.service.
+[Unit]
+Description=Weekly proof that the newest database dump restores (RAL-217)
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/share/rally-ops/restore-check.sh
+Environment=PATH=/usr/local/bin:/usr/bin
+Nice=10
+IOSchedulingClass=idle

@@ -28,6 +28,7 @@ if [ -n "${CI_LOCAL_SHA:-}" ]; then
   echo "ci: the tested rally is built from $CI_LOCAL_SHA"
 fi
 python3 -m unittest discover -s scripts/ci-local
+PATH="$CI_PG_BIN:$PATH" scripts/murph/test_db_backup.sh
 """
 
 [jobs.dependency-audit]

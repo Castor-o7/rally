@@ -1658,3 +1658,13 @@ principles named were durable, accurate and reactive. Found in rally 0x7 by plus
   jade-blenny J2): every session runs as the operator's user, so any of them can read the operator's and the
   watchman's credentials. Done when: a doc says what the service can and can't hold teams to on such a machine,
   what a separate account would change, and CLAUDE.md and `rally init` point to it.
+- [ ] **RAL-217: Murph backs up its databases every night and proves a dump restores every week.** From the 0xF
+  audit (C1, 2026-12-16; Josh's triage, grant 6157): nothing dumped `rally` or `marshal_060` on a schedule. Done
+  when: `scripts/murph/db-backup.sh` dumps both (`pg_dump -Fc`) into a dated run under `~/.local/state/db-backups/`,
+  renamed into place only once every dump lists back, with `SHA256SUMS` and `meta.json`; keeps 14 days but never
+  fewer than 3; pulls Rally's chain-checked backup (`rally backup --to`) and writes `status.json` with its
+  `SEQ:HASH`; `scripts/murph/restore-check.sh` checks the sums and restores the newest run into a throwaway
+  Postgres, never the live cluster, and counts every table; a failure leaves the last good status;
+  `deploy/murph/` has the daily and weekly user timers; `docs/murph-backups.md` says how to install and restore;
+  `scripts/murph/test_db_backup.sh` covers a good run, a restore, a tampered dump, a missing database, pruning and
+  a same-second run, and CI runs it.

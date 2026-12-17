@@ -1,0 +1,10 @@
+# restore-check (RAL-217): Sundays at 04:17, after that night's dump.
+[Unit]
+Description=Weekly restore check of the newest database dump (RAL-217)
+
+[Timer]
+OnCalendar=Sun *-*-* 04:17:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target
