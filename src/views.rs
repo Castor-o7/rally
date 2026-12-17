@@ -1093,7 +1093,10 @@ pub fn waiting_scoped(ledger: &Ledger, readers: &Readers, all: bool) -> Value {
         .filter_map(|(id, story, part, seq)| {
             let submit = story.history.iter().find(|entry| entry.seq == seq)?;
             let Change::Submit {
-                evidence, untested, ..
+                evidence,
+                untested,
+                diff,
+                ..
             } = &submit.change
             else {
                 return None;
@@ -1126,6 +1129,10 @@ pub fn waiting_scoped(ledger: &Ledger, readers: &Readers, all: bool) -> Value {
                 "evidence": evidence, "untested": untested,
                 "evidence_check": evidence_check, "requested_reads": reads,
             });
+            // Its diff against the default branch, as the submitter's checkout read it (RAL-226).
+            if let Some(diff) = diff {
+                row["diff"] = json!({"kind": "declared", "diff": diff});
+            }
             if let Some(k) = part {
                 row["part"] = json!(k);
                 row["part_of"] = json!(format!("part {k}/{}", story.parts_total()));
