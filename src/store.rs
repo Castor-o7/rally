@@ -481,6 +481,9 @@ pub struct Verification {
     pub problems: Vec<String>,
     /// Not problems, but worth knowing, such as a head file behind the ledger.
     pub notes: Vec<String>,
+    /// The records this build skipped because the ledger is newer than it (RAL-213).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub newer: Vec<crate::ledger::Newer>,
 }
 
 pub fn chain_hash(previous: &str, seq: u64, record: &str) -> String {
@@ -1195,12 +1198,16 @@ impl Store {
             }
             Err(error) => return Err(error),
         }
+        let mut replayed = Ledger::default();
         if problems.is_empty() {
-            let mut replayed = Ledger::default();
             for row in &chain {
                 let result = Record::parse(&row.text)
                     .map_err(|e| e.to_string())
-                    .and_then(|record| replayed.apply(row.seq, &record).map_err(|e| e.to_string()));
+                    .and_then(|record| {
+                        replayed
+                            .apply_stored(row.seq, &record)
+                            .map_err(|e| e.to_string())
+                    });
                 if let Err(reason) = result {
                     problems.push(format!("record {} doesn't replay: {reason}", row.seq));
                     break;
@@ -1236,11 +1243,18 @@ impl Store {
             }
         }
         problems.extend(history);
+        // RAL-213: named as this build's age, not as damage, and after the head comparisons,
+        // which hold whatever this build knows.
+        let newer = replayed.newer().to_vec();
+        if let Some(first) = newer.first() {
+            problems.push(first.to_string());
+        }
         Ok(Verification {
             ok: problems.is_empty(),
             head,
             problems,
             notes,
+            newer,
         })
     }
 
@@ -1304,7 +1318,13 @@ impl Store {
             })
             .collect();
         let chain = check_chain(rows, u64::MAX)?;
-        replay(&parse_rows(&chain)?)?;
+        // RAL-213: a restore needs a build at least as new as the backup, so the restored ledger
+        // can take writes. This is refused before anything is written.
+        if let Some(first) = replay(&parse_rows(&chain)?)?.newer().first() {
+            return Err(StoreError::Refused(LedgerError::OlderThanLedger(
+                first.clone(),
+            )));
+        }
         let head = head_of(&chain);
         if location.head_file.exists() {
             return Err(StoreError::HeadMismatch(format!(
@@ -2071,8 +2091,10 @@ fn compare_head(chain: &[Row], saved: &Head, name: &str, problems: &mut Vec<Stri
     }
 }
 
+/// Stored records, replayed past any this build is too old to know (RAL-213), which leave the
+/// ledger readable and every write refused.
 fn replay(records: &[Record]) -> Result<Ledger, StoreError> {
-    Ledger::replay(records).map_err(StoreError::Inconsistent)
+    Ledger::replay_stored(records).map_err(StoreError::Inconsistent)
 }
 
 #[cfg(test)]

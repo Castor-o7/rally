@@ -1144,6 +1144,15 @@ pub struct Team {
 pub enum LedgerError {
     /// The record's body isn't a valid change. Holds the reason.
     InvalidChange(String),
+    /// A write to a ledger that holds records newer than this build, which it skipped on replay
+    /// (RAL-213). Holds the first.
+    OlderThanLedger(Newer),
+    /// A change kind or field this build doesn't know (RAL-213): written by a newer build, or sent
+    /// by a newer client.
+    UnknownToBuild {
+        change: String,
+        reason: String,
+    },
     /// A submit of a story nobody holds a claim on: it was sent back, released or never claimed,
     /// so it needs a claim first (RAL-72).
     ClaimLapsed {
@@ -1327,6 +1336,12 @@ impl fmt::Display for LedgerError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidChange(reason) => write!(f, "invalid change: {reason}"),
+            Self::OlderThanLedger(newer) => write!(f, "{newer}"),
+            Self::UnknownToBuild { change, reason } => write!(
+                f,
+                "this build doesn't know the change `{change}` ({reason}): a newer build wrote it, or \
+                 a newer client sent it, so this one needs a deploy first"
+            ),
             Self::InvalidStoryId(id) => write!(
                 f,
                 "story ID {id:?} isn't in the form ABC-123: capital letters, a hyphen, then a \
@@ -1572,6 +1587,50 @@ pub struct Ledger {
     operator_items: BTreeMap<u64, OperatorItem>,
     /// Every batch by its start's record number, gating and ended (RAL-157).
     batches: BTreeMap<u64, Batch>,
+    /// Records this build couldn't apply because the ledger is newer than it, oldest first
+    /// (RAL-213). While there are any, reads are a best effort and every write is refused.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    newer: Vec<Newer>,
+}
+
+/// A record a build skipped on replay because the ledger is newer than it (RAL-213): a change
+/// kind or field it doesn't know, or, after one of those, a record refused because the state it
+/// needed was in a skipped one.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Newer {
+    pub seq: u64,
+    /// The record's `change`, as written.
+    pub change: String,
+    pub reason: String,
+}
+
+impl fmt::Display for Newer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "this build is older than the ledger: record {}, a `{}` change, has what it doesn't \
+             know ({}). It serves reads as a best effort and refuses writes; deploy a build that \
+             knows it",
+            self.seq, self.change, self.reason
+        )
+    }
+}
+
+/// What a newer build's body had that this one doesn't know, without serde's list of what it
+/// expected, which names every change kind.
+fn unknown_part(error: &serde_json::Error) -> String {
+    let message = error.to_string();
+    match message.find(", expected") {
+        Some(end) => message[..end].to_owned(),
+        None => message,
+    }
+}
+
+/// Whether a body that didn't decode was written by a newer build: a change kind, field or value
+/// this build doesn't know, rather than a malformed record (RAL-213).
+fn written_by_newer_build(error: &serde_json::Error) -> bool {
+    let message = error.to_string();
+    message.starts_with("unknown variant") || message.starts_with("unknown field")
 }
 
 /// `text` with its first letter in capitals, for the start of a sentence.
@@ -2062,6 +2121,10 @@ impl Ledger {
     /// replays (RAL-41). It copies only the one story the record is about, so it costs that
     /// story's size, not the ledger's.
     pub fn check(&self, seq: u64, record: &Record) -> Result<(), LedgerError> {
+        // RAL-213: nothing is written on top of records this build couldn't apply.
+        if let Some(first) = self.newer.first() {
+            return Err(LedgerError::OlderThanLedger(first.clone()));
+        }
         self.check_new_rules(record)?;
         // An annotation's target can be anywhere, so it's checked against everything. They're rare.
         if matches!(
@@ -2284,6 +2347,58 @@ impl Ledger {
         Ok(())
     }
 
+    /// Rebuilds the state from stored records, keeping going past what this build doesn't know
+    /// (RAL-213). A record whose change kind or field is newer than this build is skipped and noted;
+    /// after one, a record refused under this build's rules is too, since what it needed may be in
+    /// a skipped one. A refusal before any newer record is an error, as in [`Self::replay`], and so
+    /// is a record out of order. While anything is noted, [`Self::check`] refuses every write.
+    pub fn replay_stored<'a>(
+        records: impl IntoIterator<Item = &'a Record>,
+    ) -> Result<Self, LedgerError> {
+        let mut ledger = Self::default();
+        for (index, record) in records.into_iter().enumerate() {
+            ledger.apply_stored(index as u64 + 1, record)?;
+        }
+        Ok(ledger)
+    }
+
+    /// Applies one stored record as [`Self::replay_stored`] does.
+    pub fn apply_stored(&mut self, seq: u64, record: &Record) -> Result<(), LedgerError> {
+        if seq != self.last_seq + 1 {
+            return self.apply(seq, record);
+        }
+        let newer = match self.apply(seq, record) {
+            Ok(()) => None,
+            Err(LedgerError::UnknownToBuild { change, reason }) => Some(Newer {
+                seq,
+                change,
+                reason,
+            }),
+            Err(error) if !self.newer.is_empty() => Some(Newer {
+                seq,
+                change: record
+                    .body()
+                    .get("change")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("?")
+                    .to_owned(),
+                reason: format!("refused after a newer record: {error}"),
+            }),
+            Err(error) => return Err(error),
+        };
+        if let Some(newer) = newer {
+            self.newer.push(newer);
+            self.last_seq = seq;
+            self.last_at_ms = record.at_ms();
+        }
+        Ok(())
+    }
+
+    /// The records skipped because the ledger is newer than this build, oldest first (RAL-213).
+    pub fn newer(&self) -> &[Newer] {
+        &self.newer
+    }
+
     /// Applies one record, or refuses it and leaves the state unchanged.
     pub fn apply(&mut self, seq: u64, record: &Record) -> Result<(), LedgerError> {
         self.apply_record(seq, record)?;
@@ -2333,8 +2448,22 @@ impl Ledger {
                 found: seq,
             });
         }
-        let change: Change = serde_json::from_value(record.body().clone())
-            .map_err(|e| LedgerError::InvalidChange(e.to_string()))?;
+        let change: Change = serde_json::from_value(record.body().clone()).map_err(|error| {
+            // RAL-213: named as newer than this build, not as malformed.
+            if written_by_newer_build(&error) {
+                LedgerError::UnknownToBuild {
+                    change: record
+                        .body()
+                        .get("change")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("?")
+                        .to_owned(),
+                    reason: unknown_part(&error),
+                }
+            } else {
+                LedgerError::InvalidChange(error.to_string())
+            }
+        })?;
         check_fields(&change)?;
         // A backfilled entry is applied as the entry, acting as whoever entered it, and keeps the
         // record's own source and time, which are the backfill's (RAL-30).
@@ -7242,7 +7371,7 @@ mod tests {
             assert!(
                 matches!(
                     apply_next(&mut ledger, &team(body)),
-                    Err(LedgerError::InvalidChange(_))
+                    Err(LedgerError::InvalidChange(_) | LedgerError::UnknownToBuild { .. })
                 ),
                 "{why}"
             );
@@ -7964,7 +8093,7 @@ mod tests {
         let unknown = json!({"change": "team_state", "team": "rally", "status": "asleep"});
         assert!(matches!(
             apply_next(&mut ledger, &team_state(unknown)),
-            Err(LedgerError::InvalidChange(_))
+            Err(LedgerError::UnknownToBuild { .. })
         ));
         assert_eq!(ledger, Ledger::default());
     }
@@ -8133,6 +8262,77 @@ mod tests {
                 })
             );
         }
+    }
+
+    // RAL-213: a ledger newer than this build stays readable, and takes no writes.
+    #[test]
+    fn a_change_kind_this_build_doesnt_know_is_skipped_on_replay_and_noted() {
+        let unknown = team(json!({"change": "time_travel", "story": "RAL-9", "when": 1}));
+        let ledger = Ledger::replay_stored(&[ready(), unknown, claim()]).unwrap();
+        assert_eq!(ledger.last_seq(), 3);
+        assert_eq!(ledger.stories()[STORY].state, State::Claimed);
+        let newer = ledger.newer();
+        assert_eq!(newer.len(), 1);
+        assert_eq!((newer[0].seq, newer[0].change.as_str()), (2, "time_travel"));
+        assert_eq!(newer[0].reason, "unknown variant `time_travel`");
+        // The strict replay, for what this build writes itself, still refuses it.
+        assert!(Ledger::replay(&[ready(), team(json!({"change": "time_travel"}))]).is_err());
+    }
+
+    #[test]
+    fn a_field_this_build_doesnt_know_is_skipped_too() {
+        let newer_ready = team(json!({"change": "ready", "story": STORY, "colour": "blue"}));
+        let ledger = Ledger::replay_stored(&[newer_ready]).unwrap();
+        assert!(ledger.stories().is_empty());
+        assert_eq!(ledger.newer()[0].reason, "unknown field `colour`");
+    }
+
+    #[test]
+    fn after_a_newer_record_a_refusal_is_skipped_but_before_one_it_fails_the_replay() {
+        let unknown = team(json!({"change": "time_travel", "story": STORY}));
+        // The claim needs the story the newer record would have made.
+        let ledger = Ledger::replay_stored(&[unknown.clone(), claim()]).unwrap();
+        assert_eq!(ledger.newer().len(), 2);
+        assert!(
+            ledger.newer()[1]
+                .reason
+                .starts_with("refused after a newer record: ")
+        );
+        // With nothing newer before it, a refusal is the rules' and fails as it always has.
+        assert!(Ledger::replay_stored(&[claim(), unknown]).is_err());
+        // So does a body that isn't newer, only wrong.
+        let malformed = team(json!({"change": "ready", "story": 7}));
+        assert!(Ledger::replay_stored(&[malformed]).is_err());
+    }
+
+    #[test]
+    fn a_ledger_with_newer_records_refuses_every_write() {
+        let unknown = team(json!({"change": "time_travel", "story": "RAL-9"}));
+        let ledger = Ledger::replay_stored(&[ready(), unknown]).unwrap();
+        match ledger.check(3, &claim()) {
+            Err(LedgerError::OlderThanLedger(first)) => assert_eq!(first.seq, 2),
+            other => panic!("{other:?}"),
+        }
+        let refusal = ledger.check(3, &claim()).unwrap_err().to_string();
+        assert!(
+            refusal.starts_with("this build is older than the ledger: record 2, a `time_travel`")
+        );
+    }
+
+    #[test]
+    fn a_write_of_a_change_this_build_doesnt_know_is_named_as_a_newer_clients() {
+        let ledger = Ledger::replay(&[ready()]).unwrap();
+        let refusal = ledger
+            .check(2, &team(json!({"change": "time_travel", "story": STORY})))
+            .unwrap_err();
+        assert_eq!(
+            refusal,
+            LedgerError::UnknownToBuild {
+                change: "time_travel".into(),
+                reason: "unknown variant `time_travel`".into(),
+            }
+        );
+        assert!(refusal.to_string().contains("a newer client sent it"));
     }
 
     #[test]

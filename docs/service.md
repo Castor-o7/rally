@@ -47,6 +47,32 @@ Records that end the rollback window, because a binary older than the one named 
 
 Before rolling back to a binary older than the story that added one, check that none has been written.
 
+Since RAL-213 a rollback no longer bricks the ledger, for builds from RAL-213 on. A build older than the ledger
+keeps the records it doesn't know (a change kind, field or value from a newer build), skips them on replay, and
+skips any later record it then refuses, since what that needed may be in a skipped one. It serves reads as a best
+effort, refuses every write with "this build is older than the ledger: record N, a `<change>` change, has what it
+doesn't know … deploy a build that knows it", says so on the host at start ("serving read-only: …"), and `rally
+check` fails with the same words and lists the records in `newer`. A restore by such a build is refused before
+anything is written. A build from before RAL-213 still can't read a ledger newer than itself, so the table above
+still matters for rolling back past RAL-213; a record format other than version 1 is refused by every build.
+
+### Before a deploy: the replay check (RAL-213)
+
+Every rule judges every record again on each replay, so a new build that tightens a rule, or is older than the
+ledger, would find it unreadable only once it's live. Before swapping the binary, with a fresh backup (below):
+
+```bash
+rally backup --to ~/.local/state/rally-backup            # prints the backup's "expect"
+<new rally binary> replay-check --from ~/.local/state/rally-backup --expect <that expect>
+```
+
+It needs no Postgres and no service: it rechecks the backup's chain against its head, then replays every record
+with the new binary (about 0.5 s for 6,148 records in a debug build). It exits 0, with `ok`, the head and the
+number of stories, only when every record applies; 2 when the new binary is older than the ledger (`newer` lists
+the records); 3 when a record is refused under its rules, naming it; and 1 for anything else, such as a damaged or
+empty backup, a head other than `--expect`, or a bad `--expect`. The deploy waits on anything but 0. A restore
+into a scratch database and `rally check` with the new binary, as below, is the fuller check after it.
+
 ### Who may open or close a rally (RAL-77)
 
 Only the operator or the watchman opens or closes a rally. The service enforces that with `--rally-openers`

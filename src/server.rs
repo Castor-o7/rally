@@ -313,6 +313,13 @@ pub async fn serve(
     if let Some(times) = rules.operator_times {
         store.accept_shelves(times.window_ms);
     }
+    // RAL-213: replay now rather than at the first request, so a ledger this build can't read, or
+    // reads only in part, is said on the host at start instead of in a 500 to the first client.
+    match tokio::task::block_in_place(|| store.with_ledger(None, |l| l.newer().first().cloned())) {
+        Ok(None) => {}
+        Ok(Some(first)) => eprintln!("rally: serving read-only: {first}"),
+        Err(error) => eprintln!("rally: the ledger can't be read: {error}"),
+    }
     let app = router(store, state_dir, limit, rules, evidence);
     listener.set_nonblocking(true)?;
     let lifetime = Duration::from_secs_f64(limit.connection_seconds);
