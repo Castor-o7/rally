@@ -83,6 +83,49 @@ pub fn commits(repo: &Path, range: &str) -> Result<Vec<Commit>, String> {
 }
 
 /// Whether commit `a` is `b` or an ancestor of it in the checkout at `repo`, by
+/// The full hash of commit `given` in the checkout at `repo` (0xF triage W2): a full hash as it
+/// is, lowercased, and an abbreviation of 4 to 39 hex digits expanded by
+/// `git rev-parse --verify <given>^{commit}`, with the same guards as [`commits`]. An abbreviation
+/// that's ambiguous or that the checkout doesn't have is refused, so what's recorded is always a
+/// full hash the checkout names.
+pub fn expand_commit(repo: &Path, given: &str) -> Result<String, String> {
+    if crate::ledger::is_full_commit(given) {
+        return Ok(given.to_ascii_lowercase());
+    }
+    if !(4..40).contains(&given.len()) || !given.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!(
+            "{given:?} isn't a commit: give its full hash, or at least 4 of its hex digits"
+        ));
+    }
+    let out = Command::new("git")
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "--no-pager",
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--end-of-options",
+            &format!("{given}^{{commit}}"),
+        ])
+        .current_dir(repo)
+        .output()
+        .map_err(|e| format!("git couldn't be run: {e}"))?;
+    let full = String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .to_ascii_lowercase();
+    if !out.status.success() || !crate::ledger::is_full_commit(&full) {
+        return Err(format!(
+            "{given} isn't one commit in {}: it's ambiguous or the checkout doesn't have it; fetch, \
+             or give the full hash",
+            repo.display()
+        ));
+    }
+    Ok(full)
+}
+
 /// `git merge-base --is-ancestor`, with the same guards as [`commits`]. An error, such as a commit
 /// the checkout doesn't have, counts as no (RAL-79).
 pub fn is_ancestor(repo: &Path, a: &str, b: &str) -> bool {
@@ -367,6 +410,63 @@ pub fn judge_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 0xF triage W2: an abbreviation the checkout names once is expanded to its full hash; a full
+    /// hash passes as it is, lowercased, without git; anything else is refused.
+    #[test]
+    fn an_abbreviated_commit_is_expanded_by_the_checkout() {
+        let dir = std::env::temp_dir().join(format!(
+            "rally-expand-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+                .args(args)
+                .current_dir(&dir)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        git(&["init", "-q"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "one"]);
+        let full = git(&["rev-parse", "HEAD"]);
+        assert_eq!(expand_commit(&dir, &full[..7]), Ok(full.clone()));
+        assert_eq!(
+            expand_commit(&dir, &full[..7].to_uppercase()),
+            Ok(full.clone())
+        );
+        let nowhere = Path::new("/nonexistent");
+        assert_eq!(
+            expand_commit(nowhere, &full.to_uppercase()),
+            Ok(full.clone())
+        );
+        let other = if full.starts_with("ffff") {
+            "0000000"
+        } else {
+            "ffffffff"
+        };
+        assert!(
+            expand_commit(&dir, other)
+                .unwrap_err()
+                .contains("isn't one commit")
+        );
+        for bad in ["abc", "not-hex1", "HEAD", "-q", ""] {
+            assert!(
+                expand_commit(&dir, bad)
+                    .unwrap_err()
+                    .contains("isn't a commit"),
+                "{bad}"
+            );
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     fn commit(sha: &str, message: &str) -> Commit {
         Commit {

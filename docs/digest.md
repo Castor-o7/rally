@@ -366,6 +366,13 @@ watchman, re-run the `sed` and the two `launchctl` lines.
   `verified_commits`. On Murph's ledger on
   2026-11-05 that flagged 4 of 24 merges, not 21; one, RAL-22, landed #123's head 7fc4bef against a
   verification at bee9f46.
+  What landed that isn't a commit verified is then compared with each commit verified, as `rally rebased` compares
+  a head already on main (RAL-225; 0xF triage W2). Both are compared on GitHub from the landed commit's first
+  parent: the pull request's merge or squash commit, or the merged commit when no pull request landed it. When
+  it's the same change, as after a rebase or a clean merge of main, the line says
+  `landed 7fc4bef [observed], the same change as bee9f46, the commit verified [observed]`, and nobody needs to
+  record a `read-merged` for it. A different change, or a comparison GitHub couldn't make, keeps the
+  "not the commit verified" line.
 - Records come from `/v1/export` after each watchman's head, at most 20 pages a pass; the waiting list, the
   handover list and the stories are read once a digest is due. Reads only, through the paired service.
 - `--report-only` prints the digest (or, while batching, a preview of it) and keeps nothing.

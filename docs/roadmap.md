@@ -1729,6 +1729,12 @@ principles named were durable, accurate and reactive. Found in rally 0x7 by plus
   three different ways. Done when: the service answers 422 for malformed input, 403 for a writer who may not make
   the change, and 409 for state, by `LedgerError::status`, documented in docs/service.md; and every module that
   takes a full commit uses `ledger::is_full_commit` (40 or 64 hex digits); with unit and service tests.
+- [ ] **RAL-231: The digest knows a rebased merge is the change verified, and read-merged takes an abbreviation.**
+  From the 0xF triage (W2's remainder). RAL-225 let `rally rebased` say "same change" for a merge on main, but the
+  digest still said "not a commit verified" for it, and `read-merged` refused a short hash. Done when: the digest
+  compares what landed with each commit verified on GitHub, from the landed commit's first parent, and says "the
+  same change" when it is; and `read-merged --commit` expands an abbreviation of at least 4 hex digits with
+  `git rev-parse --verify`, refusing an ambiguous or unknown one and recording the full hash; with unit tests.
 - [ ] **RAL-226: A submission shows its diff against main, and flags reverting someone's merge.** From the 0xF
   audit (triage W11, issue 1.26: a soft-reset revert slipped into a submission), as the watchman scoped it.
   Done when: `rally submit` and `rally amend` read the evidence commit's diff against its merge base with the
