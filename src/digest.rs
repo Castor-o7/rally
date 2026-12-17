@@ -163,10 +163,16 @@ pub fn take_in_merges_with(
     projects: &[(String, String)],
 ) {
     let after = kept.ci_checked_to;
+    let corrected = corrections(recs);
     for rec in recs
         .iter()
         .filter(|r| r.change() == "merge" && r.seq > after)
     {
+        // A merge record already corrected isn't chased (RAL-222), but it's still taken in.
+        if corrected.contains_key(&rec.seq) {
+            kept.ci_checked_to = kept.ci_checked_to.max(rec.seq);
+            continue;
+        }
         let story = rec.text("story");
         // A story in parts with no closing submit yet has its newest part's evidence (RAL-161).
         let row = &stories["stories"][&story];
@@ -201,6 +207,52 @@ pub fn take_in_merges_with(
         });
         kept.ci_checked_to = kept.ci_checked_to.max(rec.seq);
     }
+}
+
+/// The records `recs` correct, by number, with who corrected each and the note (RAL-222): an
+/// `annotate` or `correct` names the record it corrects. A merge record has nothing to annotate
+/// but whether it happened, so one that's corrected is taken as withdrawn: it isn't listed as
+/// merged, and its CI isn't chased. The correction is said in its place.
+pub fn corrections<'a>(
+    recs: impl IntoIterator<Item = &'a Rec>,
+) -> std::collections::BTreeMap<u64, (String, String)> {
+    recs.into_iter()
+        .filter(|r| matches!(r.change(), "annotate" | "correct"))
+        .filter_map(|r| {
+            let who = r.name.clone().unwrap_or_else(|| r.credential.clone());
+            Some((r.body["corrects"].as_u64()?, (clean(&who), r.text("note"))))
+        })
+        .collect()
+}
+
+/// `text` cut to `max` characters, with an ellipsis when it was longer.
+fn clip(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_owned();
+    }
+    let mut out: String = text.chars().take(max).collect();
+    out.push('…');
+    out
+}
+
+/// Drops from `kept.ci` each merge corrected by one of `recs` (RAL-222), as when the record saying
+/// a pull request was merged turns out wrong a pass after it was taken in, and says so: one line
+/// for each, for the digest's CI section.
+pub fn withdraw_corrected(kept: &mut Kept, recs: &[Rec]) -> Vec<String> {
+    let corrected = corrections(recs);
+    let mut lines = Vec::new();
+    kept.ci.retain(|pending| match corrected.get(&pending.seq) {
+        Some((who, _)) => {
+            lines.push(format!(
+                "- {}: merge record {} was corrected by {who} [declared], so its CI isn't chased",
+                clean(&pending.story),
+                pending.seq
+            ));
+            false
+        }
+        None => true,
+    });
+    lines
 }
 
 /// What checking the pending merges found (RAL-102).
@@ -418,6 +470,11 @@ pub fn check_ci_gated(
             .as_deref()
             .and_then(|repo| local.iter().position(|g| g.repo.eq_ignore_ascii_case(repo)))
         {
+            // A project with no CI at all says so with `"gate": "none"` (RAL-222): its merges
+            // aren't chased, and there's no line, every digest, to say so.
+            if local[index].gate.trim().eq_ignore_ascii_case("none") {
+                continue;
+            }
             let batch = stories["stories"][&pending.story]["landed_in_batch"].as_u64();
             gated.entry(index).or_default().push(match batch {
                 Some(n) => format!("{} (batch {n})", clean(&pending.story)),
@@ -1178,6 +1235,8 @@ pub fn render(
         always: false,
     });
 
+    // RAL-222: a merge record corrected in the same records is said as corrected, not merged.
+    let corrected = corrections(theirs.iter().copied());
     sections.push(Section {
         title: "Merged".into(),
         lines: theirs
@@ -1185,6 +1244,15 @@ pub fn render(
             .filter(|r| r.change() == "merge")
             .map(|r| {
                 let story = r.text("story");
+                if let Some((who, note)) = corrected.get(&r.seq) {
+                    return format!(
+                        "- {story}: merge record {} at {} corrected by {who} [declared], so not \
+                         counted as merged: \"{}\"",
+                        r.seq,
+                        short(&r.text("commit")),
+                        clip(note, 160)
+                    );
+                }
                 let note = landed_note(
                     &reads.stories["stories"][&story],
                     &r.text("commit"),
@@ -1928,6 +1996,112 @@ mod tests {
         assert!(digest.starts_with("<rally_digest to=\"3817\">"), "{digest}");
         assert!(digest.contains("no new records since your last digest, through record 3817"));
         assert!(!digest.contains("3818–3817"), "{digest}");
+    }
+
+    /// RAL-222: a merge record corrected as wrong, as 6197 and 6198 were, isn't merged: in the same
+    /// records it's never chased and is said as corrected in "Merged"; corrected a pass later,
+    /// it's dropped from the chase with a line saying so.
+    #[test]
+    fn a_corrected_merge_is_neither_listed_as_merged_nor_chased() {
+        let wrong = |seq: u64, corrects: u64| {
+            rec(
+                seq,
+                "sparkling-pronghorn",
+                json!({"change": "annotate", "corrects": corrects, "team": "ops",
+                       "note": "WRONG: RAL-1 was NOT merged"}),
+            )
+        };
+        let stories = stories_with_repo();
+        // Corrected in the same records: not taken in.
+        let mut kept = start_at(0);
+        let recs = [
+            merge_rec(1, "w", "RAL-1", &"a".repeat(40)),
+            merge_rec(2, "w", "RAL-2", &"b".repeat(40)),
+            wrong(3, 1),
+        ];
+        take_in_merges(&mut kept, &recs, &stories, 0);
+        assert_eq!(
+            kept.ci.iter().map(|p| p.seq).collect::<Vec<_>>(),
+            [2],
+            "only the uncorrected merge is chased"
+        );
+        assert_eq!(kept.ci_checked_to, 2);
+        // And "Merged" says it was corrected rather than merged.
+        let waiting = json!({"waiting": []});
+        let handover = json!({"stories": []});
+        let landed = |_: &str, _: &str| -> Result<Option<(String, String)>, String> { Ok(None) };
+        let reads = Reads {
+            waiting: &waiting,
+            handover: &handover,
+            stories: &stories,
+            landed: &landed,
+            ci: &[],
+            behind: &[],
+            handover_told: None,
+            inbox: None,
+        };
+        let digest = render(0, 3, &recs, &watch(), &reads, 1_000);
+        assert!(
+            digest.contains(
+                "- RAL-1: merge record 1 at aaaaaaa corrected by sparkling-pronghorn [declared], \
+                 so not counted as merged: \"WRONG: RAL-1 was NOT merged\""
+            ),
+            "{digest}"
+        );
+        assert!(!digest.contains("- RAL-1: at aaaaaaa"), "{digest}");
+        assert!(digest.contains("- RAL-2: at bbbbbbb"), "{digest}");
+
+        // Corrected a pass after it was taken in: dropped, and said so.
+        let mut kept = start_at(0);
+        take_in_merges(&mut kept, &recs[..2], &stories, 0);
+        assert_eq!(kept.ci.len(), 2);
+        let lines = withdraw_corrected(&mut kept, &[wrong(4, 2)]);
+        assert_eq!(
+            lines,
+            [
+                "- RAL-2: merge record 2 was corrected by sparkling-pronghorn [declared], so its CI \
+              isn't chased"
+            ]
+        );
+        assert_eq!(kept.ci.iter().map(|p| p.seq).collect::<Vec<_>>(), [1]);
+        // A correction of anything else leaves the chase alone.
+        assert!(withdraw_corrected(&mut kept, &[wrong(5, 99)]).is_empty());
+        assert_eq!(kept.ci.len(), 1);
+    }
+
+    /// RAL-222: a project with no CI at all (`"gate": "none"`) has its merges dropped without a
+    /// line, where any other gate gets its one line naming them.
+    #[test]
+    fn a_project_whose_gate_is_none_is_not_chased_or_told() {
+        let stories = json!({"stories": {
+            "YGG-1": {"evidence": {"text": format!("Castor-o7/YggdrasilSystem@{}", "c".repeat(40))}},
+        }});
+        let mut kept = start_at(0);
+        take_in_merges(
+            &mut kept,
+            &[merge_rec(1, "w", "YGG-1", &"c".repeat(40))],
+            &stories,
+            0,
+        );
+        let local = [LocalGate {
+            name: "YggdrasilSystem".into(),
+            repo: "Castor-o7/YggdrasilSystem".into(),
+            gate: "none".into(),
+        }];
+        let landed = |_: &str, _: &str| -> Result<Option<(String, String)>, String> { Ok(None) };
+        let github = |_: &str, _: &str| -> Result<Ci, String> {
+            panic!("a project with no CI isn't looked for on GitHub")
+        };
+        let report = check_ci_with(
+            &mut kept,
+            &landed,
+            &github,
+            CI_NO_RUN_GRACE_MS,
+            &local,
+            &stories,
+        );
+        assert_eq!(report, CiReport::default());
+        assert!(kept.ci.is_empty(), "dropped, not kept for later");
     }
 
     /// RAL-161: a merge whose story rode a landed batch says which, in "Merged".
