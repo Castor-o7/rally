@@ -1729,7 +1729,11 @@ principles named were durable, accurate and reactive. Found in rally 0x7 by plus
   clippy 158 s, all compiled from nothing each run. Done when: dependencies' builds are cached between runs
   (Swatinem/rust-cache, Marshal's pin), the tests run under cargo-nextest with the doctests on their own
   (MAR-100's pin), the pass counts are the same (811 passed, 4 ignored), and hosted runs are measured cold and
-  warm against that baseline.
+  warm against that baseline. Measured (run 49988544021): cold 772 s, warm 551 s (46% of the limit), the
+  same 817 passed and 4 skipped. Left for later: running the tests is now most of the job (267–325 s on the
+  runner's 4 threads, one 48 s test as the floor). A nextest profile with more threads than cores could cut
+  it, since these tests mostly wait on timers and Postgres, but only after a check that it doesn't make them
+  flaky.
 - [ ] **RAL-226: A submission shows its diff against main, and flags reverting someone's merge.** From the 0xF
   audit (triage W11, issue 1.26: a soft-reset revert slipped into a submission), as the watchman scoped it.
   Done when: `rally submit` and `rally amend` read the evidence commit's diff against its merge base with the
