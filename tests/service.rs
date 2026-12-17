@@ -3294,6 +3294,9 @@ struct StandIn {
     /// Check runs refused for want of the Checks permission, as a fine-grained token's are on a
     /// private repository (RAL-147).
     checks_refused: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Workflow runs readable, as with a fine-grained token's Actions: read (RAL-228); refused
+    /// for want of access otherwise.
+    actions_readable: std::sync::Arc<std::sync::atomic::AtomicBool>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -3304,15 +3307,17 @@ impl StandIn {
         let base = format!("http://{}", listener.local_addr().unwrap());
         let token = std::sync::Arc::new(std::sync::Mutex::new(token));
         let checks_refused = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let actions_readable = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (mode, refused, stopping) = (token.clone(), checks_refused.clone(), stop.clone());
+        let actions = actions_readable.clone();
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 if stopping.load(Ordering::SeqCst) {
                     break;
                 }
                 let Ok(mut stream) = stream else { continue };
-                let (mode, refused) = (mode.clone(), refused.clone());
+                let (mode, refused, actions) = (mode.clone(), refused.clone(), actions.clone());
                 std::thread::spawn(move || {
                     let mut reader = BufReader::new(stream.try_clone().unwrap());
                     let mut line = String::new();
@@ -3336,6 +3341,20 @@ impl StandIn {
                         Token::Taken(expiry) => {
                             let (status, body) = if path.ends_with("/pulls") {
                                 (200, "[]".to_owned())
+                            } else if path.contains("/actions/runs") {
+                                if actions.load(Ordering::SeqCst) {
+                                    (
+                                        200,
+                                        r#"{"total_count":1,"workflow_runs":[{"status":"completed","conclusion":"success"}]}"#
+                                            .to_owned(),
+                                    )
+                                } else {
+                                    (
+                                        403,
+                                        r#"{"message":"Resource not accessible by personal access token"}"#
+                                            .to_owned(),
+                                    )
+                                }
                             } else if path.contains("/check-runs") {
                                 if refused.load(Ordering::SeqCst) {
                                     (
@@ -3374,6 +3393,7 @@ impl StandIn {
             base,
             token,
             checks_refused,
+            actions_readable,
             stop,
         }
     }
@@ -3615,6 +3635,8 @@ fn unreadable_check_runs_file_nothing_in_the_inbox() {
         .unwrap_or_default()
         .to_owned();
     assert!(reason.contains("check runs can't be read"), "{reason}");
+    // RAL-228: it names what the token lacks.
+    assert!(reason.contains("Actions: read permission"), "{reason}");
     std::thread::sleep(Duration::from_secs(2));
     assert!(
         whole_inbox(&pairing).is_empty(),
@@ -4722,6 +4744,34 @@ fn a_retry_with_the_same_idempotency_key_records_once() {
     assert_ne!(one["recorded"], two["recorded"], "{one} {two}");
     let shown = call(&b1, "GET", "/v1/teams/rally", None).body;
     assert!(!shown.contains(key), "{shown}");
+}
+
+/// RAL-228: with check runs refused but workflow runs readable (a fine-grained token with
+/// Actions: read), the service records the CI the workflow runs give, and says where it came from.
+#[test]
+fn ci_is_read_from_workflow_runs_when_check_runs_are_refused() {
+    let github = StandIn::start(Token::Taken(None));
+    github
+        .checks_refused
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    github
+        .actions_readable
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let service = start_against(&github, |_, _| {});
+    let pairing = service.add("a1", false);
+    submitted(&pairing, "RAL-97");
+    let until = Instant::now() + Duration::from_secs(20);
+    let mut checks = Vec::new();
+    while checks.is_empty() && Instant::now() < until {
+        checks = evidence_checks(&pairing);
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert_eq!(checks.len(), 1, "never checked");
+    let outcome = &checks[0]["evidence_check"]["outcome"];
+    assert_eq!(outcome["ci"], "passed", "{outcome}");
+    let reason = outcome["reason"].as_str().unwrap_or_default();
+    assert!(reason.contains("workflow runs"), "{reason}");
+    assert!(!reason.contains("lacks"), "{reason}");
 }
 
 /// RAL-226: a submit's diff is taken only with `--submit-diffs`, which `/v1/whoami` says; then the
