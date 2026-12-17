@@ -1025,7 +1025,7 @@ fn now_ms() -> u64 {
 /// The most output a command may give: a roadmap or the roster, with plenty of room.
 const MAX_COMMAND_OUTPUT: u64 = 8 * 1024 * 1024;
 
-fn run_with_timeout(mut command: Command, limit: Duration) -> Result<Vec<u8>, String> {
+pub(crate) fn run_with_timeout(mut command: Command, limit: Duration) -> Result<Vec<u8>, String> {
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1108,7 +1108,7 @@ fn too_much(bytes: Vec<u8>) -> Result<Vec<u8>, String> {
     }
 }
 
-fn run_gh(args: &[&str]) -> Result<String, String> {
+pub(crate) fn run_gh(args: &[&str]) -> Result<String, String> {
     let mut command = Command::new("gh");
     command.args(args);
     let output = run_with_timeout(command, COMMAND_LIMIT).map_err(|e| format!("gh: {e}"))?;

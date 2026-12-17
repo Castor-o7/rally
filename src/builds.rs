@@ -118,6 +118,7 @@ pub const CLIENT_MODULES: &[&str] = &[
     "lock_holder",
     "main",
     "marshal",
+    "merge_check",
     "merge_notes",
     "rebased",
     "resume",

@@ -263,7 +263,15 @@ fn a_successor_records_its_read_of_the_merged_commit() {
     ok(
         &db,
         "silken-tanager",
-        &["merge", "RAL-3", "--commit", OTHER_COMMIT, "--ci-wait", "0"],
+        &[
+            "merge",
+            "RAL-3",
+            "--commit",
+            OTHER_COMMIT,
+            "--ci-wait",
+            "0",
+            "--unconfirmed",
+        ],
     );
     let shown = ok(&db, "silken-tanager", &["show", "RAL-3"]);
     assert!(shown["detail"]["commit_differs"].is_object(), "{shown}");
@@ -554,7 +562,15 @@ fn a_merge_says_the_conditions_naming_its_story_and_its_ci() {
     let merged = ok(
         &db,
         "author",
-        &["merge", "RAL-3", "--commit", COMMIT, "--ci-wait", "0"],
+        &[
+            "merge",
+            "RAL-3",
+            "--commit",
+            COMMIT,
+            "--ci-wait",
+            "0",
+            "--unconfirmed",
+        ],
     );
     assert!(merged["recorded"].is_u64(), "{merged}");
     let conditions = merged["conditions"].as_array().unwrap();
@@ -579,7 +595,15 @@ fn a_merge_says_the_conditions_naming_its_story_and_its_ci() {
     let bare = ok(
         &db,
         "author",
-        &["merge", "RAL-4", "--commit", OTHER_COMMIT, "--ci-wait", "0"],
+        &[
+            "merge",
+            "RAL-4",
+            "--commit",
+            OTHER_COMMIT,
+            "--ci-wait",
+            "0",
+            "--unconfirmed",
+        ],
     );
     assert_eq!(bare["ci"]["state"], "unread", "{bare}");
     assert!(bare["conditions"].as_array().unwrap().is_empty());
@@ -599,7 +623,15 @@ fn a_merge_says_the_conditions_naming_its_story_and_its_ci() {
     let held = ok(
         &db,
         "author",
-        &["merge", "RAL-5", "--commit", OTHER_COMMIT, "--ci-wait", "0"],
+        &[
+            "merge",
+            "RAL-5",
+            "--commit",
+            OTHER_COMMIT,
+            "--ci-wait",
+            "0",
+            "--unconfirmed",
+        ],
     );
     let conditions = held["conditions"].as_array().unwrap();
     assert_eq!(conditions.len(), 1, "{held}");
@@ -621,7 +653,15 @@ fn a_merge_is_a_commit_in_any_state_and_is_compared_with_the_verified_one() {
     ok(
         &db,
         "author",
-        &["merge", "RAL-3", "--commit", OTHER_COMMIT, "--ci-wait", "0"],
+        &[
+            "merge",
+            "RAL-3",
+            "--commit",
+            OTHER_COMMIT,
+            "--ci-wait",
+            "0",
+            "--unconfirmed",
+        ],
     );
     let shown = ok(&db, "author", &["show", "RAL-3"]);
     assert_eq!(shown["detail"]["state"], "ready");
@@ -633,7 +673,8 @@ fn a_merge_is_a_commit_in_any_state_and_is_compared_with_the_verified_one() {
     let keys: Vec<&String> = merge["change"].as_object().unwrap().keys().collect();
     assert_eq!(
         keys,
-        ["change", "commit", "story"],
+        // `unconfirmed` is the check skipped (RAL-220), not a merger.
+        ["change", "commit", "story", "unconfirmed"],
         "no field says who merged"
     );
 
@@ -674,7 +715,15 @@ fn a_merge_is_a_commit_in_any_state_and_is_compared_with_the_verified_one() {
     ok(
         &db,
         "author",
-        &["merge", "RAL-3", "--commit", COMMIT, "--ci-wait", "0"],
+        &[
+            "merge",
+            "RAL-3",
+            "--commit",
+            COMMIT,
+            "--ci-wait",
+            "0",
+            "--unconfirmed",
+        ],
     );
     let shown = ok(&db, "author", &["show", "RAL-3"]);
     assert_eq!(shown["detail"]["state"], "verified");
@@ -721,7 +770,15 @@ fn a_requested_read_is_shown_until_answered_and_a_merge_meanwhile_is_marked() {
     ok(
         &db,
         "author",
-        &["merge", "RAL-3", "--commit", COMMIT, "--ci-wait", "0"],
+        &[
+            "merge",
+            "RAL-3",
+            "--commit",
+            COMMIT,
+            "--ci-wait",
+            "0",
+            "--unconfirmed",
+        ],
     );
     let shown = ok(&db, "author", &["show", "RAL-3"]);
     assert_eq!(
@@ -1714,7 +1771,15 @@ fn the_digest_says_at_once_when_a_merge_left_the_base_red() {
     ok(
         &db,
         "author",
-        &["merge", "RAL-3", "--commit", COMMIT, "--ci-wait", "0"],
+        &[
+            "merge",
+            "RAL-3",
+            "--commit",
+            COMMIT,
+            "--ci-wait",
+            "0",
+            "--unconfirmed",
+        ],
     );
 
     // A gh that says COMMIT was a pull request's head, landed as OTHER_COMMIT, whose push run failed.
@@ -2294,4 +2359,108 @@ fn on_behalf_is_kept_and_only_for_a_teams_own_changes() {
         shown["detail"]["history"][1]["change"]["on_behalf"], true,
         "{shown}"
     );
+}
+
+/// RAL-220: `rally merge` records a commit only when it's on the repository's default branch.
+/// Run outside any checkout, GitHub's compare (a stand-in `gh` here) decides; a commit it says
+/// isn't on the branch, or that nothing can confirm, is refused, and `--unconfirmed` records it
+/// without checking, which the record keeps.
+#[test]
+fn a_merge_is_recorded_only_for_a_commit_on_the_default_branch() {
+    let db = Ledger::new();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let gh_dir = tempfile::tempdir().unwrap();
+    // The stand-in answers the default branch, then the compare by the commit's first letter:
+    // `a` is behind main (on it), `b` is ahead of it (never merged), anything else fails.
+    rally::script::write(
+        gh_dir.path().join("gh"),
+        "#!/bin/sh\ncase \"$*\" in\n\
+         *compare/main...a*) echo behind ;;\n\
+         *compare/main...b*) echo ahead ;;\n\
+         *compare*) echo 'Not Found' >&2; exit 1 ;;\n\
+         *default_branch*) echo main ;;\n\
+         *) echo '[]' ;;\nesac\n",
+    )
+    .unwrap();
+    let merge = |commit: &str, extra: &[&str]| {
+        let path = std::env::var("PATH").unwrap_or_default();
+        Command::new(env!("CARGO_BIN_EXE_rally"))
+            .current_dir(elsewhere.path())
+            .env("PATH", format!("{}:{path}", gh_dir.path().display()))
+            .arg("--db")
+            .arg(&db.db.url)
+            .arg("--head-file")
+            .arg(&db.head)
+            .args(["--credential", "a1", "--as", "author"])
+            .args(["merge", "RAL-3", "--commit", commit, "--ci-wait", "0"])
+            .args(extra)
+            .env_remove("RALLY_DB")
+            .env_remove("RALLY_HEAD_FILE")
+            .env_remove("RALLY_CREDENTIAL")
+            .env_remove("RALLY_NAME")
+            .env("RALLY_ROSTER_FROM", "rally-test-has-no-shim")
+            .output()
+            .unwrap()
+    };
+    ok(&db, "author", &["ready", "RAL-3"]);
+    ok(&db, "author", &["claim", "RAL-3", "--team", "author"]);
+    ok(
+        &db,
+        "author",
+        &[
+            "submit",
+            "RAL-3",
+            "--team",
+            "author",
+            "--evidence",
+            EVIDENCE,
+        ],
+    );
+    let on = "a".repeat(40);
+    let out = merge(&on, &[]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let said: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        said["on_default_branch"]["on_default_branch"], true,
+        "{said}"
+    );
+    assert_eq!(
+        said["on_default_branch"]["read_with"],
+        "GitHub's compare API"
+    );
+
+    let out = merge(&"b".repeat(40), &[]);
+    assert!(!out.status.success());
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        error.contains("isn't on main") && error.contains("--unconfirmed"),
+        "{error}"
+    );
+
+    let unknown = "c".repeat(40);
+    let out = merge(&unknown, &[]);
+    assert!(!out.status.success());
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(error.contains("couldn't confirm"), "{error}");
+    let out = merge(&unknown, &["--unconfirmed"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let shown = ok(&db, "x", &["show", "RAL-3"]);
+    let merges: Vec<&Value> = shown["detail"]["history"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["change"]["change"] == "merge")
+        .collect();
+    assert_eq!(merges.len(), 2, "the refused ones left nothing: {shown}");
+    assert!(merges[0]["change"].get("unconfirmed").is_none());
+    assert_eq!(merges[1]["change"]["unconfirmed"], true);
 }

@@ -174,7 +174,14 @@ pub enum Change {
     /// The story's work was merged at a commit (RAL-33). Merged is independent of Verified: it's
     /// allowed in any state and changes none. It names no merger, since every session shares one
     /// GitHub account, so the record's source says only who recorded it.
-    Merge { story: String, commit: String },
+    Merge {
+        story: String,
+        commit: String,
+        /// Recorded with `--unconfirmed` (RAL-220): neither the local checkout nor GitHub said
+        /// the commit is on the repository's default branch.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        unconfirmed: bool,
+    },
     /// A reader records that they read the commit merged for a Verified story when it differs
     /// from the commits the verification in force covers (RAL-85), such as a head that took a merge
     /// of main after the read. It's the reader's own read, beside the verification, not an addition
@@ -6214,7 +6221,8 @@ mod tests {
                 entry.change,
                 Change::Merge {
                     story: STORY.into(),
-                    commit: OTHER_COMMIT.into()
+                    commit: OTHER_COMMIT.into(),
+                    unconfirmed: false,
                 }
             );
         }
