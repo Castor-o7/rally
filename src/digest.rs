@@ -53,6 +53,13 @@ pub struct Kept {
     /// [`handover_keys`] gives them, so a digest with nothing new there says one count line.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handover_told: Option<Vec<String>>,
+    /// When a pass first found a digest due that it couldn't deliver (RAL-221), cleared once one
+    /// goes or none is due.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undelivered_since_ms: Option<i64>,
+    /// The operator item raised for that (RAL-221), kept until delivery resumes so it's raised once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alarm_item: Option<u64>,
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -691,6 +698,8 @@ pub fn step(
             ci: std::mem::take(&mut kept.ci),
             ci_checked_to: kept.ci_checked_to,
             handover_told: kept.handover_told.take(),
+            undelivered_since_ms: kept.undelivered_since_ms,
+            alarm_item: kept.alarm_item,
             ..Kept::default()
         };
         return Decision::Nothing;
@@ -744,8 +753,92 @@ pub fn sent(kept: &mut Kept, to: u64) {
         ci: std::mem::take(&mut kept.ci),
         ci_checked_to: kept.ci_checked_to,
         handover_told: kept.handover_told.take(),
+        undelivered_since_ms: kept.undelivered_since_ms,
+        alarm_item: kept.alarm_item,
         ..Kept::default()
     };
+}
+
+/// How a pass ended for one watchman, as far as delivery goes (RAL-221).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Delivery<'a> {
+    /// A digest went.
+    Sent,
+    /// One was due and didn't go, for this reason.
+    Undelivered(&'a str),
+    /// None was due.
+    NotDue,
+}
+
+/// What the digest writes to the operator's inbox about an undelivered digest (RAL-221).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Alarm {
+    /// Raise one urgent item with this body; once it's recorded, keep its record as
+    /// [`Kept::alarm_item`].
+    Raise(Value),
+    /// Close the item raised earlier, `item`, with this body, if it's still open.
+    Close { item: u64, body: Value },
+}
+
+/// The team an undelivered digest's item is raised under, and the name it's declared by.
+pub const ALARM_TEAM: &str = "rally-digest";
+
+/// RAL-221: given how this pass ended for `watchman`, whether to raise an item in the operator's
+/// inbox or close the one raised. A digest due but undelivered for `after_ms` raises ONE urgent
+/// item saying why. It isn't raised again while it's kept, even once the operator ticks it off,
+/// and it's closed once a digest goes (or none is due any more). The caller keeps the raised
+/// item's record in [`Kept::alarm_item`], and drops it once the close is recorded or the item is
+/// found already closed.
+pub fn undelivered(
+    kept: &mut Kept,
+    watchman: &str,
+    delivery: Delivery<'_>,
+    after_ms: u64,
+    now_ms: i64,
+) -> Option<Alarm> {
+    let close = |item: u64, note: &str| Alarm::Close {
+        item,
+        body: json!({"change": "close_item", "item": item, "note": note}),
+    };
+    match delivery {
+        Delivery::Sent => {
+            kept.undelivered_since_ms = None;
+            kept.alarm_item
+                .map(|item| close(item, "the digest is delivered again"))
+        }
+        Delivery::NotDue => {
+            kept.undelivered_since_ms = None;
+            kept.alarm_item
+                .map(|item| close(item, "no digest is waiting to be delivered any more"))
+        }
+        Delivery::Undelivered(why) => {
+            let since = *kept.undelivered_since_ms.get_or_insert(now_ms);
+            let waited = now_ms.saturating_sub(since).max(0) as u64;
+            if kept.alarm_item.is_some() || waited < after_ms {
+                return None;
+            }
+            // One line, as the inbox requires, and short.
+            let why: String = why
+                .chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .take(240)
+                .collect();
+            Some(Alarm::Raise(json!({
+                "change": "operator_item",
+                "item": "action",
+                "urgent": true,
+                "team": ALARM_TEAM,
+                "note": format!(
+                    "{watchman}'s digest has been due but undelivered for {}m: {why}",
+                    waited / 60_000
+                ),
+                "ask": format!(
+                    "check that {watchman} is live on Marshal, or designate the watchman again; \
+                     this closes itself once a digest goes"
+                ),
+            })))
+        }
+    }
 }
 
 /// The handover rows a digest lists (RAL-148): those awaiting the watchman's re-read, and with a
@@ -2849,5 +2942,61 @@ mod tests {
         assert!(digest.len() <= MAX_BYTES, "{} bytes", digest.len());
         assert!(digest.contains("more: rally blockers"), "{digest}");
         assert!(digest.ends_with("</rally_digest>"));
+    }
+
+    /// RAL-221: the clock starts at the first undelivered pass; one item at --alarm-after, none
+    /// again while it's kept; a send or nothing due closes it; and what's kept survives `step`
+    /// and `sent` starting afresh.
+    #[test]
+    fn an_undelivered_digest_raises_once_and_closes_on_delivery() {
+        let mut kept = Kept::default();
+        let why = Delivery::Undelivered("no team or session named `w`");
+        assert_eq!(undelivered(&mut kept, "w", why, 900_000, 1_000), None);
+        assert_eq!(kept.undelivered_since_ms, Some(1_000));
+        assert_eq!(undelivered(&mut kept, "w", why, 900_000, 900_999), None);
+        let Some(Alarm::Raise(body)) = undelivered(&mut kept, "w", why, 900_000, 961_000) else {
+            panic!("not raised");
+        };
+        assert_eq!(body["urgent"], true);
+        assert_eq!(body["team"], ALARM_TEAM);
+        assert_eq!(
+            body["note"],
+            "w's digest has been due but undelivered for 16m: no team or session named `w`"
+        );
+        // Kept by the caller once recorded; then never again until it's delivered.
+        kept.alarm_item = Some(77);
+        assert_eq!(undelivered(&mut kept, "w", why, 900_000, 9_000_000), None);
+        // `step` and `sent` start what's kept afresh, and keep these.
+        sent(&mut kept, 5);
+        assert_eq!(kept.alarm_item, Some(77));
+        assert_eq!(kept.undelivered_since_ms, Some(1_000));
+        let Some(Alarm::Close { item, body }) =
+            undelivered(&mut kept, "w", Delivery::Sent, 900_000, 9_100_000)
+        else {
+            panic!("not closed");
+        };
+        assert_eq!(item, 77);
+        assert_eq!(body["change"], "close_item");
+        assert_eq!(body["item"], 77);
+        assert_eq!(kept.undelivered_since_ms, None);
+        // Nothing due closes it too; with nothing raised, there's nothing to do.
+        assert!(matches!(
+            undelivered(&mut kept, "w", Delivery::NotDue, 900_000, 1),
+            Some(Alarm::Close { item: 77, .. })
+        ));
+        kept.alarm_item = None;
+        assert_eq!(
+            undelivered(&mut kept, "w", Delivery::Sent, 900_000, 1),
+            None
+        );
+        // A reason over lines is put on one.
+        let mut fresh = Kept::default();
+        undelivered(&mut fresh, "w", Delivery::Undelivered("a\nb"), 0, 5);
+        let Some(Alarm::Raise(body)) =
+            undelivered(&mut fresh, "w", Delivery::Undelivered("a\nb"), 0, 5)
+        else {
+            panic!("not raised");
+        };
+        assert!(body["note"].as_str().unwrap().ends_with("a b"), "{body}");
     }
 }

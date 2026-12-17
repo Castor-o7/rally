@@ -281,8 +281,9 @@ enum Command {
         cwd: Option<String>,
     },
     /// Send each designated watchman one batched digest when the ledger changes, and nothing when
-    /// it hasn't (RAL-8). See docs/digest.md. Reads only; sends through the first of
-    /// RALLY_ROSTER_FROM that can reach the watchman (RAL-120), and otherwise only reports.
+    /// it hasn't (RAL-8). See docs/digest.md. Sends through the first of RALLY_ROSTER_FROM that
+    /// can reach the watchman (RAL-120), and otherwise only reports. It writes nothing to the
+    /// ledger but the one inbox item of --alarm-after, and its close.
     Digest {
         /// Q: a digest goes once no new record has come for this long, such as 2m.
         #[arg(long = "quiet", env = "RALLY_DIGEST_QUIET", value_parser = parse_window)]
@@ -327,6 +328,12 @@ enum Command {
         /// Repeatable; kept in the pid file, so a restart keeps it.
         #[arg(long = "gate")]
         gates: Vec<String>,
+        /// RAL-221: once a digest has been due but undelivered this long (the watchman can't be
+        /// found on Marshal, or sending fails), raise ONE urgent item in the operator's inbox
+        /// saying why, closed once a digest goes. Written as rally-digest, through the pairing.
+        #[arg(long = "alarm-after", env = "RALLY_DIGEST_ALARM_AFTER", value_parser = parse_window,
+              default_value = "15m")]
+        alarm_after: u64,
     },
     /// For the operator: show the service's GitHub token can't merge (RAL-18). Reads pull request
     /// --pull, which must be already merged or closed, then tries to merge it naming a head no
@@ -3008,8 +3015,16 @@ fn digest_control(
 /// The most pages of records one digest pass reads.
 const DIGEST_PAGES: usize = 20;
 
+/// RAL-221: how long a digest may be due but undelivered before the operator's inbox is told, and
+/// the credential that writes it with --db (through the pairing, none is needed).
+struct DigestAlarm<'a> {
+    after_ms: u64,
+    credential: Option<&'a str>,
+}
+
 /// One pass of `rally digest` (RAL-8): for each watchman, read the records after its last digest,
 /// decide, and send a digest when one is due.
+#[allow(clippy::too_many_arguments)]
 fn digest_pass(
     location: Option<&Location>,
     config: &Path,
@@ -3018,8 +3033,9 @@ fn digest_pass(
     named: Option<&str>,
     report_only: bool,
     gates: &[rally::gate_check::Gate],
+    alarm: DigestAlarm<'_>,
 ) -> Result<String, Box<dyn std::error::Error>> {
-    use rally::digest::{Decision, Kept, Watchman};
+    use rally::digest::{Alarm, Decision, Delivery, Kept, Watchman};
     let backend = Backend::choose(location, config, false)?;
     let get = |path: &str| -> Result<Value, Box<dyn std::error::Error>> {
         match &backend {
@@ -3271,6 +3287,7 @@ fn digest_pass(
                 };
             // RAL-146: the operator's inbox; a service older than it has none to give.
             let inbox = get("/v1/inbox").ok();
+            let due = matches!(decision, Decision::Send { .. });
             match decision {
                 Decision::Nothing => row["decision"] = json!("nothing new"),
                 Decision::Batching { due_in_ms } => {
@@ -3353,6 +3370,74 @@ fn digest_pass(
             // local gate's line, which can wait but mustn't be lost (RAL-161).
             if (ci.urgent || ci.held) && row["decision"] != "sent" {
                 kept.ci = before_ci;
+            }
+            // RAL-221: a digest due but undelivered for a while raises one urgent item for the
+            // operator, closed once one goes. A report-only run keeps nothing, so raises nothing.
+            if !report_only {
+                let why = row["error"]
+                    .as_str()
+                    .or_else(|| row["decision"].as_str())
+                    .unwrap_or("not sent")
+                    .to_owned();
+                let delivery = match (due, row["decision"] == "sent") {
+                    (_, true) => Delivery::Sent,
+                    (true, false) => Delivery::Undelivered(&why),
+                    (false, false) => Delivery::NotDue,
+                };
+                let raised = rally::digest::undelivered(
+                    &mut kept,
+                    &watch.name,
+                    delivery,
+                    alarm.after_ms,
+                    now_ms,
+                );
+                let write = |body: Value| {
+                    write_declared(
+                        location,
+                        config,
+                        rally::digest::ALARM_TEAM,
+                        alarm.credential,
+                        body,
+                    )
+                    .map_err(|error| error.to_string())
+                };
+                match raised {
+                    Some(Alarm::Raise(body)) => match write(body) {
+                        Ok(reply) => {
+                            kept.alarm_item = reply["recorded"].as_u64();
+                            row["alarm"] = json!({"raised": kept.alarm_item});
+                        }
+                        // Not kept, so the next pass tries again.
+                        Err(error) => row["alarm"] = json!({"not_raised": error}),
+                    },
+                    Some(Alarm::Close { item, body }) => {
+                        // Ticked off by the operator meanwhile: nothing left to close.
+                        // Read here, not with `get`, so it's read from the database with --db too;
+                        // if it can't be read, the close is tried anyway.
+                        let open = backend
+                            .read_value("/v1/inbox", None, &Page::default(), move |ledger, _| {
+                                Ok(rally::inbox::inbox(ledger, false, now_ms))
+                            })
+                            .map_or(true, |inbox| {
+                                inbox["items"]
+                                    .as_array()
+                                    .is_some_and(|rows| rows.iter().any(|r| r["seq"] == item))
+                            });
+                        if !open {
+                            kept.alarm_item = None;
+                            row["alarm"] = json!({"already_closed": item});
+                        } else {
+                            match write(body) {
+                                Ok(_) => {
+                                    kept.alarm_item = None;
+                                    row["alarm"] = json!({"closed": item});
+                                }
+                                Err(error) => row["alarm"] = json!({"not_closed": error}),
+                            }
+                        }
+                    }
+                    None => {}
+                }
             }
             // Only a pass that got this far counts as one (RAL-87); a failed one returns above.
             kept.last_pass_ms = Some(now_ms);
@@ -5226,6 +5311,7 @@ fn run(cli: Cli) -> Result<String, Box<dyn std::error::Error>> {
             stop,
             restart,
             gates,
+            alarm_after,
         } => {
             let config = config_path(cli.config)?;
             // Read now, so a wrong --gate fails before anything starts.
@@ -5254,6 +5340,7 @@ fn run(cli: Cli) -> Result<String, Box<dyn std::error::Error>> {
                             state_file: state_file.clone(),
                             config: config.clone(),
                             gates: gates.clone(),
+                            alarm_after_ms: Some(alarm_after),
                         })
                     }
                     (Some(_), _, _) => return Err("--every needs --quiet and --max".into()),
@@ -5279,6 +5366,10 @@ fn run(cli: Cli) -> Result<String, Box<dyn std::error::Error>> {
                     watchman.as_deref(),
                     report_only,
                     &gate_list,
+                    DigestAlarm {
+                        after_ms: alarm_after,
+                        credential: cli.credential.as_deref(),
+                    },
                 )
             };
             let Some(every) = every else {
@@ -5297,6 +5388,7 @@ fn run(cli: Cli) -> Result<String, Box<dyn std::error::Error>> {
                 state_file: state_file.clone(),
                 config: config.clone(),
                 gates: gates.clone(),
+                alarm_after_ms: Some(alarm_after),
             };
             rally::digest_loop::hold(&pid_file, &settings)?;
             let error = run_every(every, preflight, pass);
