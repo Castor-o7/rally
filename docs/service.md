@@ -62,7 +62,9 @@ failed to parse, and a parse failure reads as a corrupt ledger, not a newer one.
 read leniently, marked, and noted as newer like an unknown change, while anything else wrong with the text (bad
 JSON, a missing field, a bad value, a broken hash) is still corruption. The lesson for the next new field in
 `source` or the record: a build before RAL-224 calls it corruption, so ship the reader first and let nothing write
-the field until that build is the rollback target, as `--request-keys` does (below).
+the field until that build is the rollback target, as `--request-keys` does (below). One gap remains: a new value
+of the record's `kind` (such as a "signed" kind) is serde's "unknown variant", not an unknown field, so even a
+build from RAL-224 on reads it as corruption; a new kind needs the same reader-first dance.
 
 ### Before a deploy: the replay check (RAL-213)
 

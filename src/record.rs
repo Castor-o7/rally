@@ -272,7 +272,14 @@ impl Record {
                     body: lenient.body,
                 };
                 let mut record: Record = raw.try_into()?;
-                record.unknown = Some(error.to_string());
+                // Only the field: not serde's list of what it expected, nor where in the line.
+                let message = error.to_string();
+                let end = [", expected", " at line"]
+                    .iter()
+                    .filter_map(|cut| message.find(cut))
+                    .min()
+                    .unwrap_or(message.len());
+                record.unknown = Some(message[..end].to_owned());
                 Ok(record)
             }
             Err(error) => Err(RecordError::Malformed(error.to_string())),
@@ -462,7 +469,7 @@ mod tests {
         let mut value = valid();
         value["source"]["proven"] = json!(true);
         let record = parse(&value).unwrap();
-        assert!(record.unknown_field().unwrap().contains("proven"));
+        assert_eq!(record.unknown_field(), Some("unknown field `proven`"));
         assert_eq!(record.source().credential, "a1");
 
         // Still checked as any record is: a newer field doesn't excuse a missing one.
