@@ -103,6 +103,11 @@ pub struct Args {
     /// guard, not authentication. See docs/service.md.
     #[arg(long, env = "RALLY_REQUEST_KEYS")]
     pub request_keys: bool,
+    /// Take a submit's diff against the default branch into its record, for the digest's
+    /// "Waiting for you" line (RAL-226). Off by default, as `--request-keys` is: turn it on only
+    /// once a build that reads it is the one a rollback would go to. See docs/service.md.
+    #[arg(long, env = "RALLY_SUBMIT_DIFFS")]
+    pub submit_diffs: bool,
     /// The longest a submission's CI is waited for before its check is recorded as pending.
     #[arg(long, default_value = "30m", value_parser = parse_window)]
     pub evidence_ci_wait: u64,
@@ -138,6 +143,7 @@ pub fn run(location: Option<Location>, args: Args) -> Result<String, Box<dyn std
         github_owners,
         rally_openers,
         request_keys,
+        submit_diffs,
         evidence_ci_wait,
         evidence_poll,
     } = args;
@@ -246,6 +252,7 @@ pub fn run(location: Option<Location>, args: Args) -> Result<String, Box<dyn std
             }),
             rally_openers: parse_rally_openers(rally_openers.as_deref())?,
             request_keys,
+            submit_diffs,
         },
         evidence,
     )
@@ -279,6 +286,7 @@ fn run_service(
     "operator_away_ms": rules.operator_times.map(|times| times.away_ms),
     "evidence_checked_with_token": evidence_checked,
     "request_keys": rules.request_keys,
+    "submit_diffs": rules.submit_diffs,
     "rally_openers": rules.rally_openers.as_ref().map_or_else(
         || json!("any paired credential: set --rally-openers"),
         |openers| json!(openers),

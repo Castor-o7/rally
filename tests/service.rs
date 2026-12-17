@@ -4723,3 +4723,42 @@ fn a_retry_with_the_same_idempotency_key_records_once() {
     let shown = call(&b1, "GET", "/v1/teams/rally", None).body;
     assert!(!shown.contains(key), "{shown}");
 }
+
+/// RAL-226: a submit's diff is taken only with `--submit-diffs`, which `/v1/whoami` says; then the
+/// waiting list carries it. Without the flag, a submit carrying one is refused, saying to send it
+/// without.
+#[test]
+fn a_submits_diff_is_kept_only_once_the_service_takes_it() {
+    let diff = json!({"branch": "main", "base": "a".repeat(40), "added": 1, "deleted": 3,
+        "files": [{"path": "app.rs", "added": 0, "deleted": 3, "reverts": ["abc1234"]}]});
+    let submit = json!({"change": "submit", "story": "RAL-13", "team": "rally",
+                        "evidence": "abc123", "diff": diff});
+    let claim = json!({"change": "claim", "story": "RAL-13", "team": "rally"});
+
+    let plain = start();
+    let a1 = plain.add("a1", false);
+    let whoami: Value = serde_json::from_str(&call(&a1, "GET", "/v1/whoami", None).body).unwrap();
+    assert_eq!(whoami["submit_diffs"], false, "{whoami}");
+    assert_eq!(ready(&a1).status, 200);
+    assert_eq!(write(&a1, "rally", "declared", claim.clone()).status, 200);
+    let refused = write(&a1, "rally", "declared", submit.clone());
+    assert_eq!(refused.status, 400, "{}", refused.body);
+    assert!(
+        refused.body.contains("send it without one"),
+        "{}",
+        refused.body
+    );
+
+    let mut limits = GENEROUS.to_vec();
+    limits.push("--submit-diffs");
+    let taking = start_with(&limits);
+    let b1 = taking.add("b1", false);
+    let whoami: Value = serde_json::from_str(&call(&b1, "GET", "/v1/whoami", None).body).unwrap();
+    assert_eq!(whoami["submit_diffs"], true, "{whoami}");
+    assert_eq!(ready(&b1).status, 200);
+    assert_eq!(write(&b1, "rally", "declared", claim).status, 200);
+    let kept = write(&b1, "rally", "declared", submit);
+    assert_eq!(kept.status, 200, "{}", kept.body);
+    let waiting: Value = serde_json::from_str(&call(&b1, "GET", "/v1/waiting", None).body).unwrap();
+    assert_eq!(waiting["waiting"][0]["diff"]["diff"], diff, "{waiting}");
+}

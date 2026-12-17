@@ -35,6 +35,8 @@ Where you use Rally:
   submit when it says green.
 - **Submit** it when it's pushed: `rally submit <STORY> --team <team> --evidence "<repo>@<full commit>"`.
   To fix a typo in the evidence while it's in review, `rally amend <STORY> --team <team> --evidence "..."`.
+  Run it in a checkout of the repository: it prints the commit's diff against main, and warns when it mostly
+  deletes what main added lately, which is a branch reverting someone's merge. Fix that before anyone reads it.
 - **Verify someone else's work**, never your own: read it at a commit, then
   `rally verify <STORY> --commit <full commit> --note "what you checked"`, or
   `rally send-back <STORY> --note "what's missing" [--commit <full commit>]`.
