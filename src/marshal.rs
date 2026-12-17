@@ -17,9 +17,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use marshal_entities::{
-    DeleteSession, DeleteSessionResult, GetAllRoomMembers, GetAllSessionNicknames, GetAllSessions,
-    GetAllWakeWatchers, HostInfo, RegisterSession, RoomMember, SendMessage, SendMessageResult,
-    Session, SessionId, SessionNickname, WakeWatcher,
+    BroadcastMessage, BroadcastMessageResult, DeleteSession, DeleteSessionResult,
+    GetAllRoomMembers, GetAllSessionNicknames, GetAllSessions, GetAllWakeWatchers, HostInfo,
+    RegisterSession, RoomId, RoomMember, SendMessage, SendMessageResult, Session, SessionId,
+    SessionNickname, WakeWatcher,
 };
 use myko::client::MykoClient;
 use myko::prelude::Gettable as _;
@@ -238,57 +239,8 @@ pub fn send_at(address: &str, id: &str, cwd: &str, to: &str, body: &str, limit: 
             Ok(id) => id,
             Err(why) => return Err(Sent::NotHere(why)),
         };
-        let me = SessionId(Arc::from(id));
-        let now = now_ms();
-        let session = Session {
-            id: me.clone(),
-            client_id: None,
-            agent_id: None,
-            pid: std::process::id(),
-            cwd: cwd.to_owned(),
-            git_branch: None,
-            current_task: Some(format!(
-                "Rally's {} sending",
-                id.trim_start_matches("rally-")
-            )),
-            session_name: None,
-            activity: Some("busy".to_owned()),
-            kind: Some(SERVICE_KIND.to_owned()),
-            connected_at: now,
-            last_activity_at: Some(now),
-            last_tool: None,
-            last_tool_at: None,
-            operator: std::env::var("USER").ok(),
-            host: Some(HostInfo {
-                name: machine(),
-                os: std::env::consts::OS.to_owned(),
-                arch: std::env::consts::ARCH.to_owned(),
-            }),
-            project: Some("rally".to_owned()),
-            channels_enabled: None,
-            acks_pushes: None,
-        };
-        let registered = client.send_command::<RegisterSession, ()>(&RegisterSession { session });
-        // Registered once the daemon answers and the row is bound to this connection, since the
-        // daemon names a sender by that binding.
-        wait(until, || match registered.get() {
-            Some(Err(error)) => Some(Err(Sent::NotHere(format!(
-                "the daemon refused Rally's session: {error}"
-            )))),
-            Some(Ok(())) => sessions
-                .items()
-                .get()
-                .iter()
-                .any(|s| s.id == me && s.client_id.is_some())
-                .then_some(Ok(())),
-            None => None,
-        })
-        .unwrap_or_else(|| {
-            Err(Sent::NotHere(format!(
-                "the daemon didn't register Rally's session within {}s",
-                limit.as_secs()
-            )))
-        })?;
+        let me = register_service(&client, &sessions, id, cwd, "sending", until, limit)
+            .map_err(Sent::NotHere)?;
         let result = client.send_command::<SendMessage, SendMessageResult>(&SendMessage {
             to_session_id: to_session_id.clone(),
             response_required: false,
@@ -312,16 +264,303 @@ pub fn send_at(address: &str, id: &str, cwd: &str, to: &str, body: &str, limit: 
                 limit.as_secs()
             ))
         });
-        let deleted =
-            client.send_command::<DeleteSession, DeleteSessionResult>(&DeleteSession { id: me });
-        let _ = wait(Instant::now() + Duration::from_secs(2), || {
-            deleted.get().map(|_| ())
-        });
+        unregister_service(&client, me);
         Ok(sent)
     })();
     client.close();
     match sent {
         Ok(sent) | Err(sent) => sent,
+    }
+}
+
+/// Registers Rally's own session `id` (kind `service`, project `rally`) on `client`'s connection,
+/// and waits until the daemon has bound it there, since the daemon names a sender, or a room
+/// command's caller, by that binding. `doing` finishes its task line, "Rally's digest sending".
+fn register_service(
+    client: &MykoClient,
+    sessions: &myko::client::ListWatch<Arc<Session>>,
+    id: &str,
+    cwd: &str,
+    doing: &str,
+    until: Instant,
+    limit: Duration,
+) -> Result<SessionId, String> {
+    let me = SessionId(Arc::from(id));
+    let now = now_ms();
+    let session = Session {
+        id: me.clone(),
+        client_id: None,
+        agent_id: None,
+        pid: std::process::id(),
+        cwd: cwd.to_owned(),
+        git_branch: None,
+        current_task: Some(format!(
+            "Rally's {} {doing}",
+            id.trim_start_matches("rally-")
+        )),
+        session_name: None,
+        activity: Some("busy".to_owned()),
+        kind: Some(SERVICE_KIND.to_owned()),
+        connected_at: now,
+        last_activity_at: Some(now),
+        last_tool: None,
+        last_tool_at: None,
+        operator: std::env::var("USER").ok(),
+        host: Some(HostInfo {
+            name: machine(),
+            os: std::env::consts::OS.to_owned(),
+            arch: std::env::consts::ARCH.to_owned(),
+        }),
+        project: Some("rally".to_owned()),
+        channels_enabled: None,
+        acks_pushes: None,
+    };
+    let registered = client.send_command::<RegisterSession, ()>(&RegisterSession { session });
+    wait(until, || match registered.get() {
+        Some(Err(error)) => Some(Err(format!("the daemon refused Rally's session: {error}"))),
+        Some(Ok(())) => sessions
+            .items()
+            .get()
+            .iter()
+            .any(|s| s.id == me && s.client_id.is_some())
+            .then_some(Ok(())),
+        None => None,
+    })
+    .unwrap_or_else(|| {
+        Err(format!(
+            "the daemon didn't register Rally's session within {}s",
+            limit.as_secs()
+        ))
+    })?;
+    Ok(me)
+}
+
+/// Deletes Rally's own session `me`, waiting a moment for the daemon's answer.
+fn unregister_service(client: &MykoClient, me: SessionId) {
+    let deleted =
+        client.send_command::<DeleteSession, DeleteSessionResult>(&DeleteSession { id: me });
+    let _ = wait(Instant::now() + Duration::from_secs(2), || {
+        deleted.get().map(|_| ())
+    });
+}
+
+/// How long one room operation may take, connecting, registering and the daemon's answer included.
+pub const ROOM_LIMIT: Duration = Duration::from_secs(15);
+
+/// A rally's room on the daemon at `address` (RAL-233), worked by Rally's own `rally-rooms`
+/// session, registered only for as long as each operation takes.
+pub struct DaemonRooms {
+    pub address: String,
+    pub id: String,
+    pub cwd: String,
+    pub limit: Duration,
+}
+
+impl DaemonRooms {
+    /// The daemon at [`daemon_address`], as Rally's `rally-rooms` session on this machine.
+    pub fn here(cwd: &str) -> Self {
+        DaemonRooms {
+            address: daemon_address(),
+            id: service_id("rooms"),
+            cwd: cwd.to_owned(),
+            limit: ROOM_LIMIT,
+        }
+    }
+
+    /// Runs `work` on a connection with Rally's session registered on it, and deletes the session
+    /// after, whatever `work` gave.
+    fn as_service<T>(
+        &self,
+        doing: &str,
+        work: impl FnOnce(&MykoClient, Instant) -> Result<T, String>,
+    ) -> Result<T, String> {
+        reachable(&self.address, self.limit)?;
+        marshal_entities::link();
+        let until = Instant::now() + self.limit;
+        let client = MykoClient::new_with_auto_reconnect(false);
+        let sessions = client.watch_query_state::<GetAllSessions>(GetAllSessions {});
+        client.set_address(Some(self.address.clone()));
+        let done = (|| {
+            wait(until, || {
+                if let Some(error) = sessions.error().get() {
+                    return Some(Err(format!(
+                        "the daemon at {} refused a query: {error}",
+                        self.address
+                    )));
+                }
+                sessions.ready().get().then_some(Ok(()))
+            })
+            .unwrap_or_else(|| {
+                Err(format!(
+                    "no roster from the daemon at {} within {}s",
+                    self.address,
+                    self.limit.as_secs()
+                ))
+            })?;
+            let me = register_service(
+                &client, &sessions, &self.id, &self.cwd, doing, until, self.limit,
+            )?;
+            let done = work(&client, until);
+            unregister_service(&client, me);
+            done
+        })();
+        client.close();
+        done
+    }
+}
+
+/// The roster's rows as [`crate::rally_room::wanted`] reads them, live by [`recipient`]'s rule.
+pub fn room_rows(
+    sessions: &[Arc<Session>],
+    nicknames: &[Arc<SessionNickname>],
+    watchers: &[Arc<WakeWatcher>],
+    now_ms: i64,
+) -> Vec<crate::rally_room::Row> {
+    sessions
+        .iter()
+        .map(|s| {
+            let id = s.id.0.as_ref();
+            crate::rally_room::Row {
+                session_id: id.to_owned(),
+                nickname: nicknames
+                    .iter()
+                    .find(|n| n.id.0.as_ref() == id)
+                    .map_or_else(|| marshal_entities::nickname(id), |n| n.nickname.clone()),
+                live: (s.client_id.is_some() && s.pid != 0)
+                    || watchers
+                        .iter()
+                        .any(|w| w.id.0.as_ref() == id && w.until > now_ms),
+                service: s.kind.as_deref() == Some(SERVICE_KIND),
+            }
+        })
+        .collect()
+}
+
+impl crate::rally_room::Rooms for DaemonRooms {
+    fn roster(&self) -> Result<Vec<crate::rally_room::Row>, String> {
+        reachable(&self.address, self.limit)?;
+        marshal_entities::link();
+        let until = Instant::now() + self.limit;
+        let client = MykoClient::new_with_auto_reconnect(false);
+        let sessions = client.watch_query_state::<GetAllSessions>(GetAllSessions {});
+        let nicknames =
+            client.watch_query_state::<GetAllSessionNicknames>(GetAllSessionNicknames {});
+        let watchers = client.watch_query_state::<GetAllWakeWatchers>(GetAllWakeWatchers {});
+        client.set_address(Some(self.address.clone()));
+        let rows = wait(until, || {
+            if let Some(error) = sessions
+                .error()
+                .get()
+                .or_else(|| nicknames.error().get())
+                .or_else(|| watchers.error().get())
+            {
+                return Some(Err(format!(
+                    "the daemon at {} refused a query: {error}",
+                    self.address
+                )));
+            }
+            (sessions.ready().get() && nicknames.ready().get() && watchers.ready().get()).then(
+                || {
+                    Ok(room_rows(
+                        &sessions.items().get(),
+                        &nicknames.items().get(),
+                        &watchers.items().get(),
+                        now_ms(),
+                    ))
+                },
+            )
+        })
+        .unwrap_or_else(|| {
+            Err(format!(
+                "no roster from the daemon at {} within {}s",
+                self.address,
+                self.limit.as_secs()
+            ))
+        });
+        client.close();
+        rows
+    }
+
+    fn set_members(
+        &self,
+        room: &str,
+        name: &str,
+        sessions: &std::collections::BTreeSet<String>,
+    ) -> Result<Value, String> {
+        use crate::marshal_rooms::{SetRoomMembers, SetRoomMembersResult};
+        self.as_service("keeping the rally's room", |client, until| {
+            let result =
+                client.send_command::<SetRoomMembers, SetRoomMembersResult>(&SetRoomMembers {
+                    room_id: RoomId(Arc::from(room)),
+                    name: name.to_owned(),
+                    description: Some("The open rally's teams, kept by Rally (RAL-233)".to_owned()),
+                    session_ids: sessions
+                        .iter()
+                        .map(|id| SessionId(Arc::from(id.as_str())))
+                        .collect(),
+                    as_session: None,
+                });
+            let ids = |ids: &[SessionId]| -> Vec<String> {
+                ids.iter().map(|id| id.0.to_string()).collect()
+            };
+            wait(until, || match result.get() {
+                Some(Ok(result)) => Some(Ok(json!({
+                    "created": result.created,
+                    "added": ids(&result.added),
+                    "removed": ids(&result.removed),
+                    "skipped": ids(&result.skipped),
+                }))),
+                Some(Err(error)) => Some(Err(format!("the daemon refused: {error}"))),
+                None => None,
+            })
+            .unwrap_or_else(|| Err(format!("no answer within {}s", self.limit.as_secs())))
+        })
+    }
+
+    fn close(&self, room: &str) -> Result<bool, String> {
+        use crate::marshal_rooms::{CloseRoom, CloseRoomResult};
+        self.as_service("closing the rally's room", |client, until| {
+            let result = client.send_command::<CloseRoom, CloseRoomResult>(&CloseRoom {
+                room_id: RoomId(Arc::from(room)),
+                as_session: None,
+            });
+            wait(until, || match result.get() {
+                Some(Ok(result)) => Some(Ok(result.closed)),
+                Some(Err(error)) => Some(Err(format!("the daemon refused: {error}"))),
+                None => None,
+            })
+            .unwrap_or_else(|| Err(format!("no answer within {}s", self.limit.as_secs())))
+        })
+    }
+
+    fn broadcast(&self, room: &str, body: &str) -> Result<Value, String> {
+        self.as_service("broadcasting", |client, until| {
+            let result = client.send_command::<BroadcastMessage, BroadcastMessageResult>(
+                &BroadcastMessage {
+                    to_room_id: RoomId(Arc::from(room)),
+                    response_required: false,
+                    body: body.to_owned(),
+                    as_session: None,
+                },
+            );
+            wait(until, || match result.get() {
+                Some(Ok(result)) => Some(Ok(json!({
+                    "message_id": result.message_id.0.to_string(),
+                    "room": result.to_room_id.0.to_string(),
+                    "recipients": result.total,
+                    "delivered": result.delivered.len(),
+                    "failed": result.failed.len(),
+                }))),
+                Some(Err(error)) => Some(Err(format!("the daemon refused the broadcast: {error}"))),
+                None => None,
+            })
+            .unwrap_or_else(|| {
+                Err(format!(
+                    "no answer to the broadcast within {}s: it may have been delivered",
+                    self.limit.as_secs()
+                ))
+            })
+        })
     }
 }
 

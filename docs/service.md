@@ -165,6 +165,44 @@ bound to a credential, can still open or close a rally for everyone, since a ral
 
 A backfill (RAL-30) applies the entry inside it, so a backfilled one of these is held to the same rule.
 
+### A rally's room on Marshal (RAL-233)
+
+With `--rally-rooms` (env `RALLY_RALLY_ROOMS`), off by default, the service keeps the open rally's room on
+Marshal's daemon: `rally:<seq>`, where `<seq>` is the record that opened the rally. The room holds the live
+session of each team in the rally: listed at open, added or removed by `rally-session`, and a restarted
+session's successor, as the viewer has them. A name whose only row is stale, a name no row holds, or a name
+two live rows hold is left out and said in the pass, so the room never holds a guess. Marshal wakes a room's
+members when something is broadcast to it (MAR-108).
+
+Rally sets the whole membership each time, it doesn't add or remove one member at a time. It does so once at
+start, after every rally record (`open-rally`, `close-rally`, `rally-session`, ...), and every minute, so a team
+that restarts under a new session is taken in within a minute. A missed pass is healed by the next. An unchanged
+room is set again every 10 minutes in case the daemon restarted. At close the room is closed. If the service was
+down at the close, the room is closed at its next start. A pass that changed something, or failed for a new
+reason, goes to standard error as `rally: the rally's room: ...`.
+
+`rally broadcast <text>` (`POST /v1/rally/broadcast`, `{"text": ...}`) sends the text to the room, up to 4000
+characters. It's held to the `--rally-openers` rule, 403 for anyone else. It refuses with a 409 when the service
+wasn't started with `--rally-rooms` or no rally is open, with a 502 when Marshal can't be reached or refuses, and
+with a 422 for empty, overlong or secret-looking text. The room is set just before the send, since Marshal
+gives a member only what was broadcast after it joined. The answer has the daemon's message id and recipient
+count, and the membership pass. Nothing is recorded in the ledger.
+
+How it reaches Marshal: the same way as `rally digest`'s sends (RAL-199). The daemon's address comes from
+`RALLY_MARSHAL_ADDRESS` or `marshal-shim`'s own lookup. The service registers its own `rally-rooms@<host>`
+session, kind `service` and project `rally`, for as long as each operation takes, then deletes it. Marshal reserves
+the `rally:` prefix, so no agent's `join_room` can make or join such a room, and takes `SetRoomMembers`
+and `CloseRoom` only from a `service`/`rally` session. That session's kind and project are declared by whoever
+registers it, so the rule guards against mistakes, not an attacker. Any local client could register as one, and
+the worst it could do is wake the rally's teams. Gating it on the connection's TLS principal would make it
+real.
+
+Turn it on only with a Marshal daemon that has `SetRoomMembers` and `CloseRoom` (MAR-110). Until a `marshal-entities`
+release carries them, Rally declares both itself in `src/marshal_rooms.rs`, by the same wire names and fields, so the pin
+stays at 0.60.2; that module goes when the pin moves. With an older daemon each pass
+fails and says so, and `rally broadcast` answers 502. Rolling back past RAL-233 leaves the last room on the
+daemon until it's closed by hand. Nothing in the ledger needs a newer build.
+
 ### A team records for itself (RAL-215)
 
 The service refuses a `claim`, `release`, `submit` (and amend), `shelve` or `team_state` whose declared name

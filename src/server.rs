@@ -107,6 +107,8 @@ struct Service {
     /// Whether a submit may carry its diff against the default branch (RAL-226). Off until the
     /// operator sets `--submit-diffs`.
     submit_diffs: bool,
+    /// The open rally's room on Marshal (RAL-233), once started under `--rally-rooms`.
+    rooms: std::sync::OnceLock<Arc<RoomService>>,
     state_dir: StateDir,
     limit: RateLimit,
     buckets: Mutex<HashMap<(String, Bucket), (f64, Instant)>>,
@@ -297,6 +299,8 @@ pub struct Rules {
     pub request_keys: bool,
     /// Take a submit's diff against the default branch into its record (RAL-226).
     pub submit_diffs: bool,
+    /// Keep the open rally's room on Marshal and serve `rally broadcast` (RAL-233).
+    pub rally_rooms: bool,
 }
 
 /// Runs the service on `listener` until the process ends.
@@ -372,6 +376,7 @@ fn router(
         rally_openers,
         request_keys,
         submit_diffs,
+        rally_rooms,
     } = rules;
     let service = Arc::new(Service {
         store,
@@ -383,6 +388,7 @@ fn router(
         rally_openers,
         request_keys,
         submit_diffs,
+        rooms: std::sync::OnceLock::new(),
         state_dir,
         limit,
         buckets: Mutex::new(HashMap::new()),
@@ -394,12 +400,19 @@ fn router(
     if let Some(settings) = evidence {
         start_evidence_checks(&service, settings);
     }
+    if rally_rooms {
+        // Only a label on Rally's session row: where the service runs.
+        let cwd = std::env::current_dir()
+            .map_or_else(|_| "/".to_owned(), |dir| dir.display().to_string());
+        start_room_keeper(&service, Box::new(crate::marshal::DaemonRooms::here(&cwd)));
+    }
     Router::new()
         .route("/v1/records", post(write_record))
         .route("/v1/stories", get(list_stories))
         .route("/v1/stories/{id}", get(one_story))
         .route("/v1/teams", get(list_teams))
         .route("/v1/rallies", get(list_rallies))
+        .route("/v1/rally/broadcast", post(rally_broadcast))
         .route("/v1/standings", get(list_standings))
         .route("/v1/blockers", get(open_blockers))
         .route("/v1/track-records", get(list_track_records))
@@ -935,6 +948,10 @@ async fn write_record(
                 eprintln!(
                     "rally: the evidence queue is full; record {seq} is checked after a restart"
                 );
+            }
+            // The open rally's room follows its sessions now rather than at the next pass.
+            if rally_change && let Some(rooms) = service.rooms.get() {
+                let _ = rooms.nudge.try_send(());
             }
             let mut answer = json!({"recorded": seq});
             if rally_change && service.rally_openers.is_none() {
@@ -1531,6 +1548,180 @@ fn applied_change(body: &Value) -> &Value {
         body = &body["entry"];
     }
     &body["change"]
+}
+
+/// How often the open rally's room is set from the roster when nothing nudges it (RAL-233): a
+/// team's restart under a new session is taken in within this.
+const ROOM_EVERY: Duration = Duration::from_secs(60);
+
+/// The longest text `rally broadcast` sends, in characters.
+const BROADCAST_MAX: usize = 4000;
+
+/// The open rally's room on Marshal (RAL-233): what reaches the daemon, the keeper's memory, and
+/// a nudge for a pass now.
+struct RoomService {
+    rooms: Box<dyn crate::rally_room::Rooms + Send + Sync>,
+    keeper: std::sync::Mutex<crate::rally_room::Keeper>,
+    nudge: std::sync::mpsc::SyncSender<()>,
+}
+
+impl RoomService {
+    /// One keeper pass against the ledger as it is now. Passes run one at a time.
+    fn pass(&self, store: &Store) -> Value {
+        let read = store.with_ledger(None, |ledger| {
+            (
+                ledger
+                    .open_rally()
+                    .and_then(|open| serde_json::to_value(open).ok()),
+                ledger
+                    .rallies()
+                    .iter()
+                    .rev()
+                    .find(|rally| rally.closed.is_some())
+                    .map(|rally| rally.seq),
+            )
+        });
+        let (open, last_closed) = match read {
+            Ok(read) => read,
+            Err(error) => return json!({"error": format!("the ledger: {error}")}),
+        };
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_millis() as i64);
+        self.keeper
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pass(self.rooms.as_ref(), open.as_ref(), last_closed, now_ms)
+    }
+}
+
+/// Starts keeping the open rally's room (RAL-233): a pass now, then each [`ROOM_EVERY`] or when a
+/// rally record nudges it. A pass that did something, or failed differently from the last, is
+/// logged; the same failure again is not.
+fn start_room_keeper(
+    service: &Arc<Service>,
+    rooms: Box<dyn crate::rally_room::Rooms + Send + Sync>,
+) {
+    let (nudge, nudged) = std::sync::mpsc::sync_channel(1);
+    let room_service = Arc::new(RoomService {
+        rooms,
+        keeper: std::sync::Mutex::new(crate::rally_room::Keeper::default()),
+        nudge,
+    });
+    if service.rooms.set(room_service).is_err() {
+        return;
+    }
+    let weak = Arc::downgrade(service);
+    std::thread::spawn(move || {
+        let mut last_error = None;
+        loop {
+            let Some(service) = weak.upgrade() else {
+                return;
+            };
+            let Some(rooms) = service.rooms.get() else {
+                return;
+            };
+            let said = rooms.pass(&service.store);
+            let error = said["error"].as_str().map(str::to_owned);
+            let did = said["did"].as_array().is_some_and(|did| !did.is_empty());
+            if did || (error.is_some() && error != last_error) {
+                eprintln!("rally: the rally's room: {said}");
+            }
+            last_error = error;
+            drop(service);
+            if let Err(std::sync::mpsc::RecvTimeoutError::Disconnected) =
+                nudged.recv_timeout(ROOM_EVERY)
+            {
+                return;
+            }
+        }
+    });
+}
+
+/// `rally broadcast` (RAL-233): sends the text to the open rally's room on Marshal, which wakes
+/// every team in it. Only those who may open a rally may. The room is set first, so a team that
+/// joined since the last pass gets it.
+async fn rally_broadcast(
+    State(service): State<Arc<Service>>,
+    Extension(identity): Extension<Identity>,
+    text: String,
+) -> Response {
+    if let Err(refused) = may_open_rallies(&service, &identity.credential).await {
+        return *refused;
+    }
+    let Some(rooms) = service.rooms.get().cloned() else {
+        return failure(
+            StatusCode::CONFLICT,
+            "this service doesn't keep a rally room: start it with --rally-rooms",
+        );
+    };
+    let body: Value = match serde_json::from_str(&text) {
+        Ok(body) => body,
+        Err(error) => {
+            return failure(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                format!("not JSON: {error}"),
+            );
+        }
+    };
+    let Some(message) = body["text"]
+        .as_str()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+    else {
+        return failure(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "nothing to broadcast: give \"text\"",
+        );
+    };
+    if message.chars().count() > BROADCAST_MAX {
+        return failure(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!("a broadcast is at most {BROADCAST_MAX} characters"),
+        );
+    }
+    if let Some(format) = crate::secrets::find(message) {
+        return failure(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!(
+                "the text looks like it holds a secret ({}), so it wasn't sent",
+                format.name()
+            ),
+        );
+    }
+    let message = message.to_owned();
+    let sent = tokio::task::spawn_blocking(move || {
+        let membership = rooms.pass(&service.store);
+        let Some(room) = rooms
+            .keeper
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .room()
+            .map(str::to_owned)
+        else {
+            return Err(match membership["error"].as_str() {
+                Some(error) => (
+                    StatusCode::BAD_GATEWAY,
+                    format!("the rally's room couldn't be set: {error}"),
+                ),
+                None => (
+                    StatusCode::CONFLICT,
+                    "no rally is open, so there's no room to broadcast to".to_owned(),
+                ),
+            });
+        };
+        rooms
+            .rooms
+            .broadcast(&room, &message)
+            .map(|answer| json!({"room": room, "broadcast": answer, "membership": membership}))
+            .map_err(|why| (StatusCode::BAD_GATEWAY, why))
+    })
+    .await;
+    match sent {
+        Ok(Ok(answer)) => Json(answer).into_response(),
+        Ok(Err((status, why))) => failure(status, why),
+        Err(error) => failure(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+    }
 }
 
 /// What every answer says while `--rally-openers` isn't set (RAL-77).

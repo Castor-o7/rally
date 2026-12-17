@@ -99,7 +99,8 @@ pub const SERVICE_MODULES: &[&str] = &[
 
 /// The files every part shares: `lib` names each module; `web` is the viewer and also the roadmap
 /// parser the service's evidence checks use.
-pub const SHARED_MODULES: &[&str] = &["lib", "web"];
+/// `marshal`, `marshal_rooms` and `rally_room` are shared since RAL-233: the service keeps the open rally's room.
+pub const SHARED_MODULES: &[&str] = &["lib", "marshal", "marshal_rooms", "rally_room", "web"];
 
 /// The modules only the CLI or the viewer runs. `main` is among them since RAL-196: it holds
 /// every command but the service's, which it passes on whole to `serve`
@@ -117,7 +118,6 @@ pub const CLIENT_MODULES: &[&str] = &[
     "levi",
     "lock_holder",
     "main",
-    "marshal",
     "merge_check",
     "merge_notes",
     "rebased",

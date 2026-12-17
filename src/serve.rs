@@ -108,6 +108,11 @@ pub struct Args {
     /// once a build that reads it is the one a rollback would go to. See docs/service.md.
     #[arg(long, env = "RALLY_SUBMIT_DIFFS")]
     pub submit_diffs: bool,
+    /// Keep the open rally's room on Marshal, `rally:<seq>`, holding each team's live session,
+    /// and serve `rally broadcast` to it (RAL-233). Off by default: it needs a Marshal daemon
+    /// that has SetRoomMembers and CloseRoom (MAR-110). See docs/service.md.
+    #[arg(long, env = "RALLY_RALLY_ROOMS")]
+    pub rally_rooms: bool,
     /// The longest a submission's CI is waited for before its check is recorded as pending.
     #[arg(long, default_value = "30m", value_parser = parse_window)]
     pub evidence_ci_wait: u64,
@@ -144,6 +149,7 @@ pub fn run(location: Option<Location>, args: Args) -> Result<String, Box<dyn std
         rally_openers,
         request_keys,
         submit_diffs,
+        rally_rooms,
         evidence_ci_wait,
         evidence_poll,
     } = args;
@@ -253,6 +259,7 @@ pub fn run(location: Option<Location>, args: Args) -> Result<String, Box<dyn std
             rally_openers: parse_rally_openers(rally_openers.as_deref())?,
             request_keys,
             submit_diffs,
+            rally_rooms,
         },
         evidence,
     )
@@ -287,6 +294,7 @@ fn run_service(
     "evidence_checked_with_token": evidence_checked,
     "request_keys": rules.request_keys,
     "submit_diffs": rules.submit_diffs,
+    "rally_rooms": rules.rally_rooms,
     "rally_openers": rules.rally_openers.as_ref().map_or_else(
         || json!("any paired credential: set --rally-openers"),
         |openers| json!(openers),

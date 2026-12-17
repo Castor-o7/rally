@@ -1769,3 +1769,12 @@ principles named were durable, accurate and reactive. Found in rally 0x7 by plus
   every write through the service, noise on a ready or claim, found in the deploy-2 drill. Done when: only a
   submit or amend, the writes that may carry a diff, says `diff_recorded`; with a service test of a ready, a claim
   and a submit, which fails without the fix.
+- [ ] **RAL-233: A rally's own waking room: `rally:<seq>` set at open, kept in step, closed at close; `rally
+  broadcast` for openers.** From the watchman (triage 6 part 2), with rugged-gull for Marshal's side (MAR-108 wakes
+  every room but `everyone`; a new MAR story adds `SetRoomMembers` and `CloseRoom` for a `service`/`rally` caller
+  and reserves `rally:`). Done when: under `serve --rally-rooms`, off by default, the service sets the open
+  rally's room to the live session of each team in it (listed, added, removed, successors), at start, after each
+  rally record and each minute, closes it at close (or at the next start), and says what it did; `rally broadcast
+  <text>` sends to the room for those who may open a rally, setting the room first; with unit tests of who is in
+  and of the keeper against a stand-in, a service test of the route's refusals, and an `#[ignore]`d e2e against a
+  scratch Marshal daemon.
