@@ -45,6 +45,7 @@ Records that end the rollback window, because a binary older than the one named 
 | `inbox add` or `inbox done` (an `operator_item` or `close_item`), or Rally filing its own token item | not yet deployed | RAL-146 |
 | `batch start` or `batch end` (a `batch_start` or `batch_end`) | not yet deployed | RAL-157 |
 | a write's idempotency key (`source.request`), once `--request-keys` is on | not yet deployed | RAL-224 |
+| a submit's `diff`, once `--submit-diffs` is on | not yet deployed | RAL-226 |
 
 Before rolling back to a binary older than the story that added one, check that none has been written.
 
@@ -114,6 +115,23 @@ can send any key.
 It's off by default because a build before RAL-224 can't read a record that holds a key (above). Deploy the build
 first, and turn the flag on in a later deploy, once a rollback would go to a build that reads it. Until then the
 header is ignored, and each write is its own record, as before.
+
+### A submission's diff against main (RAL-226)
+
+`rally submit` and `rally amend`, run in a checkout whose `origin` is the evidence's repository and that has
+the evidence commit, fetch the default branch and read the commit's diff against its merge base with it: files,
+lines added and deleted, and, for each file whose change is mostly deletions, whether most of those deleted
+lines were added by the default branch's own commits (first parent) in the last 14 days. That is how a branch
+squashed onto a newer main by a soft reset looks: it quietly reverts what landed meanwhile (0xF W11, issue 1.26).
+The CLI prints it, with a warning naming the files and the commits, whatever the service does.
+
+With `--submit-diffs` (env `RALLY_SUBMIT_DIFFS`), the service also takes it into the submit's record, as
+`diff`, declared, at most 100 files; `rally waiting` carries it, and the digest's "Waiting for you" line gives it
+and flags a revert. `/v1/whoami` says `submit_diffs`, and the CLI sends it only then; without the flag, a submit
+carrying one is refused. It's off by default for the reason `--request-keys` is: a build before RAL-226 reads a
+submit with a `diff` as newer and goes read-only. Turn it on once a build from RAL-226 on is the rollback target.
+
+It's the submitter's checkout's word, so it's declared: a reader still reads the diff itself.
 
 ### Who may open or close a rally (RAL-77)
 

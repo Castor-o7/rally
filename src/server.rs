@@ -104,6 +104,9 @@ struct Service {
     /// Whether writes keep their `Idempotency-Key` and a retry is answered with the first record
     /// (RAL-224). Off until the operator sets `--request-keys`.
     request_keys: bool,
+    /// Whether a submit may carry its diff against the default branch (RAL-226). Off until the
+    /// operator sets `--submit-diffs`.
+    submit_diffs: bool,
     state_dir: StateDir,
     limit: RateLimit,
     buckets: Mutex<HashMap<(String, Bucket), (f64, Instant)>>,
@@ -292,6 +295,8 @@ pub struct Rules {
     pub rally_openers: Option<Vec<String>>,
     /// Keep writes' idempotency keys and answer retries with the first record (RAL-224).
     pub request_keys: bool,
+    /// Take a submit's diff against the default branch into its record (RAL-226).
+    pub submit_diffs: bool,
 }
 
 /// Runs the service on `listener` until the process ends.
@@ -366,6 +371,7 @@ fn router(
         operator_times,
         rally_openers,
         request_keys,
+        submit_diffs,
     } = rules;
     let service = Arc::new(Service {
         store,
@@ -376,6 +382,7 @@ fn router(
         github_owners: std::sync::OnceLock::new(),
         rally_openers,
         request_keys,
+        submit_diffs,
         state_dir,
         limit,
         buckets: Mutex::new(HashMap::new()),
@@ -802,6 +809,19 @@ async fn write_record(
         );
     }
     let mut body = request.body;
+    // A submit's diff is kept only once the operator turns it on (RAL-226), so no record holds one
+    // before a build that reads it is the one to roll back to. Backfilled entries too.
+    let submit = if body["change"] == "backfill" {
+        &body["entry"]
+    } else {
+        &body
+    };
+    if !service.submit_diffs && submit["change"] == "submit" && submit.get("diff").is_some() {
+        return failure(
+            StatusCode::BAD_REQUEST,
+            "this service doesn't take a submit's diff yet (RAL-226): send it without one",
+        );
+    }
     // A shelve is measured by the service's window, not one the writer chose (RAL-56).
     if body["change"] == "shelve"
         && body.get("window_ms").is_none()
@@ -1332,6 +1352,8 @@ async fn whoami(
         // Whether a retry with the same idempotency key is answered with the first record
         // (RAL-224): only then may a client resend a write whose outcome is unknown.
         "request_keys": service.request_keys,
+        // Whether a submit may carry its diff (RAL-226): the CLI sends it only then.
+        "submit_diffs": service.submit_diffs,
     }))
     .into_response()
 }

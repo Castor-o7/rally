@@ -129,6 +129,11 @@ pub enum Change {
         /// Recorded by someone other than the team, who says so (RAL-215).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         on_behalf: bool,
+        /// The evidence commit's diff against its merge base with the default branch, as the
+        /// submitter's checkout read it (RAL-226). Declared. Written only where the service takes
+        /// it (`--submit-diffs`); a build before RAL-226 reads a submit with it as newer.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        diff: Option<SubmitDiff>,
     },
     /// Rally's own check of a submission's evidence against GitHub (RAL-5), observed. It's
     /// evidence, not a verdict: `ci: passed` is GitHub's word on that commit, and RAL-31 still
@@ -1290,6 +1295,8 @@ pub enum LedgerError {
     },
     /// A new record's idempotency key isn't 16 to 64 letters, digits, `-` or `_` (RAL-224).
     InvalidRequestKey,
+    /// A new submit's diff isn't one Rally keeps (RAL-226).
+    InvalidSubmitDiff(&'static str),
     /// A new claim, release, submit, shelve or team state whose declared name isn't its team, nor
     /// a confirmed restart of it, and that doesn't say it's on behalf of the team (RAL-215).
     NotOwnTeam {
@@ -1543,6 +1550,7 @@ impl fmt::Display for LedgerError {
             Self::InvalidRequestKey => {
                 write!(f, "an idempotency key is 16 to 64 letters, digits, - or _")
             }
+            Self::InvalidSubmitDiff(why) => write!(f, "the submit's diff won't do: {why}"),
             Self::ReservedTeam => write!(
                 f,
                 "\"{OPERATOR}\" is kept for waiting on the operator, so no team can use it as its name"
@@ -1715,6 +1723,81 @@ pub struct Ledger {
     /// credential and key, so a retry of one is answered with its record, after a restart too.
     #[serde(skip)]
     requests: BTreeMap<(String, String), Requested>,
+}
+
+/// A submission's evidence commit against its merge base with the repository's default branch
+/// (RAL-226): what the branch would change if merged, and which files mostly delete lines the
+/// default branch added lately, which is how a branch quietly reverting another team's merge looks.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubmitDiff {
+    /// The default branch it was read against, such as `main`.
+    pub branch: String,
+    /// The merge base, a full commit.
+    pub base: String,
+    pub added: u64,
+    pub deleted: u64,
+    /// The files changed, those flagged first, at most [`SUBMIT_DIFF_FILES`].
+    pub files: Vec<FileDiff>,
+    /// How many more files changed than are listed.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub more_files: u64,
+}
+
+/// One file of a [`SubmitDiff`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileDiff {
+    pub path: String,
+    /// Lines added and deleted; none for a binary file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub added: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deleted: Option<u64>,
+    /// When the file's change is mostly deletions of lines the default branch added lately: the
+    /// default branch's commits that added them, short. Empty otherwise.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reverts: Vec<String>,
+}
+
+impl SubmitDiff {
+    /// The files flagged as reverting the default branch's recent work.
+    pub fn flagged(&self) -> impl Iterator<Item = &FileDiff> {
+        self.files.iter().filter(|f| !f.reverts.is_empty())
+    }
+}
+
+/// At most this many files are listed in a [`SubmitDiff`] (RAL-226).
+pub const SUBMIT_DIFF_FILES: usize = 100;
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
+/// Why a submit's diff isn't one Rally keeps, if it isn't (RAL-226): bounded, so a record stays
+/// small, and its commits look like commits.
+fn submit_diff_problem(diff: &SubmitDiff) -> Option<&'static str> {
+    let hex = |c: &str, min: usize| {
+        (min..=40).contains(&c.len()) && c.bytes().all(|b| b.is_ascii_hexdigit())
+    };
+    if diff.branch.is_empty() || diff.branch.len() > 255 {
+        return Some("its branch is empty or too long");
+    }
+    if !hex(&diff.base, 40) {
+        return Some("its base isn't a full commit");
+    }
+    if diff.files.len() > SUBMIT_DIFF_FILES {
+        return Some("it lists more than 100 files");
+    }
+    for file in &diff.files {
+        if file.path.is_empty() || file.path.len() > 1024 {
+            return Some("a path is empty or too long");
+        }
+        if file.reverts.len() > 10 || !file.reverts.iter().all(|c| hex(c, 7)) {
+            return Some("a file's reverted commits aren't up to 10 commits");
+        }
+    }
+    None
 }
 
 /// How long an idempotency key is remembered (RAL-224): a retry after this is a new write.
@@ -2429,6 +2512,13 @@ impl Ledger {
                     .err()
                     .unwrap_or(LedgerError::RequestKeyReused { seq: 0 }));
             }
+        }
+        if let Change::Submit {
+            diff: Some(diff), ..
+        } = change
+            && let Some(why) = submit_diff_problem(diff)
+        {
+            return Err(LedgerError::InvalidSubmitDiff(why));
         }
         if let Change::NewStory { story, .. } = change
             && let Some((prefix, number)) = story.split_once('-')
@@ -7494,11 +7584,14 @@ mod tests {
             on_behalf: false,
             part: None,
             of: None,
+            diff: None,
         };
         let plain = serde_json::to_value(&plain).unwrap();
         assert!(plain.get("amend").is_none());
         // Nor `part` or `of` (RAL-79): a story without parts writes what it always wrote.
         assert!(plain.get("part").is_none() && plain.get("of").is_none());
+        // Nor `diff` (RAL-226).
+        assert!(plain.get("diff").is_none());
     }
 
     /// RAL-85: a reader who isn't an author records reading a merged commit the verification
@@ -8956,6 +9049,51 @@ mod tests {
             ledger.check(3, &claim()),
             Err(LedgerError::OlderThanLedger(_))
         ));
+    }
+
+    // RAL-226: a submit may carry its diff against the default branch, kept small and checked;
+    // the waiting list shows it, declared.
+    #[test]
+    fn a_submit_carries_its_diff_against_the_default_branch() {
+        let diff = json!({"branch": "main", "base": "a".repeat(40), "added": 4, "deleted": 30,
+            "files": [{"path": "src/app.rs", "added": 0, "deleted": 30, "reverts": ["abc1234"]},
+                      {"path": "logo.png"}, {"path": "src/new.rs", "added": 4, "deleted": 0}]});
+        let with = |diff: serde_json::Value| {
+            team(json!({"change": "submit", "story": STORY, "team": "rally",
+                        "evidence": "abc123", "diff": diff}))
+        };
+        let mut ledger = ledger_with(&[ready(), claim()]);
+        let submitted = with(diff.clone());
+        push(&mut ledger, &submitted);
+        assert_eq!(ledger.stories()[STORY].state, State::InReview);
+        let waiting = crate::views::waiting(&ledger);
+        let row = &waiting["waiting"][0];
+        assert_eq!(row["diff"]["kind"], "declared");
+        assert_eq!(row["diff"]["diff"], diff);
+        // It replays as written.
+        assert_eq!(
+            Ledger::replay(&[ready(), claim(), submitted])
+                .unwrap()
+                .stories()[STORY]
+                .state,
+            State::InReview
+        );
+
+        let ledger = ledger_with(&[ready(), claim()]);
+        let mut bad = diff.clone();
+        bad["base"] = json!("main");
+        let mut many = diff.clone();
+        many["files"] = json!(vec![json!({"path": "x"}); SUBMIT_DIFF_FILES + 1]);
+        let mut odd = diff.clone();
+        odd["files"][0]["reverts"] = json!(["not a commit"]);
+        for (bad, why) in [(bad, "full commit"), (many, "100 files"), (odd, "reverted")] {
+            let refused = ledger.check(3, &with(bad)).unwrap_err().to_string();
+            assert!(refused.contains(why), "{refused}");
+        }
+        // A field it doesn't know is a newer client's, as any is.
+        let mut newer = diff;
+        newer["colour"] = json!("red");
+        assert!(ledger.check(3, &with(newer)).is_err());
     }
 
     // RAL-213: a ledger newer than this build stays readable, and takes no writes.
