@@ -69,7 +69,7 @@ impl GateLog {
 }
 
 fn is_sha(text: &str) -> bool {
-    matches!(text.len(), 40 | 64) && text.bytes().all(|b| b.is_ascii_hexdigit())
+    crate::ledger::is_full_commit(text)
 }
 
 /// The word after `key` in `line`, if `key` is there.
