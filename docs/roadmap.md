@@ -1691,6 +1691,11 @@ principles named were durable, accurate and reactive. Found in rally 0x7 by plus
   only then does it print the one root line, which installs a root-owned copy, checks that copy's sha256, keeps
   `rally.prev` and restarts, plus a rollback line; `finish` checks the live service runs the prepared binary,
   answers and checks, then installs the client; `docs/murph-deploy.md` describes it.
+- [ ] **RAL-219: Murph's firewall drops the retired Muster rule, and its config is in the repo.** From the 0xF
+  audit (2026-12-16; inbox #6149 asked whether 6255 was still open). Done when: Murph's `/etc/nftables.conf` has no
+  rule for Muster's retired port 6255, names the Rally-paired set `PAIRED_MACHINES` instead of `MUSTER_MACHINES`, and
+  still limits 6155/6156 to `MARSHAL_CLIENTS` and 6300/22 to `PAIRED_MACHINES`; the installed file is kept here,
+  byte for byte, as `deploy/murph/nftables.conf`, so a change to Murph's firewall is a reviewed diff.
 - [ ] **RAL-222: The digest honours corrected merges, and chases CI only where there is some.** From the 0xF
   triage (item 16, digest noise). Done when: an `annotate` or `correct` naming a merge record withdraws that
   merge from the digest, which doesn't list it as merged (it says it was corrected, by whom, with the note) and
