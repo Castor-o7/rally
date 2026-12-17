@@ -88,9 +88,21 @@ pub enum Change {
     /// tries the next.
     NewStory { story: String, title: String },
     /// A team takes a ready or sent-back story.
-    Claim { story: String, team: String },
+    Claim {
+        story: String,
+        team: String,
+        /// Recorded by someone other than the team, who says so (RAL-215).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        on_behalf: bool,
+    },
     /// The team holding a claim gives it up.
-    Release { story: String, team: String },
+    Release {
+        story: String,
+        team: String,
+        /// Recorded by someone other than the team, who says so (RAL-215).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        on_behalf: bool,
+    },
     /// The team holding a claim submits it, with evidence such as a commit.
     Submit {
         story: String,
@@ -114,6 +126,9 @@ pub enum Change {
         /// How many parts the story has, as the team declares it with a part (RAL-79).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         of: Option<u32>,
+        /// Recorded by someone other than the team, who says so (RAL-215).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        on_behalf: bool,
     },
     /// Rally's own check of a submission's evidence against GitHub (RAL-5), observed. It's
     /// evidence, not a verdict: `ci: passed` is GitHub's word on that commit, and RAL-31 still
@@ -216,6 +231,9 @@ pub enum Change {
         blocker: u64,
         team: String,
         window_ms: u64,
+        /// Recorded by someone other than the team, who says so (RAL-215).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        on_behalf: bool,
     },
     /// Rally itself records the operator as away, when a shelve makes a run of unanswered shelves
     /// as long as the service's setting (RAL-56). Observed, and only Rally writes it.
@@ -312,6 +330,9 @@ pub enum Change {
         story: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         note: Option<String>,
+        /// Recorded by someone other than the team, who says so (RAL-215).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        on_behalf: bool,
     },
     /// A team records something standing in force (RAL-64): a hold and what releases it, a
     /// condition on the order of work, or a grant with its scope and whether it came directly from
@@ -1247,6 +1268,12 @@ pub enum LedgerError {
     /// A new record uses `operator` as its own team's name, which is kept for waiting on the
     /// operator, so no team can look like the operator (RAL-56).
     ReservedTeam,
+    /// A new claim, release, submit, shelve or team state whose declared name isn't its team, nor
+    /// a confirmed restart of it, and that doesn't say it's on behalf of the team (RAL-215).
+    NotOwnTeam {
+        name: String,
+        team: String,
+    },
     /// An evidence check that doesn't fit the story's submissions (RAL-5).
     InvalidEvidenceCheck(u64, &'static str),
     /// A submit of a story already in review, which an amendment does instead (RAL-71).
@@ -1450,6 +1477,11 @@ impl fmt::Display for LedgerError {
             Self::ReservedTeam => write!(
                 f,
                 "\"{OPERATOR}\" is kept for waiting on the operator, so no team can use it as its name"
+            ),
+            Self::NotOwnTeam { name, team } => write!(
+                f,
+                "{name} is recording for team {team}: a team records for itself, so give --team \
+                 {name}; to record for {team} on purpose, add --on-behalf, which the record keeps"
             ),
             Self::AnswerSource(why) => write!(f, "{why}"),
             Self::InvalidEvidenceCheck(seq, why) => {
@@ -2088,6 +2120,61 @@ impl Ledger {
     /// The rally that's open, if one is (RAL-76).
     pub fn open_rally(&self) -> Option<&Rally> {
         self.rallies.last().filter(|rally| rally.closed.is_none())
+    }
+
+    /// A team records its own claims, releases, submits, shelves and state, unless the record says
+    /// it's on the team's behalf, or its name is a confirmed restart of the team's session in the
+    /// open rally (RAL-215). Declared names aren't proven, so this catches mistakes. The service
+    /// applies it to the writes it takes; like `--rally-openers`, it doesn't hold `--db` writes on
+    /// the host, nor replay.
+    pub fn check_own_team(&self, record: &Record) -> Result<(), LedgerError> {
+        let Ok(parsed) = serde_json::from_value::<Change>(record.body().clone()) else {
+            return Ok(());
+        };
+        // A backfilled entry is checked as the entry, by whoever entered it.
+        let (change, actor) = match &parsed {
+            Change::Backfill {
+                entry, entered_by, ..
+            } => (entry.as_ref(), Some(entered_by.as_str())),
+            change => (change, record.source().declared_name.as_deref()),
+        };
+        match (recorded_for(change), actor) {
+            (Some((team, false)), Some(name))
+                if !same_name(name, team) && !self.succeeds(name, team) =>
+            {
+                Err(LedgerError::NotOwnTeam {
+                    name: name.to_owned(),
+                    team: team.to_owned(),
+                })
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Whether the open rally confirms `name` as a restart of `team`'s session, directly or through
+    /// a chain of restarts (RAL-110), so it records as that team (RAL-215).
+    fn succeeds(&self, name: &str, team: &str) -> bool {
+        let Some(rally) = self.open_rally() else {
+            return false;
+        };
+        let (mut at, team) = (name_key(name), name_key(team));
+        // Each step is a session added with `succeeds`; the chain can't be longer than the list.
+        for _ in 0..rally.sessions.len() {
+            let Some(before) = rally
+                .sessions
+                .iter()
+                .rev()
+                .find(|entry| !entry.remove && entry.session == at)
+                .and_then(|entry| entry.succeeds.clone())
+            else {
+                return false;
+            };
+            if before == team {
+                return true;
+            }
+            at = before;
+        }
+        false
     }
 
     /// Says whether a new record may be appended next, without changing anything: whether
@@ -2920,6 +3007,7 @@ impl Ledger {
                 blocker,
                 team,
                 window_ms,
+                ..
             } => {
                 require_kind(record, Kind::Declared)?;
                 if backfill.is_some() {
@@ -3021,6 +3109,7 @@ impl Ledger {
             status,
             story,
             note,
+            ..
         } = change
         {
             require_kind(record, Kind::Declared)?;
@@ -4221,6 +4310,29 @@ fn own_team(change: &Change) -> Option<&str> {
         | Change::Verify { team, .. }
         | Change::SendBack { team, .. }
         | Change::ReadMerged { team, .. } => team.as_deref(),
+        _ => None,
+    }
+}
+
+/// The team a claim, release, submit, shelve or team state is recorded for, and whether it says
+/// it's on that team's behalf (RAL-215).
+fn recorded_for(change: &Change) -> Option<(&str, bool)> {
+    match change {
+        Change::Claim {
+            team, on_behalf, ..
+        }
+        | Change::Release {
+            team, on_behalf, ..
+        }
+        | Change::Submit {
+            team, on_behalf, ..
+        }
+        | Change::Shelve {
+            team, on_behalf, ..
+        }
+        | Change::TeamState {
+            team, on_behalf, ..
+        } => Some((team, *on_behalf)),
         _ => None,
     }
 }
@@ -5514,6 +5626,112 @@ mod tests {
         let story = ledger2.story("RAL-1").unwrap();
         assert_eq!(story.verified_commit, None);
         assert_eq!(story.history.len(), 5, "the history stays");
+    }
+
+    /// RAL-215: a team records its own claims, releases, submits, shelves and state; another name
+    /// is refused unless the record says it's on the team's behalf, or the open rally confirms the
+    /// name as a restart of the team's session. Other changes, and observed records, are left alone.
+    #[test]
+    fn a_name_records_only_for_its_own_team_or_says_on_behalf() {
+        let as_ = |name: &str, body: serde_json::Value| record(Kind::Declared, name, body);
+        let claim = json!({"change": "claim", "story": "RAL-1", "team": "jade-blenny"});
+        let mut ledger = Ledger::default();
+        ledger
+            .apply(1, &as_("x", json!({"change": "ready", "story": "RAL-1"})))
+            .unwrap();
+
+        assert_eq!(
+            ledger.check_own_team(&as_("jade-blenny", claim.clone())),
+            Ok(())
+        );
+        assert_eq!(
+            ledger.check_own_team(&as_(" Jade-Blenny ", claim.clone())),
+            Ok(()),
+            "folded"
+        );
+        let refused = ledger
+            .check_own_team(&as_("lucid-stag", claim.clone()))
+            .unwrap_err();
+        assert_eq!(
+            refused,
+            LedgerError::NotOwnTeam {
+                name: "lucid-stag".into(),
+                team: "jade-blenny".into()
+            }
+        );
+        assert!(refused.to_string().contains("--on-behalf"), "{refused}");
+        for body in [
+            json!({"change": "release", "story": "RAL-1", "team": "jade-blenny"}),
+            json!({"change": "submit", "story": "RAL-1", "team": "jade-blenny", "evidence": "e"}),
+            json!({"change": "shelve", "blocker": 1, "team": "jade-blenny", "window_ms": 1}),
+            json!({"change": "team_state", "team": "jade-blenny", "status": "working"}),
+            json!({"change": "backfill", "entered_at_ms": 1, "entered_by": "lucid-stag", "entry": claim}),
+        ] {
+            assert!(
+                ledger
+                    .check_own_team(&as_("lucid-stag", body.clone()))
+                    .is_err(),
+                "{body}"
+            );
+            let mut said = body.clone();
+            match said.get_mut("entry") {
+                Some(entry) => entry["on_behalf"] = json!(true),
+                None => said["on_behalf"] = json!(true),
+            }
+            assert_eq!(
+                ledger.check_own_team(&as_("lucid-stag", said.clone())),
+                Ok(()),
+                "{said}"
+            );
+        }
+        // A backfill is checked as whoever entered it.
+        let entered = json!({"change": "backfill", "entered_at_ms": 1, "entered_by": "jade-blenny", "entry": claim});
+        assert_eq!(ledger.check_own_team(&as_("lucid-stag", entered)), Ok(()));
+        // Other changes name other teams on purpose.
+        let assign =
+            json!({"change": "assign", "story": "RAL-1", "team": "jade-blenny", "note": "yours"});
+        assert_eq!(ledger.check_own_team(&as_("lucid-stag", assign)), Ok(()));
+        let observed = Record::new(
+            Kind::Observed,
+            Source {
+                credential: "a1".into(),
+                declared_name: None,
+            },
+            1_000,
+            json!({"change": "team_state", "team": "jade-blenny", "status": "working"}),
+        )
+        .unwrap();
+        assert_eq!(
+            ledger.check_own_team(&observed),
+            Ok(()),
+            "no name to compare"
+        );
+
+        // A restart the open rally confirms records as the team it succeeds, through a chain.
+        let by = |body: serde_json::Value| as_("lucid-stag", body);
+        ledger
+            .apply(
+                2,
+                &by(json!({"change": "open_rally", "name": "0xF", "projects": ["RAL"]})),
+            )
+            .unwrap();
+        ledger.apply(3, &by(json!({"change": "rally_session", "session": "brave-otter", "succeeds": "jade-blenny", "note": "restarted"}))).unwrap();
+        ledger.apply(4, &by(json!({"change": "rally_session", "session": "calm-heron", "succeeds": "brave-otter", "note": "again"}))).unwrap();
+        assert_eq!(
+            ledger.check_own_team(&as_("brave-otter", claim.clone())),
+            Ok(())
+        );
+        assert_eq!(
+            ledger.check_own_team(&as_("Calm-Heron", claim.clone())),
+            Ok(())
+        );
+        let unconfirmed = json!({"change": "claim", "story": "RAL-1", "team": "brave-otter"});
+        assert!(
+            ledger
+                .check_own_team(&as_("jade-blenny", unconfirmed))
+                .is_err(),
+            "a restart doesn't run backwards"
+        );
     }
 
     /// RAL-135: a project is added to or removed from the open rally, and only an open one; the
@@ -6984,6 +7202,7 @@ mod tests {
             evidence: "e".into(),
             untested: None,
             amend: false,
+            on_behalf: false,
             part: None,
             of: None,
         };

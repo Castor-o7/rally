@@ -49,6 +49,12 @@ struct Cli {
     /// that name, so a backfilled verification is still refused for its own submitter.
     #[arg(long, requires = "entered_at_ms")]
     entered_by: Option<String>,
+    /// Record a claim, release, submit, amend, shelve or team state for a team that isn't the name
+    /// you declare, on purpose (RAL-215). The record keeps that it was on the team's behalf.
+    /// Without it, those are refused for any team but your own, or one your session is a
+    /// confirmed restart of.
+    #[arg(long, global = true)]
+    on_behalf: bool,
     #[command(subcommand)]
     command: Command,
 }
@@ -5706,6 +5712,19 @@ fn run(cli: Cli) -> Result<String, Box<dyn std::error::Error>> {
     };
 
     let name = cli.name.ok_or("--as or RALLY_NAME is needed to write")?;
+    let mut body = body;
+    if cli.on_behalf {
+        let change = body["change"].as_str().unwrap_or_default();
+        if !matches!(
+            change,
+            "claim" | "release" | "submit" | "shelve" | "team_state"
+        ) {
+            return Err(
+                "--on-behalf is for claim, release, submit, amend, shelve and team-state".into(),
+            );
+        }
+        body["on_behalf"] = json!(true);
+    }
     let body = match (cli.entered_at_ms, cli.entered_by) {
         (Some(entered_at_ms), Some(entered_by)) => json!({
             "change": "backfill", "entered_at_ms": entered_at_ms, "entered_by": entered_by,

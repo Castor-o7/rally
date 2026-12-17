@@ -256,6 +256,33 @@ fn a_paired_machine_writes_and_the_service_sets_credential_and_time() {
     assert!(entry["at_ms"].as_i64().unwrap() > 1_000_000_000_000);
 }
 
+/// RAL-215: through the service, a name claims and submits only for its own team, unless the
+/// record says it's on the team's behalf, which the history keeps.
+#[test]
+fn a_name_claims_only_for_its_own_team_unless_on_behalf() {
+    let service = start();
+    let a1 = service.add("a1", false);
+    assert_eq!(ready(&a1).status, 200);
+    let claim = json!({"change": "claim", "story": "RAL-13", "team": "jade-blenny"});
+    let refused = write(&a1, "lucid-stag", "declared", claim.clone());
+    assert_eq!(refused.status, 409, "{}", refused.body);
+    assert!(refused.body.contains("--on-behalf"), "{}", refused.body);
+    let mut said = claim;
+    said["on_behalf"] = json!(true);
+    let claimed = write(&a1, "lucid-stag", "declared", said);
+    assert_eq!(claimed.status, 200, "{}", claimed.body);
+    let shown: Value =
+        serde_json::from_str(&call(&a1, "GET", "/v1/stories/RAL-13", None).body).unwrap();
+    assert_eq!(
+        shown["detail"]["history"][1]["change"]["on_behalf"], true,
+        "{shown}"
+    );
+    let submit = json!({"change": "submit", "story": "RAL-13", "team": "jade-blenny",
+                        "evidence": "a note"});
+    let own = write(&a1, "jade-blenny", "declared", submit);
+    assert_eq!(own.status, 200, "its own team: {}", own.body);
+}
+
 #[test]
 fn a_client_cannot_choose_its_credential_or_time() {
     let service = start();
@@ -375,7 +402,7 @@ fn a_refused_change_says_why_and_a_bad_request_is_refused() {
     let service = start();
     let a1 = service.add("a1", false);
     let claim = json!({"change": "claim", "story": "RAL-13", "team": "rally"});
-    let reply = write(&a1, "x", "declared", claim);
+    let reply = write(&a1, "rally", "declared", claim);
     assert_eq!(reply.status, 409);
     assert!(reply.body.contains("isn't in the ledger"), "{}", reply.body);
     assert_eq!(
@@ -609,7 +636,7 @@ fn the_command_works_end_to_end_through_the_service() {
         vec!["claim", "RAL-13", "--team", "rally"],
         vec!["team-state", "rally", "working", "--story", "RAL-13"],
     ] {
-        let output = cli(&config, "silken-tanager", &args);
+        let output = cli(&config, "rally", &args);
         assert!(
             output.status.success(),
             "{}",
@@ -617,11 +644,7 @@ fn the_command_works_end_to_end_through_the_service() {
         );
     }
 
-    let refused = cli(
-        &config,
-        "silken-tanager",
-        &["claim", "RAL-13", "--team", "rally"],
-    );
+    let refused = cli(&config, "rally", &["claim", "RAL-13", "--team", "rally"]);
     assert!(!refused.status.success());
     assert!(String::from_utf8_lossy(&refused.stderr).contains("refused (409)"));
 
@@ -1214,12 +1237,13 @@ fn the_deciding_test_three_real_records_a_saved_head_a_real_restart_and_check() 
     assert!(pair(&config, &pairing.code()).status.success());
     for args in [
         vec!["ready", "RAL-39"],
-        vec!["claim", "RAL-39", "--team", "rally"],
+        vec!["claim", "RAL-39", "--team", "rally", "--on-behalf"],
         vec![
             "submit",
             "RAL-39",
             "--team",
             "rally",
+            "--on-behalf",
             "--evidence",
             "Castor-o7/rally abc",
             "--not-checkable",
@@ -1736,7 +1760,7 @@ fn lists_and_histories_come_in_pages_through_the_service() {
     for i in 0..total {
         let body = json!({"change": "team_state", "team": "rally", "status": "working",
                           "note": format!("state {i}")});
-        assert_eq!(write(&pairing, "someone", "declared", body).status, 200);
+        assert_eq!(write(&pairing, "rally", "declared", body).status, 200);
     }
     let page: Value =
         serde_json::from_str(&call(&pairing, "GET", "/v1/teams/rally", None).body).unwrap();
@@ -1800,7 +1824,7 @@ fn a_refused_write_says_nothing_was_recorded_rather_than_that_the_ledger_cant_be
     assert_eq!(ready(&pairing).status, 200);
     std::fs::remove_file(service.head_file()).unwrap();
     let body = json!({"change": "team_state", "team": "rally", "status": "working"});
-    let reply = write(&pairing, "someone", "declared", body);
+    let reply = write(&pairing, "rally", "declared", body);
     assert_eq!(reply.status, 500, "{}", reply.body);
     assert!(
         reply.body.contains("nothing was recorded"),
@@ -1854,7 +1878,7 @@ fn export_gives_every_record_with_its_hash_a_page_at_a_time_to_a_read_only_crede
     for i in 0..total {
         let body = json!({"change": "team_state", "team": "rally", "status": "working",
                           "note": format!("state {i}")});
-        assert_eq!(write(&writer, "x", "declared", body).status, 200);
+        assert_eq!(write(&writer, "rally", "declared", body).status, 200);
     }
     let mut seen = Vec::new();
     let mut previous = "0".repeat(64);
@@ -2040,12 +2064,12 @@ fn session_start_shows_a_teams_state_through_the_service() {
     assert!(pair(&config, &pairing.code()).status.success());
     let commit = "a".repeat(40);
     for (name, args) in [
-        ("r", vec!["ready", "RAL-60"]),
-        ("r", vec!["claim", "RAL-60", "--team", "rally"]),
-        ("m", vec!["ready", "RAL-61"]),
-        ("m", vec!["claim", "RAL-61", "--team", "muster"]),
+        ("rally", vec!["ready", "RAL-60"]),
+        ("rally", vec!["claim", "RAL-60", "--team", "rally"]),
+        ("muster", vec!["ready", "RAL-61"]),
+        ("muster", vec!["claim", "RAL-61", "--team", "muster"]),
         (
-            "m",
+            "muster",
             vec![
                 "submit",
                 "RAL-61",
@@ -2068,7 +2092,7 @@ fn session_start_shows_a_teams_state_through_the_service() {
             ],
         ),
         (
-            "r",
+            "rally",
             vec![
                 "block",
                 "--team",
@@ -2078,7 +2102,7 @@ fn session_start_shows_a_teams_state_through_the_service() {
             ],
         ),
         (
-            "m",
+            "muster",
             vec![
                 "block",
                 "--team",
@@ -2242,7 +2266,7 @@ fn a_question_to_the_operator_is_shelved_after_the_window_and_returns_on_an_answ
     )
     .unwrap();
     let run = |args: &[&str]| {
-        let out = cli(&config, "r", args);
+        let out = cli(&config, "rally", args);
         let text = String::from_utf8_lossy(&out.stdout).into_owned();
         let error = String::from_utf8_lossy(&out.stderr).into_owned();
         (out.status.success(), text, error)
@@ -2285,7 +2309,7 @@ fn a_question_to_the_operator_is_shelved_after_the_window_and_returns_on_an_answ
     // Nor will it take a window the writer chose.
     let early = write(
         &pairing,
-        "r",
+        "rally",
         "declared",
         json!({"change": "shelve", "blocker": blocker.parse::<u64>().unwrap(), "team": "rally",
                "window_ms": 1}),
@@ -2349,7 +2373,7 @@ fn the_service_keeps_the_times_agreed_with_the_operator() {
     // A question asked now can't be shelved for five minutes.
     let asked = write(
         &pairing,
-        "r",
+        "rally",
         "declared",
         json!({"change": "block", "team": "rally", "story": "RAL-2", "on_team": "operator",
                "note": "may we?"}),
@@ -2357,7 +2381,7 @@ fn the_service_keeps_the_times_agreed_with_the_operator() {
     assert_eq!(asked.status, 200, "{}", asked.body);
     let shelve = write(
         &pairing,
-        "r",
+        "rally",
         "declared",
         json!({"change": "shelve", "blocker": 1, "team": "rally"}),
     );
@@ -2400,7 +2424,7 @@ fn three_unanswered_shelves_put_the_operator_away_for_the_agreed_time() {
     let next = || {
         let out = cli(
             &config,
-            "r",
+            "rally",
             &[
                 "next",
                 "--team",
@@ -2422,7 +2446,7 @@ fn three_unanswered_shelves_put_the_operator_away_for_the_agreed_time() {
     for story in ["RAL-2", "RAL-3", "RAL-4"] {
         let asked = write(
             &pairing,
-            "r",
+            "rally",
             "declared",
             json!({"change": "block", "team": "rally", "story": story, "on_team": "operator",
                    "note": format!("may we do {story}?")}),
@@ -2436,7 +2460,7 @@ fn three_unanswered_shelves_put_the_operator_away_for_the_agreed_time() {
         loop {
             let reply = write(
                 &pairing,
-                "r",
+                "rally",
                 "declared",
                 json!({"change": "shelve", "blocker": blocker, "team": "rally"}),
             );
@@ -2510,12 +2534,12 @@ fn waiting_suggests_a_reader_from_another_team() {
     let service = start();
     let pairing = service.add("a1", false);
     for body in [
-        json!({"change": "team_state", "team": "muster", "status": "available"}),
+        json!({"change": "team_state", "team": "muster", "status": "available", "on_behalf": true}),
         json!({"change": "ready", "story": "RAL-60"}),
         json!({"change": "claim", "story": "RAL-60", "team": "rally"}),
         json!({"change": "submit", "story": "RAL-60", "team": "rally", "evidence": "rally@a"}),
     ] {
-        let reply = write(&pairing, "r", "declared", body);
+        let reply = write(&pairing, "rally", "declared", body);
         assert_eq!(reply.status, 200, "{}", reply.body);
     }
     let waiting: Value =
@@ -2551,7 +2575,7 @@ fn the_service_gives_a_new_watchman_one_brief() {
         json!({"change": "block", "team": "rally", "story": "RAL-61", "on_team": "operator",
                "note": "which way?"}),
     ] {
-        let reply = write(&pairing, "r", "declared", body);
+        let reply = write(&pairing, "rally", "declared", body);
         assert_eq!(reply.status, 200, "{}", reply.body);
     }
     let reply = call(&pairing, "GET", "/v1/brief", None);
@@ -2559,7 +2583,7 @@ fn the_service_gives_a_new_watchman_one_brief() {
     let brief: Value = serde_json::from_str(&reply.body).unwrap();
     assert_eq!(brief["waiting"][0]["story"], "RAL-60", "{brief}");
     assert_eq!(brief["claims"][0]["story"], "RAL-61");
-    assert_eq!(brief["claims"][0]["claimed_by"], "r");
+    assert_eq!(brief["claims"][0]["claimed_by"], "rally");
     assert_eq!(brief["teams"][0]["kind"], "declared");
     assert!(brief["teams"][0]["age_ms"].as_i64().unwrap() >= 0);
     assert_eq!(
@@ -2853,7 +2877,7 @@ fn submitted_evidence_is_checked_and_recorded_as_observed() {
             json!({"change": "submit", "story": story, "team": "rally", "evidence": evidence,
                    "untested": "the Windows build"}),
         ] {
-            let reply = write(&pairing, "r", "declared", body);
+            let reply = write(&pairing, "rally", "declared", body);
             assert_eq!(reply.status, 200, "{}", reply.body);
         }
     }
@@ -2918,7 +2942,7 @@ fn a_check_a_stop_cut_short_is_made_late_at_the_start_whatever_the_story_became(
         json!({"change": "claim", "story": "RAL-80", "team": "rally"}),
         json!({"change": "submit", "story": "RAL-80", "team": "rally", "evidence": evidence}),
     ] {
-        assert_eq!(write(&pairing, "r", "declared", body).status, 200);
+        assert_eq!(write(&pairing, "rally", "declared", body).status, 200);
     }
     let checks = |pairing: &Pairing| -> Vec<(String, u64, String)> {
         let reply = call(pairing, "GET", "/v1/export?after=0", None);
@@ -3022,7 +3046,7 @@ fn a_check_a_stop_cut_short_is_made_late_at_the_start_whatever_the_story_became(
         json!({"change": "claim", "story": "RAL-82", "team": "rally"}),
         json!({"change": "submit", "story": "RAL-82", "team": "rally", "evidence": evidence}),
     ] {
-        assert_eq!(write(&moved, "r", "declared", body).status, 200);
+        assert_eq!(write(&moved, "rally", "declared", body).status, 200);
     }
     let found = wait_for(&moved, 3);
     let stories: Vec<&str> = found.iter().map(|(story, _, _)| story.as_str()).collect();
@@ -3051,7 +3075,7 @@ fn a_past_moment_matches_a_replay_to_it_and_shows_later_corrections_as_later() {
         json!({"change": "release", "story": "RAL-13", "team": "rally"}), // 10
     ];
     for body in writes {
-        let reply = write(&a1, "someone", "declared", body);
+        let reply = write(&a1, "rally", "declared", body);
         assert_eq!(reply.status, 200, "{}", reply.body);
     }
     let moment = 4;
@@ -3442,7 +3466,7 @@ fn submitted(pairing: &Pairing, story: &str) {
         json!({"change": "claim", "story": story, "team": "rally"}),
         json!({"change": "submit", "story": story, "team": "rally", "evidence": evidence}),
     ] {
-        let reply = write(pairing, "r", "declared", body);
+        let reply = write(pairing, "rally", "declared", body);
         assert_eq!(reply.status, 200, "{}", reply.body);
     }
 }
@@ -3793,7 +3817,7 @@ fn a_batch_is_started_and_ended_from_the_command_line() {
         "t",
     ]);
     run(&["ready", "DSM-1"]);
-    run(&["claim", "DSM-1", "--team", "t"]);
+    run(&["claim", "DSM-1", "--team", "watch"]);
     let car = format!("DSM-1@{}@{}", sha('1'), sha('2'));
     let started = run(&[
         "batch",

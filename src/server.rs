@@ -837,6 +837,10 @@ async fn write_record(
     let times = service.operator_times;
     let appended = service
         .run(Work::Write, move |store| {
+            // A team records for itself, or says it's on the team's behalf (RAL-215).
+            store
+                .with_ledger(None, |ledger| ledger.check_own_team(&record))?
+                .map_err(StoreError::Refused)?;
             let seq = store.append(&record)?;
             // A shelve that completes a run of unanswered shelves puts the operator away. It's
             // checked after every write, so a failure here is tried again on the next one. The

@@ -2275,3 +2275,23 @@ fn a_dropped_story_is_withdrawn() {
     let shown = ok(&db, "x", &["show", "RAL-3", "--brief"]);
     assert_eq!(shown["state"], "ready", "{shown}");
 }
+
+/// RAL-215: `--on-behalf` goes anywhere on the line, the record keeps it, and it's only for the
+/// changes a team records for itself.
+#[test]
+fn on_behalf_is_kept_and_only_for_a_teams_own_changes() {
+    let db = Ledger::new();
+    ok(&db, "t", &["ready", "RAL-3"]);
+    let wrong = refused(&db, "w", &["ready", "RAL-4", "--on-behalf"]);
+    assert!(wrong.contains("--on-behalf is for claim"), "{wrong}");
+    ok(
+        &db,
+        "w",
+        &["claim", "RAL-3", "--team", "rally", "--on-behalf"],
+    );
+    let shown = ok(&db, "x", &["show", "RAL-3"]);
+    assert_eq!(
+        shown["detail"]["history"][1]["change"]["on_behalf"], true,
+        "{shown}"
+    );
+}
