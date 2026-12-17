@@ -40,7 +40,9 @@ Where you use Rally:
   `rally send-back <STORY> --note "what's missing" [--commit <full commit>]`.
 - **Ask for a read** before a merge: `rally request-read <STORY> --commit <full commit> --note "..."`.
   An open request blocks the merge, and the read must cover the head being merged.
-- **Record a merge**: `rally merge <STORY> --commit <full commit>`.
+- **Record a merge**: `rally merge <STORY> --commit <full commit>`, run in a checkout of the repository.
+  It records only a commit on the default branch (RAL-220): it fetches, then asks git, or GitHub where the
+  checkout can't say; `--unconfirmed` records it without checking, and the record keeps that.
 - **Assign a story** (the watchman, once the roadmap is cleared):
   `rally assign <STORY> --team <team> --note "..."`, ended with `--end`.
 - **A story in parts**: `rally submit <STORY> --part k [--of n] ...`, then a verify or send-back

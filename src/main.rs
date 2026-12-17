@@ -894,6 +894,12 @@ enum Command {
         /// hasn't started yet (RAL-178); 0 reads once.
         #[arg(long, default_value_t = 8, value_parser = clap::value_parser!(u64).range(0..=60))]
         ci_wait: u64,
+        /// Record it without checking that the commit is on the repository's default branch
+        /// (RAL-220), such as for a backfill or while GitHub is down. Without it, a commit the
+        /// local checkout (after a fetch) or GitHub says isn't on the default branch is refused,
+        /// and so is one neither can say. The record keeps that it wasn't confirmed.
+        #[arg(long)]
+        unconfirmed: bool,
     },
     /// Record a batch of commits gated together, a "train" (RAL-157): `start` with its cars, the
     /// base it was built on and the tip the gate runs on; `end` it when it lands, fails or is
@@ -4287,6 +4293,7 @@ fn run(cli: Cli) -> Result<String, Box<dyn std::error::Error>> {
         Command::Merge { ci_wait, .. } => Duration::from_secs(*ci_wait),
         _ => Duration::ZERO,
     };
+    let mut merge_found: Option<rally::merge_check::Reach> = None;
     let (kind, body) = match cli.command {
         Command::Serve(args) => return rally::serve::run(location, args),
         Command::AddMachine {
@@ -5697,10 +5704,43 @@ fn run(cli: Cli) -> Result<String, Box<dyn std::error::Error>> {
                        "remove": remove, "note": note}),
             )
         }
-        Command::Merge { story, commit, .. } => (
-            Kind::Declared,
-            json!({"change": "merge", "story": story, "commit": commit}),
-        ),
+        Command::Merge {
+            story,
+            commit,
+            unconfirmed,
+            ..
+        } => {
+            // RAL-220: only a commit on the repository's default branch is recorded as merged,
+            // unless the writer says it's unconfirmed, which skips the check.
+            let mut body = json!({"change": "merge", "story": story, "commit": commit});
+            if unconfirmed {
+                body["unconfirmed"] = json!(true);
+            } else {
+                let config = config_path(cli.config.clone())?;
+                let found = merge_reach(location.as_ref(), &config, &story, &commit);
+                match &found {
+                    rally::merge_check::Reach::OnDefault { .. } => {}
+                    rally::merge_check::Reach::NotOnDefault { branch, how } => {
+                        return Err(format!(
+                            "{commit} isn't on {branch}, the repository's default branch \
+                             ({how}): push or merge it first, then record the commit on \
+                             {branch}; --unconfirmed records it without checking"
+                        )
+                        .into());
+                    }
+                    rally::merge_check::Reach::Unknown(why) => {
+                        return Err(format!(
+                            "couldn't confirm {commit} is on the repository's default branch: \
+                             {why}. Run it in a checkout of the repository, or give \
+                             --unconfirmed to record it without checking"
+                        )
+                        .into());
+                    }
+                }
+                merge_found = Some(found);
+            }
+            (Kind::Declared, body)
+        }
         Command::ReadMerged {
             story,
             commit,
@@ -5794,6 +5834,9 @@ fn run(cli: Cli) -> Result<String, Box<dyn std::error::Error>> {
     };
     // RAL-171: at a merge, the conditions in force that name the story, and what the merged
     // commit's CI says, read now and printed, recorded nowhere.
+    if let Some(found) = merge_found {
+        out["on_default_branch"] = found.note();
+    }
     if let Some((story, commit)) = merged {
         merge_notes(
             &mut out,
@@ -5855,6 +5898,22 @@ fn merge_notes(
         Ok(standings) => json!(rally::merge_notes::conditions_at_merge(&standings, story)),
         Err(error) => json!({"unread": error}),
     };
+    let repo = story_repo(&backend, story);
+    out["ci"] = rally::merge_notes::ci_note(repo.and_then(|repo| {
+        rally::merge_notes::ci_waiting(
+            || web::ci_state(&repo, commit),
+            ci_wait,
+            rally::merge_notes::CI_POLL,
+            std::thread::sleep,
+        )
+    }));
+}
+
+/// The repository a story's work is in: its newest submission's evidence names it.
+fn story_repo(
+    backend: &Result<Backend, Box<dyn std::error::Error>>,
+    story: &str,
+) -> Result<String, String> {
     let detail = backend.as_ref().map_err(|e| e.to_string()).and_then(|b| {
         let id = story.to_owned();
         b.read_value(
@@ -5864,29 +5923,38 @@ fn merge_notes(
             move |ledger, page| views::stories(ledger, Some(&id), page),
         )
         .map_err(|e| e.to_string())
-    });
-    let repo = detail.and_then(|detail| {
-        // The newest submission's evidence names the repository the commit is in.
-        let evidence = detail["detail"]["history"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .rev()
-            .find(|entry| entry["change"]["change"] == "submit")
-            .and_then(|entry| entry["change"]["evidence"].as_str())
-            .unwrap_or_default();
-        rally::evidence::parse(evidence)
-            .map(|(repo, _)| repo)
-            .map_err(|_| "the story's evidence names no repository".to_owned())
-    });
-    out["ci"] = rally::merge_notes::ci_note(repo.and_then(|repo| {
-        rally::merge_notes::ci_waiting(
-            || web::ci_state(&repo, commit),
-            ci_wait,
-            rally::merge_notes::CI_POLL,
-            std::thread::sleep,
-        )
-    }));
+    })?;
+    let evidence = detail["detail"]["history"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .rev()
+        .find(|entry| entry["change"]["change"] == "submit")
+        .and_then(|entry| entry["change"]["evidence"].as_str())
+        .unwrap_or_default();
+    rally::evidence::parse(evidence)
+        .map(|(repo, _)| repo)
+        .map_err(|_| "the story's evidence names no repository".to_owned())
+}
+
+/// Whether `commit` is on the default branch of the story's repository (RAL-220): this folder's
+/// checkout first, when it is that repository (or the story names none), then GitHub.
+fn merge_reach(
+    location: Option<&Location>,
+    config: &Path,
+    story: &str,
+    commit: &str,
+) -> rally::merge_check::Reach {
+    let backend = Backend::choose(location, config, false);
+    let repo = story_repo(&backend, story).ok();
+    let here = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    rally::merge_check::reach(
+        || rally::merge_check::local(&here, repo.as_deref(), commit),
+        || match &repo {
+            Some(repo) => rally::merge_check::github(repo, commit),
+            None => Err("the story's evidence names no repository to ask".into()),
+        },
+    )
 }
 
 /// A leading `~/` as the home folder, since a shell doesn't expand it after `=`.

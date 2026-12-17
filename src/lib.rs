@@ -43,6 +43,7 @@ pub mod ledger;
 pub mod levi;
 pub mod lock_holder;
 pub mod marshal;
+pub mod merge_check;
 pub mod merge_notes;
 pub mod next;
 pub mod rebased;

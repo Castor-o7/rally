@@ -1683,3 +1683,10 @@ principles named were durable, accurate and reactive. Found in rally 0x7 by plus
   projects-list `"gate"` is `"none"` has its merges dropped from the CI chase with no line at all; with digest
   tests and docs/digest.md. The projects list itself (YGG's `"gate": "none"`, the retired MUS entry removed) is
   changed on Murph by its owner once this is deployed.
+- [ ] **RAL-220: rally merge records only a commit on the default branch.** From the 0xF audit (triage item 7;
+  watchman W1, jade-blenny J3) and a third live case on 2026-12-16 (issues log 1.32: a merge recorded while
+  GitHub refused the merge). Done when: `rally merge` asks, before writing, whether the commit is reachable from
+  the repository's default branch, first in the local checkout when its origin is the story's repository (a
+  fetch, then `git merge-base --is-ancestor`), then through GitHub's compare API; refuses a commit either says
+  isn't on it, and one neither can confirm, naming `--unconfirmed`, which records it without checking and is
+  kept in the record; with unit tests over a real checkout and a CLI test through a stand-in `gh`.
