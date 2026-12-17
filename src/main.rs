@@ -4024,8 +4024,7 @@ fn inbox_ticker(config: &Path) -> Option<web::Ticker> {
             let body = inbox_close(&backend, item, rally::inbox::VIEWER_TICK_NOTE, "viewer")?;
             let request = json!({"kind": Kind::Declared, "declared_name": TICK_NAME, "body": body})
                 .to_string();
-            let reply = client::request(&pairing, "POST", "/v1/records", Some(&request), &[])?;
-            reply_value(&reply)
+            post_record(&pairing, &request, &body_of(&request))
         };
         tick().map_err(|error| error.to_string())
     }))
@@ -5916,8 +5915,7 @@ fn run(cli: Cli) -> Result<String, Box<dyn std::error::Error>> {
         }
         Backend::Service(pairing) => {
             let request = json!({"kind": kind, "declared_name": name, "body": body}).to_string();
-            let reply = client::request(&pairing, "POST", "/v1/records", Some(&request), &[])?;
-            reply_value(&reply)?
+            post_record(&pairing, &request, &body)?
         }
     };
     // RAL-171: at a merge, the conditions in force that name the story, and what the merged
@@ -5959,9 +5957,45 @@ fn write_declared(
         Backend::Service(pairing) => {
             let request =
                 json!({"kind": Kind::Declared, "declared_name": name, "body": body}).to_string();
-            let reply = client::request(&pairing, "POST", "/v1/records", Some(&request), &[])?;
-            Ok(reply_value(&reply)?)
+            post_record(&pairing, &request, &body)
         }
+    }
+}
+
+/// Sends one record to the service. A write cut off after it was sent says its outcome is unknown
+/// and names what to read before retrying (RAL-223), rather than the transport's error alone.
+fn post_record(
+    pairing: &Pairing,
+    request: &str,
+    body: &Value,
+) -> Result<Value, Box<dyn std::error::Error>> {
+    match client::request(pairing, "POST", "/v1/records", Some(request), &[]) {
+        Ok(reply) => reply_value(&reply),
+        Err(error) => match error.downcast_ref::<client::OutcomeUnknown>() {
+            Some(unknown) => Err(format!("{unknown}: {}", check_hint(body)).into()),
+            None => Err(error),
+        },
+    }
+}
+
+/// The body inside a request to `/v1/records`.
+fn body_of(request: &str) -> Value {
+    serde_json::from_str::<Value>(request).map_or(Value::Null, |r| r["body"].clone())
+}
+
+/// What to read to learn whether a cut-off write was recorded (RAL-223): its story's history, or
+/// its team's, and otherwise the ledger's newest records.
+fn check_hint(body: &Value) -> String {
+    let mut entry = body;
+    while entry["change"] == "backfill" {
+        entry = &entry["entry"];
+    }
+    if let Some(story) = entry["story"].as_str().filter(|s| !s.is_empty()) {
+        format!("run `rally show {story}` and look for it in the history")
+    } else if let Some(team) = entry["team"].as_str().filter(|t| !t.is_empty()) {
+        format!("run `rally teams {team}` and look for it in the history")
+    } else {
+        "run `rally check`, whose head is the newest record, and read back from it".into()
     }
 }
 
@@ -6062,6 +6096,22 @@ fn now_ms() -> Result<i64, Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// RAL-223: a cut-off write names what to read: its story, its team, or the ledger's head.
+    #[test]
+    fn a_cut_off_write_names_what_to_check() {
+        let story = json!({"change": "claim", "story": "RAL-3", "team": "rally"});
+        assert!(check_hint(&story).contains("rally show RAL-3"));
+        let team = json!({"change": "team_state", "team": "rally", "status": "working"});
+        assert!(check_hint(&team).contains("rally teams rally"));
+        let backfill = json!({"change": "backfill", "entered_at_ms": 1, "entered_by": "x",
+                              "entry": story});
+        assert!(check_hint(&backfill).contains("rally show RAL-3"));
+        let other = json!({"change": "unblock", "blocker": 4, "note": "done"});
+        assert!(check_hint(&other).contains("rally check"));
+        let request = json!({"kind": "declared", "declared_name": "x", "body": team}).to_string();
+        assert_eq!(body_of(&request)["team"], "rally");
+    }
 
     #[test]
     fn a_roadmap_path_comes_from_the_flag_the_prefix_the_origin_then_the_default() {

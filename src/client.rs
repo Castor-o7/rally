@@ -264,6 +264,29 @@ pub fn request_for(
     )
 }
 
+/// A write whose connection broke after its request was sent (RAL-223), before a whole reply came
+/// back: the service may or may not have recorded it, and a retry could record it twice. It says
+/// so, rather than the transport's own words, and what to check.
+#[derive(Debug)]
+pub struct OutcomeUnknown {
+    /// What broke, in the transport's words.
+    pub cause: String,
+}
+
+impl std::fmt::Display for OutcomeUnknown {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the write's outcome is unknown: the connection to the service broke after the \
+             request was sent ({}), so it may or may not have been recorded; check before \
+             retrying",
+            self.cause
+        )
+    }
+}
+
+impl std::error::Error for OutcomeUnknown {}
+
 fn request_within(
     pairing: &Pairing,
     method: &str,
@@ -273,12 +296,39 @@ fn request_within(
     limits: Limits,
 ) -> Result<Reply, Box<dyn std::error::Error>> {
     let deadline = Instant::now() + limits.total;
-    let mut stream = connect_by(pairing, deadline)?;
+    // Nothing is sent until the handshake is done, so a failure here leaves nothing recorded.
+    let stream = connect_by(pairing, deadline)?;
+    let sent = exchange(
+        stream,
+        (method, path, &pairing.token),
+        body,
+        extra_headers,
+        limits,
+        deadline,
+    );
+    match sent {
+        // A read can't have changed anything; a write may have (RAL-223).
+        Err(error) if method != "GET" => Err(Box::new(OutcomeUnknown {
+            cause: error.to_string(),
+        })),
+        sent => sent,
+    }
+}
+
+/// Sends the request on a connected stream and reads the whole reply.
+fn exchange(
+    mut stream: Connection,
+    (method, path, token): (&str, &str, &str),
+    body: Option<&str>,
+    extra_headers: &[(&str, &str)],
+    limits: Limits,
+    deadline: Instant,
+) -> Result<Reply, Box<dyn std::error::Error>> {
     let body = body.unwrap_or_default();
     let mut head = format!(
         "{method} {path} HTTP/1.1\r\nHost: rally\r\nConnection: close\r\n\
          Authorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
-        pairing.token,
+        token,
         body.len()
     );
     for (name, value) in extra_headers {
@@ -564,6 +614,36 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("too large"), "{error}");
+    }
+
+    /// RAL-223: a write cut off after it was sent says its outcome is unknown, not the transport's
+    /// words alone; a read cut off the same way says what broke, as before.
+    #[test]
+    fn a_write_cut_off_after_it_was_sent_has_an_unknown_outcome() {
+        // Reads the request, then goes without a reply or a TLS close.
+        let pairing = fake_service(b"", Duration::ZERO, 0);
+        let error =
+            request_within(&pairing, "POST", "/v1/records", Some("{}"), &[], LIMITS).unwrap_err();
+        let unknown = error
+            .downcast_ref::<OutcomeUnknown>()
+            .expect("an unknown outcome");
+        assert!(!unknown.cause.is_empty());
+        let said = error.to_string();
+        assert!(said.starts_with("the write's outcome is unknown"), "{said}");
+        assert!(said.contains("check before retrying"), "{said}");
+
+        let pairing = fake_service(b"", Duration::ZERO, 0);
+        let error = request_within(&pairing, "GET", "/v1/stories", None, &[], LIMITS).unwrap_err();
+        assert!(error.downcast_ref::<OutcomeUnknown>().is_none(), "{error}");
+
+        // Nothing listening: nothing was sent, so the outcome is known.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = closed.local_addr().unwrap().to_string();
+        drop(closed);
+        let nowhere = Pairing { address, ..pairing };
+        let error =
+            request_within(&nowhere, "POST", "/v1/records", Some("{}"), &[], LIMITS).unwrap_err();
+        assert!(error.downcast_ref::<OutcomeUnknown>().is_none(), "{error}");
     }
 
     #[test]
