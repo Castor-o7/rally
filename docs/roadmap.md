@@ -1723,6 +1723,15 @@ principles named were durable, accurate and reactive. Found in rally 0x7 by plus
   gives the key; a field a newer build added to a record or its source is noted as newer (read-only), not
   corrupt, extending RAL-213; docs say the key is a retry guard, not authentication, and when to turn the flag
   on; with record, ledger, service and CLI tests, including a retry after a restart.
+- [ ] **RAL-228: CI is read from workflow runs when check runs can't be.** The evidence check on RAL-226 said
+  "check runs can't be read with the service's GitHub token (GitHub answered 403)", so every RAL submission's CI
+  reads `none`: Castor-o7/rally is private and a fine-grained token has no Checks permission. Done when: on that
+  403 the check reads `actions/runs?head_sha=<commit>`, which a fine-grained token reads with Actions: read,
+  combines the workflow runs with the statuses as check runs are, waits for runs not yet started, and says CI was
+  read from workflow runs; refused for want of access too, it records from the statuses at once as before, with a
+  reason naming the missing Actions: read permission; other refusals are retried; docs/evidence.md gives the
+  operator's token Actions: read; with stub-GitHub tests of each. The operator's token change comes after the
+  deploy, so its effect shows.
 - [ ] **RAL-229: Rally's CI under its limit, measured before and after.** From the 0xF triage (item 17): the
   check job ran at a median of 917 s and a max of 1085 s over the last 30 green runs, against a 20-minute
   limit (90%). cargo test was 668 s of it (about 311 s compiling, the rest its binaries one after another) and
