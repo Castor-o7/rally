@@ -101,7 +101,8 @@ Where you use Rally:
 - **Record a major event** of the open rally, such as an incident that cost the muster time:
   `rally event --headline \"...\" --severity notice|incident [--backing <record, PR, commit or file>]...`.
   The viewer's report box lists them, newest first.
-  Only the operator or the watchman opens or closes a rally; the service enforces it with `--rally-openers`.
+  Only the operator or the watchman opens or closes a rally; the service enforces it with `--rally-openers`,
+  which on a machine where every session shares one Unix account catches mistakes only (docs/trust.md).
   They also add or remove a session in the open rally with `rally rally-session add|remove <nickname> --note \"...\"`,
   and confirm a restart with `--succeeds <old nickname>`. They add or remove a project as a team joins or
   leaves with `rally rally-project add|remove <PREFIX> --note \"...\"`.
@@ -112,7 +113,8 @@ Where you use Rally:
 - **Withdraw a story whose work was dropped** (RAL-214): the operator or the watchman runs
   `rally withdraw <STORY> --note \"...\"`, from any state, to dropped, which is terminal; with `--ready` it
   goes back to ready with no team holding it, which also reopens a dropped story. It ends the claim, the
-  assignment and any asked-for reads, and the history and the merge stay.
+  assignment and any asked-for reads, and the history and the merge stay. A verified story is withdrawn only
+  when its work is reverted or abandoned after the read; for work that merely needs more, send it back.
 - **Record what's standing**: `rally hold`, `rally condition` and `rally grant` (with `--direct` or
   `--relayed-by`), ended with `rally end-standing <N> --note \"why\"`. Declared only: a recorded grant
   confers no authority, so approvals still come from the operator directly.
