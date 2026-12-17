@@ -517,7 +517,7 @@ pub fn pick_verified(
         let (repo, verified) = verified_of(detail, part)?;
         return Ok((repo, verified, None));
     };
-    if given.len() != 40 || !given.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if !crate::ledger::is_full_commit(given) {
         return Err("--verified takes a full commit".to_owned());
     }
     let ledger = verified_of(detail, part);

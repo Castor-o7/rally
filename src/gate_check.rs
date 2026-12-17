@@ -148,7 +148,7 @@ fn contains(dir: &Path, tip: &str, commit: &str) -> bool {
 }
 
 fn is_sha(text: &str) -> bool {
-    text.len() == 40 && text.bytes().all(|b| b.is_ascii_hexdigit())
+    crate::ledger::is_full_commit(text)
 }
 
 fn mtime_ms(path: &Path) -> Option<u64> {

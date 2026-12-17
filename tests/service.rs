@@ -265,7 +265,7 @@ fn a_name_claims_only_for_its_own_team_unless_on_behalf() {
     assert_eq!(ready(&a1).status, 200);
     let claim = json!({"change": "claim", "story": "RAL-13", "team": "jade-blenny"});
     let refused = write(&a1, "lucid-stag", "declared", claim.clone());
-    assert_eq!(refused.status, 409, "{}", refused.body);
+    assert_eq!(refused.status, 403, "{}", refused.body);
     assert!(refused.body.contains("--on-behalf"), "{}", refused.body);
     let mut said = claim;
     said["on_behalf"] = json!(true);
@@ -2646,7 +2646,7 @@ fn holds_and_grants_are_declared_and_listed_until_ended() {
     let hold = json!({"change": "standing", "standing": "hold", "team": "rally",
                       "note": "no deploys", "releases": "the operator's word"});
     let refused = write(&pairing, "r", "verified", grant.clone());
-    assert_eq!(refused.status, 409, "{}", refused.body);
+    assert_eq!(refused.status, 403, "{}", refused.body);
     assert!(refused.body.contains("needs a Declared record"));
     assert_eq!(write(&pairing, "r", "declared", grant).status, 200);
     let reply = write(&pairing, "r", "declared", hold);
@@ -2851,7 +2851,7 @@ fn a_bound_designation_must_name_a_paired_credential_that_can_write() {
     assert_eq!(ghost.status, 409, "{}", ghost.body);
     assert!(ghost.body.contains("isn't paired"), "{}", ghost.body);
     let viewer = designate("viewer");
-    assert_eq!(viewer.status, 409, "{}", viewer.body);
+    assert_eq!(viewer.status, 403, "{}", viewer.body);
     assert!(viewer.body.contains("read-only"), "{}", viewer.body);
     // A paired credential that can write passes this check, and goes on to the operator's key.
     let _watchman = service.add("a1-watchman", false);
@@ -4761,4 +4761,39 @@ fn a_submits_diff_is_kept_only_once_the_service_takes_it() {
     assert_eq!(kept.status, 200, "{}", kept.body);
     let waiting: Value = serde_json::from_str(&call(&b1, "GET", "/v1/waiting", None).body).unwrap();
     assert_eq!(waiting["waiting"][0]["diff"]["diff"], diff, "{waiting}");
+}
+
+/// 0xF triage J9: a refusal's status says which kind it is: 422 for malformed input, 403 for a
+/// writer who may not, 409 for what the ledger's state refuses. None of them is retried.
+#[test]
+fn a_refusal_s_status_says_whether_it_was_input_permission_or_state() {
+    let service = start();
+    let a1 = service.add("a1", false);
+    let bad_id = write(
+        &a1,
+        "someone",
+        "declared",
+        json!({"change": "ready", "story": "not a story"}),
+    );
+    assert_eq!(bad_id.status, 422, "{}", bad_id.body);
+    let two_lines = write(
+        &a1,
+        "rally",
+        "declared",
+        json!({"change": "operator_item", "item": "action", "team": "rally",
+               "note": "two\nlines"}),
+    );
+    assert_eq!(two_lines.status, 422, "{}", two_lines.body);
+    assert_eq!(ready(&a1).status, 200);
+    // State: RAL-13 is already ready.
+    let again = ready(&a1);
+    assert_eq!(again.status, 409, "{}", again.body);
+    // Permission: a name claiming for another team.
+    let other = write(
+        &a1,
+        "lucid-stag",
+        "declared",
+        json!({"change": "claim", "story": "RAL-13", "team": "jade-blenny"}),
+    );
+    assert_eq!(other.status, 403, "{}", other.body);
 }
