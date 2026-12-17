@@ -103,8 +103,9 @@ Operator inbox: 2 open, 1 urgent; the urgent ones (1)
 ## Where it runs
 
 Beside `rally wake`, as `rally digest --every <time>`: one pass reads the ledger through the paired service,
-decides from the kept head and the two clocks whether a digest is due, and sends it. Reads only. It writes
-nothing to the ledger. Each pass records, per watchman, when it ran and when a digest last went (`last_pass_ms`,
+decides from the kept head and the two clocks whether a digest is due, and sends it. It writes nothing to the
+ledger but one thing: the operator item for a digest it can't deliver, and that item's close (RAL-221, below), so
+its pairing must not be read-only. Each pass records, per watchman, when it ran and when a digest last went (`last_pass_ms`,
 `last_sent_ms`), so `rally brief` and `rally stalls --digest-quiet-after <window>` can say when it has stopped
 (RAL-87; see docs/stalls.md).
 
@@ -207,6 +208,30 @@ such story in a "Verified, but behind their base (RAL-105)" section:
 
 This doesn't make a digest go sooner: it's part of the next one. It needs `gh` signed in, as RAL-102 does.
 
+## When a digest can't be delivered (RAL-221)
+
+A digest that's due but doesn't go (the watchman can't be found on Marshal, every shim refuses the send, or no
+shim is installed) is due again on the next pass, and the row says why. If it is still undelivered after
+`--alarm-after` (default `15m`, or `RALLY_DIGEST_ALARM_AFTER`), the digest raises **one** urgent action in the
+operator's inbox, so the cockpit's band shows it:
+
+```
+w's digest has been due but undelivered for 15m: no team or session named `w` on the roster
+```
+
+- It's declared by `rally-digest`, under the team `rally-digest`, through the digest's own pairing (with `--db`,
+  `--credential` writes it). The row shows `"alarm": {"raised": <record>}`.
+- It's raised **once**. Later passes stay quiet while the digest is still undelivered, even after the operator
+  ticks the item off. The record is kept in the state file as `alarm_item`, so a restart doesn't raise it again.
+- It **closes itself** once a digest goes (`"closed": <record>`, note "the digest is delivered again"), or once
+  none is due any more. If the operator already ticked it off, nothing is written (`"already_closed"`).
+- If raising or closing it fails, the row says so (`not_raised`, `not_closed`), and the next pass tries again.
+- A `--report-only` run keeps nothing, so it raises nothing. `--alarm-after` is kept in the pid file, so
+  `--restart` keeps it.
+
+This covers a digest that runs but can't deliver. A digest that has stopped running can't say anything itself:
+`rally brief` and `rally stalls --digest-quiet-after` flag that (RAL-87).
+
 ## When a pass fails (RAL-86)
 
 With `--every`, a pass that fails doesn't end the loop when the failure can clear with time: the service refusing
@@ -231,6 +256,34 @@ written even when a later watchman's turn fails. So a digest that was sent is ne
 way through, and one that wasn't sent is still due next pass. If the state file can't be written (a full disk,
 permissions), the loop **exits** rather than retrying: the next pass would reload the old heads and send the same
 digest again, on every retry. Fix the file and start it again.
+
+## Running it on Murph, as a user unit (H2)
+
+Proposed by the lamplighter on 2026-12-16 and not installed yet. It replaces the `--background` loop with a user
+unit that has the same arguments, run in the foreground:
+
+```ini
+# ~/.config/systemd/user/rally-digest.service
+[Unit]
+Description=Rally: the watchman's digest
+
+[Service]
+ExecStart=%h/.local/bin/rally --config %h/.config/rally/watchman.json digest --quiet 120s --max 600s --every 30s --state-file %h/.config/rally/digest.json --pid-file %h/.config/rally/digest.pid --watchman lucid-stag
+Restart=on-failure
+RestartSec=30
+
+[Install]
+WantedBy=default.target
+```
+
+- **Logs** go to the journal (`journalctl --user -u rally-digest`), not to digest.log.
+- **Pid file:** the loop still holds digest.pid, so `rally digest --background` refuses a second copy. Use
+  `systemctl --user restart rally-digest`, not `rally digest --restart`, or the restarted copy runs outside the unit.
+- **Exit:** it exits 1 only on what waiting won't clear (above), and `Restart=on-failure` brings it back.
+- **The pairing** (`watchman.json`) is a writing one, as RAL-221 needs.
+- **`--alarm-after`** is left at its default, 15m.
+- **`--watchman`** is only the fallback for when no designation can be read (no operator key). While a watchman is
+  designated, that one wins, so a new watchman needs no change here.
 
 ## Running it on a1
 

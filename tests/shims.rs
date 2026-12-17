@@ -449,3 +449,125 @@ fn digest_tells_the_watchman_through_whichever_shim_has_it() {
         );
     }
 }
+
+/// The operator's open inbox items raised by the digest (RAL-221).
+fn digest_items(rig: &Rig) -> Vec<Value> {
+    let inbox = rig.run(&[], &["inbox"]);
+    inbox["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|item| item["raised_by"]["team"] == rally::digest::ALARM_TEAM)
+        .cloned()
+        .collect()
+}
+
+/// RAL-221: a digest due but undelivered (the watchman isn't on the roster) raises ONE urgent
+/// inbox item once it has waited --alarm-after, never again while it's undelivered, even once the
+/// operator ticks it off, and the item closes itself once a digest goes.
+#[test]
+fn an_undelivered_digest_raises_one_urgent_item_and_closes_it_once_delivered() {
+    let rig = Rig::new();
+    // The watchman can't be found: an empty roster, and `tell` refuses the name.
+    let missing = vec![
+        rig.fake("gone", "marshal-shim", Fake::Empty),
+        rig.missing("muster-shim"),
+    ];
+    let present = vec![
+        rig.fake("back", "marshal-shim", Fake::Has),
+        rig.missing("muster-shim"),
+    ];
+    let state = rig.dir.path().join("digest-alarm.json");
+    std::fs::write(&state, r#"{"w": {"head": 0, "seen_to": 0}}"#).unwrap();
+    let pass = |shims: &[String]| {
+        let report = rig.run(
+            shims,
+            &[
+                "digest",
+                "--quiet",
+                "1s",
+                "--max",
+                "1s",
+                "--alarm-after",
+                "2s",
+                "--watchman",
+                "w",
+                "--state-file",
+                path(&state),
+            ],
+        );
+        report["watchmen"][0].clone()
+    };
+    let wait = |ms| std::thread::sleep(std::time::Duration::from_millis(ms));
+
+    rig.write(&["ready", "RAL-40"]);
+    assert_eq!(pass(&missing)["decision"], "batching");
+    wait(1200);
+    // Due, and not delivered: the clock starts, nothing is raised yet.
+    let first = pass(&missing);
+    assert_eq!(first["decision"], "due, but sending failed", "{first}");
+    assert!(first["alarm"].is_null(), "raised too soon: {first}");
+    assert!(digest_items(&rig).is_empty());
+    wait(2100);
+    // Past --alarm-after: one urgent item, saying why.
+    let raised = pass(&missing);
+    let seq = raised["alarm"]["raised"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("no item raised: {raised}"));
+    let items = digest_items(&rig);
+    assert_eq!(items.len(), 1, "{items:?}");
+    let item = &items[0];
+    assert_eq!(item["seq"], seq);
+    assert_eq!(item["urgent"], true);
+    assert_eq!(item["item"], "action");
+    let note = item["note"].as_str().unwrap();
+    assert!(
+        note.starts_with("w's digest has been due but undelivered for "),
+        "{note}"
+    );
+    assert!(note.contains("no team or session named"), "{note}");
+    // No repeats every pass.
+    for _ in 0..3 {
+        let again = pass(&missing);
+        assert!(again["alarm"].is_null(), "raised again: {again}");
+    }
+    assert_eq!(digest_items(&rig).len(), 1);
+    // The operator ticks it off while it's still undelivered: it isn't raised again.
+    rig.write(&["inbox", "done", &seq.to_string(), "--note", "looking"]);
+    wait(100);
+    let ticked = pass(&missing);
+    assert!(ticked["alarm"].is_null(), "raised after a tick: {ticked}");
+    assert!(digest_items(&rig).is_empty());
+    // Delivery resumes: nothing is left to close.
+    let back = pass(&present);
+    assert_eq!(back["decision"], "sent", "{back}");
+    assert_eq!(back["alarm"]["already_closed"], seq, "{back}");
+
+    // Again, and this time delivery resumes with the item still open: it closes itself.
+    rig.write(&["ready", "RAL-41"]);
+    pass(&missing);
+    wait(1200);
+    assert_eq!(pass(&missing)["decision"], "due, but sending failed");
+    wait(2100);
+    let second = pass(&missing)["alarm"]["raised"].as_u64().unwrap();
+    assert_ne!(second, seq);
+    assert_eq!(digest_items(&rig).len(), 1);
+    let resumed = pass(&present);
+    assert_eq!(resumed["decision"], "sent", "{resumed}");
+    assert_eq!(resumed["alarm"]["closed"], second, "{resumed}");
+    assert!(digest_items(&rig).is_empty());
+    let all = rig.run(&[], &["inbox", "--all"]);
+    let closed = all["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["seq"] == second)
+        .unwrap_or_else(|| panic!("{all}"))
+        .clone();
+    assert_eq!(
+        closed["closed"]["note"], "the digest is delivered again",
+        "{closed}"
+    );
+    // And a pass after that has nothing to say about it.
+    assert!(pass(&present)["alarm"].is_null());
+}

@@ -26,6 +26,9 @@ pub struct Settings {
     /// Each `--gate` as given (RAL-180), so a restart passes it again with its paths unexpanded.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub gates: Vec<String>,
+    /// `--alarm-after` (RAL-221), so a restart keeps it; absent in a file from before it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alarm_after_ms: Option<u64>,
 }
 
 impl Settings {
@@ -52,6 +55,9 @@ impl Settings {
         }
         for gate in &self.gates {
             args.extend(["--gate".to_owned(), gate.clone()]);
+        }
+        if let Some(ms) = self.alarm_after_ms {
+            args.extend(["--alarm-after".to_owned(), secs(ms)]);
         }
         args
     }
@@ -340,6 +346,7 @@ mod tests {
             state_file: dir.join("digest.json"),
             config: dir.join("config.json"),
             gates: vec!["DSM=~/.local/state/dsm-gates,~/Documents/GitHub/Discoteque".into()],
+            alarm_after_ms: Some(900_000),
         }
     }
 
@@ -363,7 +370,7 @@ mod tests {
             args.join(" "),
             "--config /d/config.json digest --quiet 120s --max 600s --every 30s --state-file \
              /d/digest.json --pid-file /d/digest.pid --watchman mellow-weevil --gate \
-             DSM=~/.local/state/dsm-gates,~/Documents/GitHub/Discoteque"
+             DSM=~/.local/state/dsm-gates,~/Documents/GitHub/Discoteque --alarm-after 900s"
         );
         // A pid file from before RAL-180 has no gates, and still reads.
         let old: Settings = serde_json::from_str(
@@ -371,6 +378,7 @@ mod tests {
         )
         .unwrap();
         assert!(old.gates.is_empty());
+        assert_eq!(old.alarm_after_ms, None);
     }
 
     /// A file naming a process that isn't a digest, or a dead one, holds nothing; one naming this

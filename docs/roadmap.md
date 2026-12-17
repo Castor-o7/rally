@@ -1668,6 +1668,13 @@ principles named were durable, accurate and reactive. Found in rally 0x7 by plus
   `deploy/murph/` has the daily and weekly user timers; `docs/murph-backups.md` says how to install and restore;
   `scripts/murph/test_db_backup.sh` covers a good run, a restore, a tampered dump, a missing database, pruning and
   a same-second run, and CI runs it.
+- [ ] **RAL-221: An undelivered digest tells the operator once.** From the 0xF triage (item 5, J1): a digest due
+  but undelivered (its watchman not found on Marshal) failed silently, pass after pass. Done when: once a digest
+  has been due but undelivered for `--alarm-after` (default 15m), `rally digest` raises ONE urgent action in the
+  operator's inbox saying why, raises no second one while it stays undelivered (even if the operator ticks it
+  off, and across a restart), and closes it once a digest goes; `--alarm-after` is kept in the pid file; with
+  unit tests and tests against a scratch ledger and a scratch service with a roster missing the watchman, and
+  docs/digest.md.
 - [ ] **RAL-218: One rehearsed way to deploy the service, with one root line.** From the 0xF audit (H3,
   2026-12-16; Josh's triage, grant 6157). Done when: `scripts/murph/rally-deploy.sh prepare <commit>` refuses a
   commit not on main, builds it `--locked`, stages it with its sha256, backs up (RAL-217), runs `replay-check`
