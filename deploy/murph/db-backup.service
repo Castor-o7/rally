@@ -1,0 +1,17 @@
+# db-backup (RAL-217): a daily dump of rally and marshal_060, plus Rally's chain-checked
+# backup. See docs/murph-backups.md.
+# Install (Josh; agents can't write unit files), from a merged main:
+#   install -D -m 755 scripts/murph/db-backup.sh scripts/murph/restore-check.sh -t ~/.local/share/rally-ops/
+#   install -D -m 644 deploy/murph/db-backup.{service,timer} deploy/murph/restore-check.{service,timer} -t ~/.config/systemd/user/
+#   systemctl --user daemon-reload && systemctl --user enable --now db-backup.timer restore-check.timer
+[Unit]
+Description=Daily dump of the rally and marshal_060 databases (RAL-217)
+Requires=marshal-postgres.service
+After=marshal-postgres.service
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/share/rally-ops/db-backup.sh
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin
+Nice=10
+IOSchedulingClass=idle

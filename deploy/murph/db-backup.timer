@@ -1,0 +1,11 @@
+# db-backup (RAL-217): daily at 03:17, and on the next boot if Murph was off then.
+[Unit]
+Description=Daily dump of rally and marshal_060 (RAL-217)
+
+[Timer]
+OnCalendar=*-*-* 03:17:00
+Persistent=true
+RandomizedDelaySec=5min
+
+[Install]
+WantedBy=timers.target
