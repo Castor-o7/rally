@@ -520,6 +520,8 @@ pub fn pick(
             }
             ("sent_back", holder) => Some(format!("sent back to {}", holder.unwrap_or("a team"))),
             ("verified", _) => Some("verified, waiting for its tick".to_owned()),
+            // Withdrawn by the operator or the watchman (RAL-214).
+            ("dropped", _) => Some("withdrawn as dropped".to_owned()),
             (other, _) => Some(format!("in the ledger as {other}")),
         };
         if let Some(reason) = reason {

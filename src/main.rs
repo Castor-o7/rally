@@ -940,6 +940,19 @@ enum Command {
         #[arg(long)]
         note: String,
     },
+    /// Withdraw a story whose work was dropped (RAL-214): from any state to dropped, which is
+    /// terminal, or with --ready back to ready with no team holding it. It ends the claim, the
+    /// assignment and any reads asked for; the history, the merge and the leg stay. Only those who
+    /// may open a rally may do it. A dropped story is reopened by another withdraw, with --ready.
+    Withdraw {
+        story: String,
+        /// Why: what dropped it, and who decided.
+        #[arg(long)]
+        note: String,
+        /// Free it as ready rather than drop it.
+        #[arg(long)]
+        ready: bool,
+    },
     /// Assign a story to a team (RAL-130), or with --end end its assignment. Normally the
     /// watchman's, once the project's roadmap is cleared (RAL-129); the service takes it only from
     /// those who may open a rally. Declared: it claims nothing and confers no authority, and
@@ -5536,6 +5549,11 @@ fn run(cli: Cli) -> Result<String, Box<dyn std::error::Error>> {
             }
             (Kind::Declared, body)
         }
+        Command::Withdraw { story, note, ready } => (
+            Kind::Declared,
+            json!({"change": "withdraw", "story": story, "note": note,
+                   "to": if ready { "ready" } else { "dropped" }}),
+        ),
         Command::Assign {
             story,
             team,

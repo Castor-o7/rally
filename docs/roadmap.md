@@ -1633,3 +1633,18 @@ principles named were durable, accurate and reactive. Found in rally 0x7 by plus
   <STORY> <ID>` (or `--clear`), only a leg the open rally has; `/v1/rallies` gives the open rally's legs,
   `/v1/stories` and `rally show` a story's, and `rally brief` each leg's claimed stories and whether nobody is on
   it; with ledger, CLI and service tests. The service runs it once it's deployed.
+- [ ] **RAL-214: rally withdraw, a clean exit for a dropped story.** From the 0xF audit (triage item 8;
+  watchman W3, soaring-oasis S4): a submitted story whose work was dropped could leave review only by a fake
+  send-back, a re-claim and a release. Done when: the operator or the watchman withdraws a story from any state
+  with `rally withdraw <STORY> --note "..."` to a terminal dropped, or with `--ready` to ready with no holder,
+  which also reopens a dropped story; it ends the claim, the assignment and asked-for reads, keeping the history
+  and the merge; the service holds it to those who may open a rally; a refusal from in review, sent back,
+  verified or dropped names it; with ledger, CLI and service tests.
+- [ ] **RAL-215: A declared name records only for its own team, or says it's on behalf.** From the 0xF audit
+  (triage item 9; jade-blenny J4): one session recorded another team's claim and submit. Done when: a claim,
+  release, submit, shelve or team state whose declared name isn't its `--team` is refused unless it says
+  `--on-behalf`, which the record keeps and the history shows; with ledger, CLI and service tests.
+- [ ] **RAL-216: Say that team identity is advisory on one OS account.** From the 0xF audit (decision 4;
+  jade-blenny J2): every session runs as the operator's user, so any of them can read the operator's and the
+  watchman's credentials. Done when: a doc says what the service can and can't hold teams to on such a machine,
+  what a separate account would change, and CLAUDE.md and `rally init` point to it.
