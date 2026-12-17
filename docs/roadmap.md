@@ -1732,6 +1732,17 @@ principles named were durable, accurate and reactive. Found in rally 0x7 by plus
   reason naming the missing Actions: read permission; other refusals are retried; docs/evidence.md gives the
   operator's token Actions: read; with stub-GitHub tests of each. The operator's token change comes after the
   deploy, so its effect shows.
+- [ ] **RAL-229: Rally's CI under its limit, measured before and after.** From the 0xF triage (item 17): the
+  check job ran at a median of 917 s and a max of 1085 s over the last 30 green runs, against a 20-minute
+  limit (90%). cargo test was 668 s of it (about 311 s compiling, the rest its binaries one after another) and
+  clippy 158 s, all compiled from nothing each run. Done when: dependencies' builds are cached between runs
+  (Swatinem/rust-cache, Marshal's pin), the tests run under cargo-nextest with the doctests on their own
+  (MAR-100's pin), the pass counts are the same (811 passed, 4 ignored), and hosted runs are measured cold and
+  warm against that baseline. Measured (run 49988544021): cold 772 s, warm 551 s (46% of the limit), the
+  same 817 passed and 4 skipped. Left for later: running the tests is now most of the job (267–325 s on the
+  runner's 4 threads, one 48 s test as the floor). A nextest profile with more threads than cores could cut
+  it, since these tests mostly wait on timers and Postgres, but only after a check that it doesn't make them
+  flaky.
 
 - [ ] **RAL-230: A refusal's status says input, permission or state, and one full-hash rule.** From the 0xF
   triage (item 18: J9, J10). Every refusal was a 409, which reads as a race, and seven modules checked a full commit
