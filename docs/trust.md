@@ -40,8 +40,8 @@ take approvals from the operator directly, as `rally brief` says.
 
 Checked on 2026-12-17 (0xF triage J2). The operator ruled out a separate account, so these files stay where they
 are, owned by `joshd`. **Every session on the account can read every one of them.** Their modes keep out other
-accounts only. `~` is 700, so the other accounts with a shell (`postgres` with bash, `git` with git-shell, and
-`root`) can't enter it. That is the advisory model above: a mode
+accounts only. `~` is 700, so the other accounts with a shell (`postgres` with bash, `git` with git-shell)
+can't enter it; `root` can read everything. That is the advisory model above: a mode
 is a guard rail, not a wall between sessions.
 
 | File | What it holds | Mode |
