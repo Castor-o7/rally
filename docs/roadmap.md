@@ -1658,3 +1658,11 @@ principles named were durable, accurate and reactive. Found in rally 0x7 by plus
   `deploy/murph/` has the daily and weekly user timers; `docs/murph-backups.md` says how to install and restore;
   `scripts/murph/test_db_backup.sh` covers a good run, a restore, a tampered dump, a missing database, pruning and
   a same-second run, and CI runs it.
+- [ ] **RAL-218: One rehearsed way to deploy the service, with one root line.** From the 0xF audit (H3,
+  2026-12-16; Josh's triage, grant 6157). Done when: `scripts/murph/rally-deploy.sh prepare <commit>` refuses a
+  commit not on main, builds it `--locked`, stages it with its sha256, backs up (RAL-217), runs `replay-check`
+  where the binary has it (RAL-213), and has the new binary serve a scratch restore of the fresh dump on loopback,
+  answering at the dump's head and passing `check`, with the dump's head agreeing with the chain-checked backup;
+  only then does it print the one root line, which installs a root-owned copy, checks that copy's sha256, keeps
+  `rally.prev` and restarts, plus a rollback line; `finish` checks the live service runs the prepared binary,
+  answers and checks, then installs the client; `docs/murph-deploy.md` describes it.
