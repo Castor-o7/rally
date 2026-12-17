@@ -423,7 +423,10 @@ fn the_rally_s_room_holds_its_live_team_and_is_closed_at_close() {
         said["wanted"]["left_out"]["absent-team"].is_string(),
         "{said}"
     );
-    assert_eq!(room_members(&address, "rally:40"), std::slice::from_ref(&id));
+    assert_eq!(
+        room_members(&address, "rally:40"),
+        std::slice::from_ref(&id)
+    );
     no_service_row();
 
     // Set again as is: the daemon changes nothing.
@@ -454,11 +457,22 @@ fn the_rally_s_room_holds_its_live_team_and_is_closed_at_close() {
     );
     no_service_row();
 
-    let refused = rooms.set_members("design", "design", &[id].into());
-    println!("not a rally room: {refused:?}");
+    // Neither side lets Rally touch another room: Rally refuses before calling, and the daemon
+    // refuses when Rally's check is skipped.
+    let refused = rooms.set_members("design", "design", &[id.clone()].into());
+    println!("not a rally room, by Rally: {refused:?}");
     assert!(
-        matches!(refused, Err(ref why) if why.contains("isn't a Rally room")),
+        matches!(refused, Err(ref why) if why.contains("only touches its own rooms")),
         "{refused:?}"
     );
+    for room in ["design", "everyone", "RALLY-40"] {
+        let refused = rooms.set_members_unchecked(room, room, &[id.clone()].into());
+        println!("not a rally room, by the daemon: {refused:?}");
+        assert!(
+            matches!(refused, Err(ref why) if why.contains("isn't a Rally room")),
+            "{refused:?}"
+        );
+    }
+    assert!(room_members(&address, "design").is_empty());
     no_service_row();
 }

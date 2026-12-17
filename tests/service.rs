@@ -761,6 +761,8 @@ fn a_broadcast_is_for_openers_through_a_service_keeping_the_rally_s_room() {
     let a1 = service.add("a1", false);
     let watchman = service.add("watchman", false);
     let reader = service.add("reader", true);
+    // Refused before any Marshal call: Marshal here is an address nothing listens on, so a call
+    // made first would have answered 502.
     let (status, body) = broadcast(&a1, hello);
     assert_eq!(status, 403, "{body}");
     assert!(body.contains("only the operator or the watchman"), "{body}");

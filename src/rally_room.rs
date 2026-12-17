@@ -21,6 +21,18 @@ use serde_json::{Value, json};
 /// The prefix Marshal reserves for these rooms, so no agent's own `join_room` can make one.
 pub const PREFIX: &str = "rally:";
 
+/// `Err` unless `room` is a rally's room: `rally:` and a record number, nothing else. Rally checks
+/// it before any room operation reaches Marshal, so it can only ever touch its own rooms, whatever
+/// the daemon allows (its `BroadcastMessage` takes any room).
+pub fn only_rally_rooms(room: &str) -> Result<(), String> {
+    match room.strip_prefix(PREFIX) {
+        Some(seq) if !seq.is_empty() && seq.bytes().all(|b| b.is_ascii_digit()) => Ok(()),
+        _ => Err(format!(
+            "Rally only touches its own rooms, `{PREFIX}<record>`, and {room:?} isn't one"
+        )),
+    }
+}
+
 /// The room of the rally opened at record `seq`.
 pub fn room_id(seq: u64) -> String {
     format!("{PREFIX}{seq}")
@@ -352,6 +364,23 @@ mod tests {
     fn the_room_is_named_by_the_rally_s_record() {
         assert_eq!(room_id(6389), "rally:6389");
         assert!(room_id(1).starts_with(PREFIX));
+        assert_eq!(only_rally_rooms(&room_id(6389)), Ok(()));
+    }
+
+    #[test]
+    fn only_a_rally_s_own_room_may_be_touched() {
+        for room in [
+            "everyone",
+            "design",
+            "rally:",
+            "rally:x",
+            "RALLY:40",
+            "rally:40 ",
+            "project:rally",
+            "rally:4-0",
+        ] {
+            assert!(only_rally_rooms(room).is_err(), "{room}");
+        }
     }
 
     #[test]

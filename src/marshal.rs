@@ -371,6 +371,18 @@ impl DaemonRooms {
     /// after, whatever `work` gave.
     fn as_service<T>(
         &self,
+        room: &str,
+        doing: &str,
+        work: impl FnOnce(&MykoClient, Instant) -> Result<T, String>,
+    ) -> Result<T, String> {
+        // Before anything reaches the daemon: Rally only ever touches a rally's own room.
+        crate::rally_room::only_rally_rooms(room)?;
+        self.as_service_unchecked(doing, work)
+    }
+
+    /// [`Self::as_service`] without Rally's own room check: for [`Self::set_members_unchecked`].
+    fn as_service_unchecked<T>(
+        &self,
         doing: &str,
         work: impl FnOnce(&MykoClient, Instant) -> Result<T, String>,
     ) -> Result<T, String> {
@@ -436,6 +448,47 @@ pub fn room_rows(
         .collect()
 }
 
+impl DaemonRooms {
+    /// `SetRoomMembers` without Rally's own room check, so a test can see the daemon's (RAL-233's
+    /// e2e). Nothing else calls it.
+    #[doc(hidden)]
+    pub fn set_members_unchecked(
+        &self,
+        room: &str,
+        name: &str,
+        sessions: &std::collections::BTreeSet<String>,
+    ) -> Result<Value, String> {
+        use crate::marshal_rooms::{SetRoomMembers, SetRoomMembersResult};
+        self.as_service_unchecked("keeping the rally's room", |client, until| {
+            let result =
+                client.send_command::<SetRoomMembers, SetRoomMembersResult>(&SetRoomMembers {
+                    room_id: RoomId(Arc::from(room)),
+                    name: name.to_owned(),
+                    description: Some("The open rally's teams, kept by Rally (RAL-233)".to_owned()),
+                    session_ids: sessions
+                        .iter()
+                        .map(|id| SessionId(Arc::from(id.as_str())))
+                        .collect(),
+                    as_session: None,
+                });
+            let ids = |ids: &[SessionId]| -> Vec<String> {
+                ids.iter().map(|id| id.0.to_string()).collect()
+            };
+            wait(until, || match result.get() {
+                Some(Ok(result)) => Some(Ok(json!({
+                    "created": result.created,
+                    "added": ids(&result.added),
+                    "removed": ids(&result.removed),
+                    "skipped": ids(&result.skipped),
+                }))),
+                Some(Err(error)) => Some(Err(format!("the daemon refused: {error}"))),
+                None => None,
+            })
+            .unwrap_or_else(|| Err(format!("no answer within {}s", self.limit.as_secs())))
+        })
+    }
+}
+
 impl crate::rally_room::Rooms for DaemonRooms {
     fn roster(&self) -> Result<Vec<crate::rally_room::Row>, String> {
         reachable(&self.address, self.limit)?;
@@ -487,39 +540,13 @@ impl crate::rally_room::Rooms for DaemonRooms {
         name: &str,
         sessions: &std::collections::BTreeSet<String>,
     ) -> Result<Value, String> {
-        use crate::marshal_rooms::{SetRoomMembers, SetRoomMembersResult};
-        self.as_service("keeping the rally's room", |client, until| {
-            let result =
-                client.send_command::<SetRoomMembers, SetRoomMembersResult>(&SetRoomMembers {
-                    room_id: RoomId(Arc::from(room)),
-                    name: name.to_owned(),
-                    description: Some("The open rally's teams, kept by Rally (RAL-233)".to_owned()),
-                    session_ids: sessions
-                        .iter()
-                        .map(|id| SessionId(Arc::from(id.as_str())))
-                        .collect(),
-                    as_session: None,
-                });
-            let ids = |ids: &[SessionId]| -> Vec<String> {
-                ids.iter().map(|id| id.0.to_string()).collect()
-            };
-            wait(until, || match result.get() {
-                Some(Ok(result)) => Some(Ok(json!({
-                    "created": result.created,
-                    "added": ids(&result.added),
-                    "removed": ids(&result.removed),
-                    "skipped": ids(&result.skipped),
-                }))),
-                Some(Err(error)) => Some(Err(format!("the daemon refused: {error}"))),
-                None => None,
-            })
-            .unwrap_or_else(|| Err(format!("no answer within {}s", self.limit.as_secs())))
-        })
+        crate::rally_room::only_rally_rooms(room)?;
+        self.set_members_unchecked(room, name, sessions)
     }
 
     fn close(&self, room: &str) -> Result<bool, String> {
         use crate::marshal_rooms::{CloseRoom, CloseRoomResult};
-        self.as_service("closing the rally's room", |client, until| {
+        self.as_service(room, "closing the rally's room", |client, until| {
             let result = client.send_command::<CloseRoom, CloseRoomResult>(&CloseRoom {
                 room_id: RoomId(Arc::from(room)),
                 as_session: None,
@@ -534,7 +561,7 @@ impl crate::rally_room::Rooms for DaemonRooms {
     }
 
     fn broadcast(&self, room: &str, body: &str) -> Result<Value, String> {
-        self.as_service("broadcasting", |client, until| {
+        self.as_service(room, "broadcasting", |client, until| {
             let result = client.send_command::<BroadcastMessage, BroadcastMessageResult>(
                 &BroadcastMessage {
                     to_room_id: RoomId(Arc::from(room)),
@@ -810,6 +837,36 @@ pub fn shape(
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// RAL-233: a room that isn't a rally's is refused before anything reaches the daemon. The
+    /// address here is one nothing listens on, so a check made after connecting would say that.
+    #[test]
+    fn rally_refuses_a_room_not_its_own_before_reaching_the_daemon() {
+        use crate::rally_room::Rooms as _;
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let rooms = DaemonRooms {
+            address: format!("ws://127.0.0.1:{port}"),
+            id: "rally-rooms@test".into(),
+            cwd: "/".into(),
+            limit: Duration::from_secs(2),
+        };
+        let own = |why: Result<(), String>| {
+            let why = why.unwrap_err();
+            assert!(why.contains("only touches its own rooms"), "{why}");
+        };
+        for room in ["everyone", "design", "rally:"] {
+            own(rooms.set_members(room, "x", &Default::default()).map(drop));
+            own(rooms.close(room).map(drop));
+            own(rooms.broadcast(room, "x").map(drop));
+        }
+        // A rally's room does try the daemon, which isn't there.
+        let tried = rooms.close("rally:40").unwrap_err();
+        assert!(tried.contains("couldn't be reached"), "{tried}");
+    }
+
     #[test]
     fn the_address_file_wins_then_each_variable_then_the_default() {
         assert_eq!(

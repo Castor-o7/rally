@@ -192,7 +192,9 @@ How it reaches Marshal: the same way as `rally digest`'s sends (RAL-199). The da
 `RALLY_MARSHAL_ADDRESS` or `marshal-shim`'s own lookup. The service registers its own `rally-rooms@<host>`
 session, kind `service` and project `rally`, for as long as each operation takes, then deletes it. Marshal reserves
 the `rally:` prefix, so no agent's `join_room` can make or join such a room, and takes `SetRoomMembers`
-and `CloseRoom` only from a `service`/`rally` session. That session's kind and project are declared by whoever
+and `CloseRoom` only from a `service`/`rally` session. Rally itself refuses any room but `rally:<record>` before an operation reaches
+the daemon, broadcasts included, since Marshal's `BroadcastMessage` takes any room; the daemon refuses
+`SetRoomMembers` and `CloseRoom` on any other room too, so neither side alone is relied on. That session's kind and project are declared by whoever
 registers it, so the rule guards against mistakes, not an attacker. Any local client could register as one, and
 the worst it could do is wake the rally's teams. Gating it on the connection's TLS principal would make it
 real.
