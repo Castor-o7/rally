@@ -797,8 +797,8 @@ async fn write_record(
         }
     }
     // Only the operator or the watchman opens or closes a rally (RAL-77), adds or removes one
-    // of its sessions (RAL-110), projects (RAL-135) or legs (RAL-212), or assigns a story (RAL-130), backfilled or
-    // not.
+    // of its sessions (RAL-110), projects (RAL-135) or legs (RAL-212), assigns a story (RAL-130) or
+    // withdraws one (RAL-214), backfilled or not.
     let applied = applied_change(&body);
     let rally_change = applied == "open_rally"
         || applied == "close_rally"
@@ -807,6 +807,8 @@ async fn write_record(
         // And its legs (RAL-212).
         || applied == "rally_leg"
         || applied == "assign"
+        // And withdraws a story whose work was dropped (RAL-214).
+        || applied == "withdraw"
         // And records the batches it gates (RAL-157).
         || applied == "batch_start"
         || applied == "batch_end";
@@ -1496,7 +1498,7 @@ async fn may_open_rallies(service: &Arc<Service>, credential: &str) -> Result<()
         StatusCode::FORBIDDEN,
         format!(
             "only the operator or the watchman opens or closes a rally, changes its sessions or \
-             legs, assigns a story or records a batch: {credential} isn't in the service's \
+             legs, assigns or withdraws a story or records a batch: {credential} isn't in the service's \
              --rally-openers, nor bound to a designated watchman"
         ),
     )))

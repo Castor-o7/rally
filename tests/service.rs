@@ -781,7 +781,11 @@ fn with_rally_openers_only_those_credentials_open_or_close_a_rally() {
     let assign = json!({"change": "assign", "story": "RAL-9", "team": "rally", "note": "yours"});
     let refused = write(&a1, "w", "declared", assign.clone());
     assert_eq!(refused.status, 403, "{}", refused.body);
-    assert!(refused.body.contains("assigns a story"), "{}", refused.body);
+    assert!(
+        refused.body.contains("assigns or withdraws a story"),
+        "{}",
+        refused.body
+    );
     let assigned = write(&watchman, "w", "declared", assign);
     assert_eq!(assigned.status, 200, "{}", assigned.body);
     let serves = json!({"change": "story_leg", "story": "RAL-9", "leg": "2", "team": "rally"});
@@ -793,6 +797,22 @@ fn with_rally_openers_only_those_credentials_open_or_close_a_rally() {
     );
     let stories: Value = serde_json::from_str(&call(&a1, "GET", "/v1/stories", None).body).unwrap();
     assert_eq!(stories["stories"]["RAL-9"]["leg"], "2", "{stories}");
+    // RAL-214: so is withdrawing a story whose work was dropped.
+    let withdraw =
+        json!({"change": "withdraw", "story": "RAL-9", "to": "dropped", "note": "dropped"});
+    let refused = write(&a1, "w", "declared", withdraw.clone());
+    assert_eq!(refused.status, 403, "{}", refused.body);
+    assert!(
+        refused.body.contains("withdraws a story"),
+        "{}",
+        refused.body
+    );
+    let withdrawn = write(&watchman, "w", "declared", withdraw);
+    assert_eq!(withdrawn.status, 200, "{}", withdrawn.body);
+    let stories: Value = serde_json::from_str(&call(&a1, "GET", "/v1/stories", None).body).unwrap();
+    assert_eq!(stories["stories"]["RAL-9"]["state"], "dropped", "{stories}");
+    let reopen = json!({"change": "withdraw", "story": "RAL-9", "to": "ready", "note": "back"});
+    assert_eq!(write(&watchman, "w", "declared", reopen).status, 200);
     // RAL-157: so is recording a batch the watchman gates.
     let sha = |c: char| c.to_string().repeat(40);
     let batch = json!({"change": "batch_start", "project": "RAL",

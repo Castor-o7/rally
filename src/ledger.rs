@@ -34,6 +34,9 @@ pub enum State {
     InReview,
     Verified,
     SentBack,
+    /// Withdrawn by the operator or the watchman (RAL-214): the work was dropped. Terminal, until
+    /// a withdraw to ready reopens it.
+    Dropped,
 }
 
 impl State {
@@ -227,6 +230,16 @@ pub enum Change {
     RequestRead {
         story: String,
         commit: String,
+        note: String,
+    },
+    /// The operator or the watchman withdraws a story whose work was dropped (RAL-214), from any
+    /// state, saying why: to `dropped`, which is terminal, or to `ready`, with no team holding
+    /// it. It ends the claim, the assignment and any reads asked for, and leaves the history,
+    /// the merge and the leg alone. A dropped story is reopened only by another withdraw, to
+    /// ready. The service takes it only from those who may open a rally.
+    Withdraw {
+        story: String,
+        to: State,
         note: String,
     },
     /// The requester, by the same declared name, or a verifier withdraws a requested read.
@@ -620,6 +633,7 @@ impl Change {
             | Self::ReadMerged { story, .. }
             | Self::RequestRead { story, .. }
             | Self::WithdrawRead { story, .. }
+            | Self::Withdraw { story, .. }
             | Self::Assign { story, .. }
             | Self::StoryLeg { story, .. }
             | Self::Correct { story, .. } => story,
@@ -1347,7 +1361,22 @@ impl fmt::Display for LedgerError {
             Self::UnknownStory(story) => write!(f, "{story} isn't in the ledger"),
             Self::AlreadyExists(story) => write!(f, "{story} is already in the ledger"),
             Self::InvalidTransition { story, from } => {
-                write!(f, "{story} can't make this change from {from:?}")
+                write!(f, "{story} can't make this change from {from:?}")?;
+                match from {
+                    // A dead end for a dropped piece of work names its exit (RAL-214).
+                    State::InReview | State::SentBack | State::Verified => write!(
+                        f,
+                        "; if its work was dropped, the operator or the watchman withdraws it \
+                         with rally withdraw {story} --note \"...\" (to dropped, or --ready to \
+                         free it)"
+                    ),
+                    State::Dropped => write!(
+                        f,
+                        "; it was withdrawn as dropped, and rally withdraw {story} --ready \
+                         --note \"...\" by the operator or the watchman reopens it"
+                    ),
+                    State::Ready | State::Claimed => Ok(()),
+                }
             }
             Self::CloseNeeded { story, team } => write!(
                 f,
@@ -1362,6 +1391,11 @@ impl fmt::Display for LedgerError {
                     f,
                     "{story} was sent back, so its claim has lapsed: re-claim first with \
                      rally claim {story} --team <team>, then submit"
+                ),
+                State::Dropped => write!(
+                    f,
+                    "{story} was withdrawn as dropped, so it can't be submitted; rally withdraw \
+                     {story} --ready --note \"...\" by the operator or the watchman reopens it"
                 ),
                 _ => write!(
                     f,
@@ -3179,6 +3213,35 @@ fn transition(
             story.team = None;
             story.submitted_by = None;
         }
+        Change::Withdraw { to, .. } => {
+            require_kind(record, Kind::Declared)?;
+            match (story.state, to) {
+                (State::Dropped, State::Dropped) => {
+                    return Err(LedgerError::InvalidChange(format!(
+                        "{id} is already dropped; a withdraw to ready reopens it"
+                    )));
+                }
+                (State::Ready, State::Ready) => {
+                    return Err(LedgerError::InvalidChange(format!(
+                        "{id} is already ready, with no team holding it"
+                    )));
+                }
+                (_, State::Ready | State::Dropped) => {}
+                _ => {
+                    return Err(LedgerError::InvalidChange(
+                        "a story is withdrawn to ready or to dropped".into(),
+                    ));
+                }
+            }
+            story.state = *to;
+            story.team = None;
+            story.submitted_by = None;
+            story.verified_commit = None;
+            story.also_read.clear();
+            story.merged_reads.clear();
+            story.requested_reads.clear();
+            story.assigned = None;
+        }
         Change::EvidenceCheck { submit, .. } => {
             require_kind(record, Kind::Observed)?;
             let submitted = story
@@ -3866,6 +3929,7 @@ fn check_fields(change: &Change) -> Result<(), LedgerError> {
             check_designation_fields(change)?;
             &[]
         }
+        Change::Withdraw { note, .. } => &[("note", note)],
         Change::Claim { team, .. }
         | Change::Release { team, .. }
         | Change::Shelve { team, .. }
@@ -4200,6 +4264,7 @@ fn limited_text(change: &Change) -> Vec<(&'static str, &str)> {
             text.extend(untested.as_deref().map(|untested| ("note", untested)));
         }
         Change::EvidenceCheck { .. } => {}
+        Change::Withdraw { note, .. } => text.push(("note", note)),
         Change::Correct { note, team, .. } => {
             text.push(("note", note));
             text.extend(team.as_deref().map(|team| ("team", team)));
@@ -5306,6 +5371,149 @@ mod tests {
             ledger.check(12, &by(serve("RAL-1", ""))).is_ok(),
             "clearing needs none"
         );
+    }
+
+    /// RAL-214: a story whose work was dropped is withdrawn from any state, to dropped, which is
+    /// terminal, or to ready, with no team holding it; the claim, assignment and asked-for reads
+    /// end, and the history and merge stay. A dead end names withdraw as its exit.
+    #[test]
+    fn a_dropped_story_is_withdrawn_from_any_state() {
+        let by = |body: serde_json::Value| record(Kind::Declared, "lucid-stag", body);
+        let withdraw = |to: &str| json!({"change": "withdraw", "story": "RAL-1", "to": to, "note": "dropped by Josh"});
+        let mut ledger = Ledger::default();
+        let mut seq = 0;
+        let mut apply = |ledger: &mut Ledger, record: Record| {
+            seq += 1;
+            ledger.apply(seq, &record).map(|()| seq)
+        };
+        apply(
+            &mut ledger,
+            team(json!({"change": "ready", "story": "RAL-1"})),
+        )
+        .unwrap();
+        apply(
+            &mut ledger,
+            team(json!({"change": "claim", "story": "RAL-1", "team": "alice"})),
+        )
+        .unwrap();
+        let submit =
+            json!({"change": "submit", "story": "RAL-1", "team": "alice", "evidence": "abc"});
+        apply(&mut ledger, team(submit)).unwrap();
+        let commit = "a".repeat(40);
+        apply(&mut ledger, by(json!({"change": "request_read", "story": "RAL-1", "commit": commit, "note": "read"}))).unwrap();
+        apply(
+            &mut ledger,
+            by(json!({"change": "assign", "story": "RAL-1", "team": "alice", "note": "yours"})),
+        )
+        .unwrap();
+        apply(
+            &mut ledger,
+            by(json!({"change": "merge", "story": "RAL-1", "commit": commit})),
+        )
+        .unwrap();
+
+        // In review, the team can't release it, and the refusal names the exit.
+        let release = json!({"change": "release", "story": "RAL-1", "team": "alice"});
+        let refused = ledger
+            .check(ledger.last_seq() + 1, &team(release))
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains("rally withdraw RAL-1"), "{refused}");
+
+        for bad in [
+            withdraw("claimed"),
+            withdraw("verified"),
+            json!({"change": "withdraw", "story": "RAL-1", "to": "dropped", "note": " "}),
+            json!({"change": "withdraw", "story": "RAL-1", "to": "dropped", "note": "x", "extra": 1}),
+            json!({"change": "withdraw", "story": "RAL-9", "to": "dropped", "note": "x"}),
+        ] {
+            assert!(
+                ledger
+                    .check(ledger.last_seq() + 1, &by(bad.clone()))
+                    .is_err(),
+                "{bad}"
+            );
+        }
+        assert!(
+            ledger
+                .check(
+                    ledger.last_seq() + 1,
+                    &record(Kind::Verified, "lucid-stag", withdraw("dropped"))
+                )
+                .is_err(),
+            "declared only"
+        );
+
+        apply(&mut ledger, by(withdraw("dropped"))).unwrap();
+        let story = ledger.story("RAL-1").unwrap();
+        assert_eq!(story.state, State::Dropped);
+        assert_eq!(story.team, None);
+        assert_eq!(story.submitted_by, None);
+        assert!(story.requested_reads.is_empty());
+        assert!(story.assigned.is_none());
+        assert_eq!(
+            story.merged_commit.as_deref(),
+            Some(commit.as_str()),
+            "the merge stays"
+        );
+        assert!(
+            ledger
+                .check(ledger.last_seq() + 1, &by(withdraw("dropped")))
+                .is_err(),
+            "already dropped"
+        );
+
+        // Terminal: nobody claims or submits it, and the refusals say how it reopens.
+        let claim = json!({"change": "claim", "story": "RAL-1", "team": "bob"});
+        let refused = ledger
+            .check(ledger.last_seq() + 1, &team(claim.clone()))
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains("--ready"), "{refused}");
+        let submit =
+            json!({"change": "submit", "story": "RAL-1", "team": "alice", "evidence": "abc"});
+        let refused = ledger
+            .check(ledger.last_seq() + 1, &team(submit))
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains("withdrawn as dropped"), "{refused}");
+
+        // Reopened as ready, anyone can claim it.
+        apply(&mut ledger, by(withdraw("ready"))).unwrap();
+        assert_eq!(ledger.story("RAL-1").unwrap().state, State::Ready);
+        assert!(
+            ledger
+                .check(ledger.last_seq() + 1, &by(withdraw("ready")))
+                .is_err(),
+            "already ready"
+        );
+        apply(&mut ledger, team(claim)).unwrap();
+        assert_eq!(ledger.story("RAL-1").unwrap().team.as_deref(), Some("bob"));
+
+        // From verified, the verification goes with it.
+        let mut ledger2 = Ledger::default();
+        ledger2
+            .apply(1, &team(json!({"change": "ready", "story": "RAL-1"})))
+            .unwrap();
+        ledger2
+            .apply(
+                2,
+                &team(json!({"change": "claim", "story": "RAL-1", "team": "alice"})),
+            )
+            .unwrap();
+        ledger2.apply(3, &team(json!({"change": "submit", "story": "RAL-1", "team": "alice", "evidence": "abc"}))).unwrap();
+        ledger2
+            .apply(
+                4,
+                &verifier(
+                    json!({"change": "verify", "story": "RAL-1", "note": "ok", "commit": commit}),
+                ),
+            )
+            .unwrap();
+        ledger2.apply(5, &by(withdraw("dropped"))).unwrap();
+        let story = ledger2.story("RAL-1").unwrap();
+        assert_eq!(story.verified_commit, None);
+        assert_eq!(story.history.len(), 5, "the history stays");
     }
 
     /// RAL-135: a project is added to or removed from the open rally, and only an open one; the

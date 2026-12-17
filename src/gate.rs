@@ -321,6 +321,7 @@ pub fn judge_with(
                         "in_review" => "submitted but not verified",
                         "claimed" => "claimed, not submitted",
                         "ready" => "ready, not claimed",
+                        "dropped" => "withdrawn as dropped",
                         _ => "not verified",
                     };
                     refused.push(json!({"story": id, "state": state, "why": why}));

@@ -31,6 +31,7 @@ fn stage(state: &str, cleared_before: bool) -> &'static str {
         ("in_review", true) => "revision_awaiting_clearance",
         ("verified", _) => "cleared",
         ("sent_back", _) => "sent_back",
+        ("dropped", _) => "dropped",
         _ => "unknown",
     }
 }
