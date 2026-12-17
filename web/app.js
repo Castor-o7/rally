@@ -309,6 +309,19 @@ function renderLedger(ledger, backup, now, untrusted, rally, roster) {
 // since a poll patches the rows in place.
 const ticked = new Map(); // record number -> what the tick came back with, until the item leaves
 
+// RAL-234: who closed an item and when, for its ticked row: "✓ lucid-stag, 13:06". A close Rally
+// made itself has no name, so it's Rally's.
+function tickedLine(closed) {
+  const by = closed.by || (closed.kind === "observed" ? "Rally" : "someone");
+  const at = closed.at_ms ? new Date(closed.at_ms) : null;
+  let time = "";
+  if (at) {
+    time = at.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+    if (at.toDateString() !== new Date().toDateString()) time = at.toLocaleDateString() + " " + time;
+  }
+  return "✓ " + by + (time ? ", " + time : "");
+}
+
 function inboxCount(inbox) {
   if (!inbox || inbox.available === false) return "Operator inbox: not read";
   const open = inbox.open || 0;
@@ -344,34 +357,35 @@ function renderInbox(inbox, tickInfo, now) {
   for (const seq of [...ticked.keys()]) {
     if (!items.some((item) => item.seq === seq)) ticked.delete(seq);
   }
-  if (!items.length) {
-    root.append(el("p", "good", "Nothing is waiting on the operator."));
-    return;
-  }
+  // RAL-234: an item closed in the last few minutes stays, ticked and dimmed, after the open ones.
+  const open = items.filter((item) => !item.closed);
+  if (!open.length) root.append(el("p", "good", "Nothing is waiting on the operator."));
+  if (!items.length) return;
   const canTick = Boolean(tickInfo && tickInfo.available);
   const list = el("ul", "inbox");
   for (const item of items) {
-    const row = el("li", "inbox-item" + (item.urgent ? " urgent" : ""));
+    const done = Boolean(item.closed);
+    const row = el("li", "inbox-item" + (item.urgent && !done ? " urgent" : "") + (done ? " done" : ""));
     row.dataset.seq = String(item.seq);
-    if (canTick) {
+    if (canTick || done) {
       const box = el("input", "inbox-tick");
       box.type = "checkbox";
       box.dataset.seq = String(item.seq);
-      box.setAttribute("aria-label", (item.from === "question" ? "Answered elsewhere, record " : "Tick off record ")
-        + item.seq + ": " + item.note);
+      box.setAttribute("aria-label", done ? "Ticked, record " + item.seq + ": " + item.note
+        : (item.from === "question" ? "Answered elsewhere, record " : "Tick off record ") + item.seq + ": " + item.note);
       const state = ticked.get(item.seq);
-      box.checked = Boolean(state && state.ok);
-      box.disabled = Boolean(state);
+      box.checked = done || Boolean(state && (state.ok || state.pending));
+      box.disabled = done || Boolean(state);
       row.append(box);
     }
     const body = el("div", "inbox-body");
     const tags = el("p", "inbox-tags");
-    if (item.urgent) tags.append(el("span", "pill urgent", "urgent"), " ");
+    if (item.urgent && !done) tags.append(el("span", "pill urgent", "urgent"), " ");
     tags.append(el("span", "pill", item.from === "question" ? "question" : item.item), " ");
     tags.append(el("span", "label", item.kind), " ");
     tags.append("#" + item.seq);
     body.append(tags, el("p", "inbox-note", item.note));
-    if (item.from === "question") {
+    if (item.from === "question" && !done) {
       // RAL-150: a tick records no answer, so the box means the question was answered elsewhere.
       body.append(el("p", "muted inbox-question", "A team's question. Ticking it says you've answered it elsewhere; "
         + "the ledger records no answer, and the team is told to ask the watchman if it doesn't have one."));
@@ -389,7 +403,8 @@ function renderInbox(inbox, tickInfo, now) {
     meta.push(ago(item.at_ms, now));
     body.append(el("p", "muted", meta));
     const state = ticked.get(item.seq);
-    if (state) body.append(el("p", state.ok ? "good" : "warning", state.text));
+    if (done) body.append(el("p", "good inbox-ticked", tickedLine(item.closed)));
+    else if (state) body.append(el("p", state.ok ? "good inbox-ticked" : "warning", state.text));
     row.append(body);
     list.append(row);
   }
@@ -406,7 +421,7 @@ async function inboxTicked(event) {
   const seq = Number(box.dataset.seq);
   const token = lastStatus && lastStatus.tick && lastStatus.tick.token;
   if (!token || ticked.has(seq)) return;
-  ticked.set(seq, { ok: false, text: "Ticking…" });
+  ticked.set(seq, { ok: false, pending: true, text: "Ticking…" });
   box.disabled = true;
   let state;
   try {
@@ -418,9 +433,12 @@ async function inboxTicked(event) {
     });
     const text = await response.text();
     if (response.ok) {
-      let recorded = "";
-      try { recorded = JSON.parse(text).recorded; } catch (error) { recorded = ""; }
-      state = { ok: true, text: "Ticked off" + (recorded ? " (record " + recorded + ")" : "") + "." };
+      let answer = {};
+      try { answer = JSON.parse(text) || {}; } catch (error) { answer = {}; }
+      // RAL-234: closed already, by someone else or an earlier tick, as the ledger now says. It's
+      // done, so it shows as ticked; nothing more was written.
+      if (answer.already_closed) state = { ok: true, text: tickedLine(answer.already_closed) };
+      else state = { ok: true, text: "Ticked off" + (answer.recorded ? " (record " + answer.recorded + ")" : "") + "." };
     } else {
       state = { ok: false, text: "Not ticked: " + text };
     }
@@ -1479,6 +1497,9 @@ function patchNode(live, fresh) {
     if (live.getAttribute(name) !== value && !keep(name)) live.setAttribute(name, value);
   }
   patchStyle(live, fresh);
+  // A box's ticked state is a property, not an attribute: rows that moved would keep another's
+  // (RAL-234).
+  if (live instanceof HTMLInputElement && live.checked !== fresh.checked) live.checked = fresh.checked;
   patchChildren(live, fresh);
 }
 
@@ -2019,6 +2040,21 @@ function foldInbox(folded, remember) {
   if (button) button.addEventListener("click", () => foldInbox(button.getAttribute("aria-expanded") === "true", true));
 })();
 
+// RAL-234: every few seconds, a few bytes saying whether the viewer has read the ledger again; the
+// whole status is fetched only when it has, so a tick from anywhere shows within seconds.
+let freshSeen = null;
+async function checkFresh() {
+  try {
+    const response = await fetch("/api/fresh", { cache: "no-store" });
+    if (!response.ok) return;
+    const generation = (await response.json()).generation;
+    const moved = freshSeen !== null && generation !== freshSeen;
+    freshSeen = generation;
+    if (moved) refresh();
+  } catch (error) { /* the 30-second refresh says when the viewer can't be reached */ }
+}
+
 refresh();
 setInterval(refresh, 30000);
+setInterval(checkFresh, 3000);
 setInterval(tick, 1000);

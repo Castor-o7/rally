@@ -1783,3 +1783,11 @@ principles named were durable, accurate and reactive. Found in rally 0x7 by plus
   <text>` sends to the room for those who may open a rally, setting the room first; with unit tests of who is in
   and of the keeper against a stand-in, a service test of the route's refusals, and an `#[ignore]`d e2e against a
   scratch Marshal daemon.
+- [ ] **RAL-234: The viewer shows a closed inbox item as ticked, by whom and when, within seconds; a late tick is
+  never red.** From Josh, through the watchman. Done when: an item closed by anyone stays 10 minutes in the viewer
+  as a dimmed, ticked row ("✓ lucid-stag, 13:06") outside the open and urgent counts; the viewer reads the ledger
+  again within seconds of a write, by a cheap change mark every 3 seconds, and the page fetches its status only when
+  the viewer read again; a tick on an item already closed answers with that close, read from the item's state, and
+  writes nothing, while a real failure stays red; with a unit test of what's shown, viewer tests of the late tick,
+  the second tick and a terminal's close shown within seconds, and browser tests of the ticked row, the late click
+  and a real refusal.

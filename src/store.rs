@@ -1424,6 +1424,16 @@ impl Store {
         }
     }
 
+    /// A mark that moves whenever anything is written to the ledger's table (RAL-234): its
+    /// highest event id, one indexed read, so a viewer can look often and read the ledger again
+    /// only when it moved. It says nothing of what changed.
+    pub fn change_mark(&self) -> Result<i64, StoreError> {
+        self.with_sql(|sql| {
+            let row = sql.query_one("SELECT coalesce(max(id), 0) FROM rally_events", &[])?;
+            Ok(row.get(0))
+        })
+    }
+
     /// The state as of the latest record, or as of `as_of`.
     pub fn ledger(&self, as_of: Option<u64>) -> Result<Ledger, StoreError> {
         self.with_ledger(as_of, Ledger::clone)

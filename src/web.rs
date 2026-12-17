@@ -71,6 +71,8 @@ const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; conn
 const SIGN_IN_CSP: &str =
     "default-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 const LIVE_EVERY: Duration = Duration::from_secs(30);
+/// How often the viewer looks at the ledger's change mark, between full reads (RAL-234).
+const MARK_EVERY: Duration = Duration::from_secs(3);
 const ROADMAPS_EVERY: Duration = Duration::from_secs(300);
 const COMMAND_LIMIT: Duration = Duration::from_secs(20);
 
@@ -979,6 +981,10 @@ pub fn in_rally(rally: &Value, prefix: &str) -> bool {
 /// Where the viewer reads the ledger.
 pub type LedgerReader = Box<dyn Fn() -> Result<Value, String> + Send>;
 
+/// A cheap mark that moves when the ledger changes (RAL-234): the viewer reads the ledger again
+/// when it moves, rather than waiting for its next poll.
+pub type MarkReader = Box<dyn Fn() -> Result<String, String> + Send>;
+
 /// How the viewer ticks an item in the operator's inbox off (RAL-146): the item's record number in,
 /// the service's answer out. Present only when the viewer has a pairing that can write.
 pub type Ticker = Box<dyn Fn(u64) -> Result<Value, String> + Send + Sync>;
@@ -997,6 +1003,8 @@ const TICK_BODY_LIMIT: usize = 256;
 pub struct LedgerAccess {
     pub read: LedgerReader,
     pub tick: Option<Ticker>,
+    /// Looked at every few seconds, when given, so a change shows within seconds (RAL-234).
+    pub mark: Option<MarkReader>,
 }
 
 /// Where the viewer reads the ledger as it stood at a past record, with the corrections made to
@@ -1012,6 +1020,9 @@ struct Snapshot {
     ledger: Option<Value>,
     roster: Option<Value>,
     backup: Option<Value>,
+    /// Counts the ledger's reads, so the page can ask cheaply whether to fetch the status again
+    /// (RAL-234).
+    generation: u64,
 }
 
 fn now_ms() -> u64 {
@@ -2010,7 +2021,11 @@ pub async fn serve(
     backup: Option<BackupWatch>,
     reads: LocalReads,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let LedgerAccess { read: ledger, tick } = ledger;
+    let LedgerAccess {
+        read: ledger,
+        tick,
+        mark,
+    } = ledger;
     let LocalReads {
         local,
         roster_from,
@@ -2044,6 +2059,10 @@ pub async fn serve(
     });
     let refresher = app.clone();
     std::thread::spawn(move || refresh_forever(&refresher, &ledger));
+    if let Some(mark) = mark {
+        let watcher = app.clone();
+        std::thread::spawn(move || watch_mark(&watcher, &mark));
+    }
 
     let router = Router::new()
         .route(
@@ -2053,6 +2072,7 @@ pub async fn serve(
         .route("/app.js", get(|| async { page("text/javascript", APP_JS) }))
         .route("/app.css", get(|| async { page("text/css", APP_CSS) }))
         .route("/api/status", get(status))
+        .route("/api/fresh", get(fresh))
         .route("/api/past", get(past_view))
         .layer(middleware::from_fn_with_state(app.clone(), guard))
         .with_state(app);
@@ -2211,6 +2231,7 @@ fn refresh_forever(app: &App, ledger: &LedgerReader) {
             let mut snapshot = app.snapshot.lock().expect("no panics");
             snapshot.ledger = Some(ledger_value);
             snapshot.backup = backup;
+            snapshot.generation += 1;
         }
         // Read after the ledger is shown, since a roster command can take its whole limit to fail
         // before the next is tried (RAL-116).
@@ -2224,6 +2245,36 @@ fn refresh_forever(app: &App, ledger: &LedgerReader) {
             .unwrap_or_else(|e| e.into_inner());
         *asked = false;
     }
+}
+
+/// Asks for the ledger again whenever its change mark moves (RAL-234). The first mark read is
+/// only remembered; a mark that can't be read is let be until the next look, as the full read
+/// every [`LIVE_EVERY`] still comes.
+fn watch_mark(app: &App, mark: &MarkReader) {
+    let mut last: Option<String> = None;
+    loop {
+        if let Ok(now) = mark() {
+            if last.as_ref().is_some_and(|last| *last != now) {
+                ask_reread(app);
+            }
+            last = Some(now);
+        }
+        std::thread::sleep(MARK_EVERY);
+    }
+}
+
+/// Wakes the refresher to read the ledger now.
+fn ask_reread(app: &App) {
+    let (asked, ready) = &app.reread;
+    *asked.lock().unwrap_or_else(|e| e.into_inner()) = true;
+    ready.notify_all();
+}
+
+/// How many times the ledger has been read (RAL-234): the page polls this, a few bytes, and
+/// fetches the whole status only when it moved.
+async fn fresh(State(app): State<Arc<App>>) -> Response {
+    let generation = app.snapshot.lock().expect("no panics").generation;
+    Json(json!({"generation": generation})).into_response()
 }
 
 fn page(content_type: &'static str, body: &'static str) -> Response {
@@ -2490,9 +2541,7 @@ async fn ticked(app: Arc<App>, request: Request) -> Response {
         tokio::task::spawn_blocking(move || worker.tick.as_ref().map(|tick| tick(item))).await;
     match answer {
         Ok(Some(Ok(answer))) => {
-            let (asked, ready) = &app.reread;
-            *asked.lock().unwrap_or_else(|e| e.into_inner()) = true;
-            ready.notify_all();
+            ask_reread(&app);
             Json(answer).into_response()
         }
         Ok(Some(Err(reason))) => refused(StatusCode::BAD_GATEWAY, &reason),

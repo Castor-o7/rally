@@ -487,6 +487,8 @@ tbody tr.cue-activity, .activity li.cue-activity { animation: cue-trace 2.4s eas
 .inbox-tick { width: 20px; height: 20px; margin-top: 2px; flex: none; accent-color: var(--good); cursor: pointer; }
 .inbox-body { min-width: 0; }
 .inbox-body p { margin: 2px 0; }
+.inbox-item.done { opacity: 0.55; }
+.inbox-item.done .inbox-tick { cursor: default; }
 .inbox-note { overflow-wrap: anywhere; }
 .inbox-ask code { overflow-wrap: anywhere; }
 .pill.urgent { color: var(--bad); border-color: var(--bad); }

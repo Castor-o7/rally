@@ -66,7 +66,7 @@ viewer's row for a question says so, the inbox marks a question ticked in the vi
 team's session start says "the operator ticked your question off in the viewer; if you don't have the answer, ask
 the watchman" (RAL-150).
 
-- **In the viewer**: each item has a box. Ticking it records the close at once, and the item leaves the list. The
+- **In the viewer**: each item has a box. Ticking it records the close at once, and the item leaves the open count. The
   tick is the viewer's one write. It's taken only as a POST from a signed-in session of the page itself: the host
   must be the viewer's own address, the `Origin` its own, `Sec-Fetch-Site` same-origin, and the request must carry
   a token tied to the session, which only the page can read. The viewer writes with the writing pairing beside its
@@ -74,6 +74,17 @@ the watchman" (RAL-150).
   given `--credential` (or `RALLY_CREDENTIAL`), and writes through the writer lock as any `--db` write does; without
   one it draws no boxes.
 - **At a terminal**: `rally inbox done <record>`.
+
+**What the viewer shows of a close** (RAL-234). An item closed by anyone, in a viewer, at a terminal or by Rally,
+stays in the viewer's list for 10 minutes as a ticked row: last, dimmed, its box ticked and disabled, with one line
+saying who closed it and when ("✓ lucid-stag, 13:06"). It isn't counted in the open or urgent totals. It shows
+within a few seconds: every 3 seconds the viewer looks at a cheap mark of the ledger (through the service, the
+inbox's `as_of`, a read of its kept state; with `--db`, the highest event id in Postgres, one indexed query over a
+connection kept open), and reads the ledger again only when it moved; the page asks the viewer every 3 seconds
+whether it has read again (`/api/fresh`, a few bytes) and fetches its status only then. A tick on an item someone
+closed before the page knew isn't written again: when a tick can't be written, the viewer reads the item, and if it
+is closed the answer is that close (`{"already_closed": …}`), shown as the same ticked line, never as a failure. A
+real failure, such as a record that isn't an item, no answer, or a token not the page's, is still shown in red.
 
 A close is **declared**, as the operator's word: a tick in the viewer is written under the name `operator`, and
 the record says where it was made (`via: viewer` or `via: terminal`) and the service records which machine's
