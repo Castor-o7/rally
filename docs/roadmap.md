@@ -1690,3 +1690,11 @@ principles named were durable, accurate and reactive. Found in rally 0x7 by plus
   fetch, then `git merge-base --is-ancestor`), then through GitHub's compare API; refuses a commit either says
   isn't on it, and one neither can confirm, naming `--unconfirmed`, which records it without checking and is
   kept in the record; with unit tests over a real checkout and a CLI test through a stand-in `gh`.
+- [ ] **RAL-223: A cut-off write says its outcome is unknown.** From the 0xF audit (triage item 10; soaring-oasis
+  S3): a write whose connection broke after it was sent printed only the transport's error, such as "peer closed
+  connection without sending TLS close_notify", though it may have been recorded. Done when: a non-GET request
+  that fails after its request was sent, before a whole reply, gives an `OutcomeUnknown` error saying the write may
+  or may not have been recorded and to check before retrying, and each record write names what to read (`rally
+  show <STORY>`, `rally teams <team>`, or `rally check`'s head); a failure before anything was sent, and a read,
+  say what broke as before; with tests against a fake service that goes mid-request. The idempotency key that
+  would make a retry safe is proposed separately, for the watchman's OK, since it touches the record format.
