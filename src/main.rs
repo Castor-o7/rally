@@ -5971,7 +5971,10 @@ fn run(cli: Cli) -> Result<String, Box<dyn std::error::Error>> {
             }
             let request = json!({"kind": kind, "declared_name": name, "body": body}).to_string();
             let mut out = post_record(&pairing, &request, &body, request_key.as_deref())?;
-            out["diff_recorded"] = json!(body.get("diff").is_some());
+            // Said for a submission only, which is the write that may carry one (RAL-226).
+            if submit_diff.is_some() {
+                out["diff_recorded"] = json!(body.get("diff").is_some());
+            }
             out
         }
     };

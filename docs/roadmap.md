@@ -1739,3 +1739,7 @@ principles named were durable, accurate and reactive. Found in rally 0x7 by plus
   without the flag a submit carrying one is refused and the CLI doesn't send it; docs say when to turn the flag
   on; with git-backed tests of the soft-reset case, a stale base and an old deletion, and ledger, digest,
   service and CLI tests.
+- [ ] **RAL-232: Only a submit says whether its diff was recorded.** RAL-226 printed `"diff_recorded": false` on
+  every write through the service, noise on a ready or claim, found in the deploy-2 drill. Done when: only a
+  submit or amend, the writes that may carry a diff, says `diff_recorded`; with a service test of a ready, a claim
+  and a submit, which fails without the fix.

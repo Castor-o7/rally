@@ -4797,3 +4797,41 @@ fn a_refusal_s_status_says_whether_it_was_input_permission_or_state() {
     );
     assert_eq!(other.status, 403, "{}", other.body);
 }
+
+/// RAL-226: `rally submit` through the service says whether its diff was recorded; other writes,
+/// which never carry one, don't say.
+#[test]
+fn only_a_submit_says_whether_its_diff_was_recorded() {
+    let service = start();
+    let pairing = service.add("a1", false);
+    let config = service.dir.path().join("client/config.json");
+    assert!(pair(&config, &pairing.code()).status.success());
+    let said = |args: &[&str]| -> Value {
+        let out = cli(&config, "rally", args);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let ready = said(&["ready", "RAL-31"]);
+    assert!(ready.get("diff_recorded").is_none(), "{ready}");
+    let claim = said(&["claim", "RAL-31", "--team", "rally"]);
+    assert!(claim.get("diff_recorded").is_none(), "{claim}");
+    // A commit no checkout here has: the diff is unread, so not recorded, and the submit says so.
+    let evidence = format!(
+        "Castor-o7/rally@{}",
+        "0123456789abcdef".repeat(3)[..40].to_owned()
+    );
+    let submit = said(&[
+        "submit",
+        "RAL-31",
+        "--team",
+        "rally",
+        "--evidence",
+        &evidence,
+    ]);
+    assert_eq!(submit["diff_recorded"], false, "{submit}");
+    assert!(submit["diff"]["unread"].is_string(), "{submit}");
+}
