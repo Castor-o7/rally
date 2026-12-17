@@ -101,6 +101,9 @@ struct Service {
     /// `None` until the operator sets `--rally-openers`: then any paired credential may, and
     /// every answer says so.
     rally_openers: Option<Vec<String>>,
+    /// Whether writes keep their `Idempotency-Key` and a retry is answered with the first record
+    /// (RAL-224). Off until the operator sets `--request-keys`.
+    request_keys: bool,
     state_dir: StateDir,
     limit: RateLimit,
     buckets: Mutex<HashMap<(String, Bucket), (f64, Instant)>>,
@@ -185,6 +188,7 @@ fn start_evidence_checks(service: &Arc<Service>, settings: crate::evidence::Sett
             let source = Source {
                 credential: crate::store::RALLY_ITSELF.to_owned(),
                 declared_name: None,
+                request: None,
             };
             let body = json!({"change": "evidence_check", "story": job.story,
                               "submit": job.submit, "outcome": outcome.clone().for_job(job)});
@@ -240,6 +244,7 @@ impl TokenWatch {
             let source = Source {
                 credential: crate::store::RALLY_ITSELF.to_owned(),
                 declared_name: None,
+                request: None,
             };
             let appended = Record::new(Kind::Observed, source, now, body)
                 .map_err(|e| e.to_string())
@@ -285,6 +290,8 @@ pub struct Rules {
     pub operator_times: Option<crate::store::OperatorTimes>,
     /// The credentials that may open or close a rally (RAL-77); `None` lets any.
     pub rally_openers: Option<Vec<String>>,
+    /// Keep writes' idempotency keys and answer retries with the first record (RAL-224).
+    pub request_keys: bool,
 }
 
 /// Runs the service on `listener` until the process ends.
@@ -358,6 +365,7 @@ fn router(
         operator_key,
         operator_times,
         rally_openers,
+        request_keys,
     } = rules;
     let service = Arc::new(Service {
         store,
@@ -367,6 +375,7 @@ fn router(
         roadmaps: std::sync::OnceLock::new(),
         github_owners: std::sync::OnceLock::new(),
         rally_openers,
+        request_keys,
         state_dir,
         limit,
         buckets: Mutex::new(HashMap::new()),
@@ -758,11 +767,30 @@ struct WriteRequest {
     body: Value,
 }
 
+/// The header a write's idempotency key comes in (RAL-224).
+pub const IDEMPOTENCY_KEY: &str = "idempotency-key";
+
 async fn write_record(
     State(service): State<Arc<Service>>,
     Extension(identity): Extension<Identity>,
+    headers: HeaderMap,
     text: String,
 ) -> Response {
+    // The writer's idempotency key (RAL-224), kept only once the operator turns it on, so no
+    // record holds one before a build that reads it is the one to roll back to.
+    let request_key = match headers.get(IDEMPOTENCY_KEY) {
+        Some(_) if !service.request_keys => None,
+        Some(value) => match value.to_str() {
+            Ok(key) if crate::ledger::is_request_key(key) => Some(key.to_owned()),
+            _ => {
+                return failure(
+                    StatusCode::BAD_REQUEST,
+                    "an Idempotency-Key is 16 to 64 letters, digits, - or _",
+                );
+            }
+        },
+        None => None,
+    };
     let request: WriteRequest = match serde_json::from_str(&text) {
         Ok(request) => request,
         Err(error) => return failure(StatusCode::BAD_REQUEST, error.to_string()),
@@ -833,6 +861,7 @@ async fn write_record(
     let source = Source {
         credential: identity.credential,
         declared_name: Some(request.declared_name),
+        request: request_key,
     };
     let at_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -844,6 +873,11 @@ async fn write_record(
     let times = service.operator_times;
     let appended = service
         .run(Work::Write, move |store| {
+            // A retry of a keyed write the ledger already holds is answered with that record
+            // (RAL-224). Writes run one at a time, so nothing lands between this and the append.
+            if let Some(repeat) = store.with_ledger(None, |ledger| ledger.repeat_of(&record))? {
+                return repeat.map(|seq| (seq, true)).map_err(StoreError::Refused);
+            }
             // A team records for itself, or says it's on the team's behalf (RAL-215).
             store
                 .with_ledger(None, |ledger| ledger.check_own_team(&record))?
@@ -857,7 +891,7 @@ async fn write_record(
             {
                 eprintln!("rally: couldn't record the operator as away: {error}");
             }
-            Ok(seq)
+            Ok((seq, false))
         })
         .await;
     let appended = match appended {
@@ -865,7 +899,9 @@ async fn write_record(
         Err(not_run) => return not_run.into_response(),
     };
     match appended {
-        Ok(seq) => {
+        // The first record, for a retry; nothing new was written (RAL-224).
+        Ok((seq, true)) => Json(json!({"recorded": seq, "repeat": true})).into_response(),
+        Ok((seq, false)) => {
             // A submission's evidence is checked in the background, by Rally itself (RAL-5).
             if let (Some(checker), Some((story, evidence))) = (service.evidence.get(), submitted)
                 && !checker.submit(crate::evidence::Job {
@@ -1289,6 +1325,9 @@ async fn whoami(
         "operator_window_ms": service.operator_times.map(|t| t.window_ms),
         "operator_away_after": service.operator_times.map(|t| t.away_after),
         "operator_away_ms": service.operator_times.map(|t| t.away_ms),
+        // Whether a retry with the same idempotency key is answered with the first record
+        // (RAL-224): only then may a client resend a write whose outcome is unknown.
+        "request_keys": service.request_keys,
     }))
     .into_response()
 }

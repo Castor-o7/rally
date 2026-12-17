@@ -55,6 +55,11 @@ struct Cli {
     /// confirmed restart of.
     #[arg(long, global = true)]
     on_behalf: bool,
+    /// The idempotency key for this write (RAL-224), to retry one whose outcome was unknown: the
+    /// key its error gave. A service that keeps keys records it once at most. Without it, each
+    /// write has a new random key.
+    #[arg(long, global = true, value_parser = parse_request_key)]
+    request_key: Option<String>,
     #[command(subcommand)]
     command: Command,
 }
@@ -2225,6 +2230,7 @@ fn new_story(
                 let source = Source {
                     credential: credential.to_owned(),
                     declared_name: Some(name.to_owned()),
+                    request: None,
                 };
                 let record = Record::new(Kind::Declared, source, now_ms()?, body)?;
                 store
@@ -4028,7 +4034,7 @@ fn inbox_ticker(config: &Path) -> Option<web::Ticker> {
             let body = inbox_close(&backend, item, rally::inbox::VIEWER_TICK_NOTE, "viewer")?;
             let request = json!({"kind": Kind::Declared, "declared_name": TICK_NAME, "body": body})
                 .to_string();
-            post_record(&pairing, &request, &body_of(&request))
+            post_record(&pairing, &request, &body_of(&request), None)
         };
         tick().map_err(|error| error.to_string())
     }))
@@ -4048,6 +4054,7 @@ fn host_ticker(location: Location, credential: String) -> web::Ticker {
             let source = Source {
                 credential: credential.clone(),
                 declared_name: Some(TICK_NAME.to_owned()),
+                request: None,
             };
             let record = Record::new(Kind::Declared, source, now_ms()?, body)?;
             Ok(json!({"recorded": store.append(&record)?}))
@@ -5876,6 +5883,7 @@ fn run(cli: Cli) -> Result<String, Box<dyn std::error::Error>> {
     };
 
     let name = cli.name.ok_or("--as or RALLY_NAME is needed to write")?;
+    let request_key = cli.request_key;
     let mut body = body;
     if cli.on_behalf {
         let change = body["change"].as_str().unwrap_or_default();
@@ -5912,6 +5920,7 @@ fn run(cli: Cli) -> Result<String, Box<dyn std::error::Error>> {
             let source = Source {
                 credential,
                 declared_name: Some(name),
+                request: None,
             };
             let record = Record::new(kind, source, now_ms()?, body)?;
             let seq = store.append(&record)?;
@@ -5919,7 +5928,7 @@ fn run(cli: Cli) -> Result<String, Box<dyn std::error::Error>> {
         }
         Backend::Service(pairing) => {
             let request = json!({"kind": kind, "declared_name": name, "body": body}).to_string();
-            post_record(&pairing, &request, &body)?
+            post_record(&pairing, &request, &body, request_key.as_deref())?
         }
     };
     // RAL-171: at a merge, the conditions in force that name the story, and what the merged
@@ -5954,6 +5963,7 @@ fn write_declared(
             let source = Source {
                 credential: credential.to_owned(),
                 declared_name: Some(name.to_owned()),
+                request: None,
             };
             let record = Record::new(Kind::Declared, source, now_ms()?, body)?;
             Ok(json!({"recorded": store.append(&record)?}))
@@ -5961,7 +5971,7 @@ fn write_declared(
         Backend::Service(pairing) => {
             let request =
                 json!({"kind": Kind::Declared, "declared_name": name, "body": body}).to_string();
-            post_record(&pairing, &request, &body)
+            post_record(&pairing, &request, &body, None)
         }
     }
 }
@@ -5972,14 +5982,92 @@ fn post_record(
     pairing: &Pairing,
     request: &str,
     body: &Value,
+    key: Option<&str>,
 ) -> Result<Value, Box<dyn std::error::Error>> {
-    match client::request(pairing, "POST", "/v1/records", Some(request), &[]) {
-        Ok(reply) => reply_value(&reply),
-        Err(error) => match error.downcast_ref::<client::OutcomeUnknown>() {
-            Some(unknown) => Err(format!("{unknown}: {}", check_hint(body)).into()),
-            None => Err(error),
+    // Every write carries an idempotency key (RAL-224): the one given, or a new random one.
+    let key = key.map_or_else(|| uuid::Uuid::new_v4().simple().to_string(), str::to_owned);
+    send_with_retries(
+        || {
+            client::request(
+                pairing,
+                "POST",
+                "/v1/records",
+                Some(request),
+                &[("Idempotency-Key", &key)],
+            )
         },
+        || keys_kept(pairing),
+        std::thread::sleep,
+        body,
+        &key,
+    )
+}
+
+/// A `--request-key`: 16 to 64 letters, digits, `-` or `_` (RAL-224).
+fn parse_request_key(key: &str) -> Result<String, String> {
+    if rally::ledger::is_request_key(key) {
+        Ok(key.to_owned())
+    } else {
+        Err("an idempotency key is 16 to 64 letters, digits, - or _".into())
     }
+}
+
+/// The pauses before each resend of a write whose outcome is unknown (RAL-224): about 10 s in all.
+const RESEND_PAUSES: [Duration; 3] = [
+    Duration::from_secs(1),
+    Duration::from_secs(3),
+    Duration::from_secs(6),
+];
+
+/// Sends a write, and when its outcome is unknown resends it with the same key, but only to a
+/// service that keeps keys, which answers a repeat with the first record (RAL-224). Anything else
+/// is returned as it came.
+fn send_with_retries(
+    mut send: impl FnMut() -> Result<client::Reply, Box<dyn std::error::Error>>,
+    mut keys_kept: impl FnMut() -> bool,
+    mut pause: impl FnMut(Duration),
+    body: &Value,
+    key: &str,
+) -> Result<Value, Box<dyn std::error::Error>> {
+    let mut kept = None;
+    let mut resent = 0;
+    loop {
+        let error = match send() {
+            Ok(reply) => return reply_value(&reply),
+            Err(error) => error,
+        };
+        let Some(unknown) = error.downcast_ref::<client::OutcomeUnknown>() else {
+            return Err(error);
+        };
+        let kept = *kept.get_or_insert_with(&mut keys_kept);
+        if kept && resent < RESEND_PAUSES.len() {
+            pause(RESEND_PAUSES[resent]);
+            resent += 1;
+            continue;
+        }
+        let hint = check_hint(body);
+        return Err(if kept {
+            format!(
+                "{unknown}: sent {} times with idempotency key {key}; {hint}, or run the same \
+                 command again with --request-key {key}, which records it once at most",
+                resent + 1
+            )
+        } else {
+            format!(
+                "{unknown}: {hint}. This service doesn't keep idempotency keys, so a retry could \
+                 record it twice"
+            )
+        }
+        .into());
+    }
+}
+
+/// Whether the service keeps idempotency keys (RAL-224), as `/v1/whoami` says. Unread means no.
+fn keys_kept(pairing: &Pairing) -> bool {
+    client::request_for(pairing, "GET", "/v1/whoami", Duration::from_secs(5))
+        .ok()
+        .and_then(|reply| serde_json::from_str::<Value>(&reply.body).ok())
+        .is_some_and(|whoami| whoami["request_keys"] == true)
 }
 
 /// The body inside a request to `/v1/records`.
@@ -6100,6 +6188,88 @@ fn now_ms() -> Result<i64, Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// RAL-224: a write whose outcome is unknown is resent with its key only to a service that
+    /// keeps keys, up to three times; otherwise, or after those, it says what to check and the key.
+    #[test]
+    fn a_cut_off_write_is_resent_with_its_key_only_where_keys_are_kept() {
+        let body = json!({"change": "claim", "story": "RAL-3", "team": "rally"});
+        let cut = || -> Result<client::Reply, Box<dyn std::error::Error>> {
+            Err(Box::new(client::OutcomeUnknown {
+                cause: "reset".into(),
+            }))
+        };
+        let ok = || -> Result<client::Reply, Box<dyn std::error::Error>> {
+            Ok(client::Reply {
+                status: 200,
+                body: r#"{"recorded":7,"repeat":true}"#.into(),
+                retry_after_ms: None,
+                older_than: None,
+            })
+        };
+        // Cut off twice, then answered: the answer stands, after two pauses.
+        let mut sends = 0;
+        let mut paused = Vec::new();
+        let answer = send_with_retries(
+            || {
+                sends += 1;
+                if sends <= 2 { cut() } else { ok() }
+            },
+            || true,
+            |pause| paused.push(pause),
+            &body,
+            "0123456789abcdef",
+        )
+        .unwrap();
+        assert_eq!(answer["recorded"], 7);
+        assert_eq!(paused, RESEND_PAUSES[..2]);
+
+        // Never answered: four sends in all, and the error gives the key to retry with.
+        let mut sends = 0;
+        let error = send_with_retries(
+            || {
+                sends += 1;
+                cut()
+            },
+            || true,
+            |_| {},
+            &body,
+            "0123456789abcdef",
+        )
+        .unwrap_err()
+        .to_string();
+        assert_eq!(sends, 4);
+        assert!(error.contains("--request-key 0123456789abcdef"), "{error}");
+        assert!(error.contains("rally show RAL-3"), "{error}");
+
+        // A service that doesn't keep keys is never resent to.
+        let mut sends = 0;
+        let error = send_with_retries(
+            || {
+                sends += 1;
+                cut()
+            },
+            || false,
+            |_| panic!("no pause"),
+            &body,
+            "0123456789abcdef",
+        )
+        .unwrap_err()
+        .to_string();
+        assert_eq!(sends, 1);
+        assert!(error.contains("could record it twice"), "{error}");
+
+        // Any other failure is returned as it came, without asking about keys.
+        let error = send_with_retries(
+            || Err("refused (409): no".into()),
+            || panic!("not asked"),
+            |_| {},
+            &body,
+            "0123456789abcdef",
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), "refused (409): no");
+    }
 
     /// RAL-223: a cut-off write names what to read: its story, its team, or the ledger's head.
     #[test]

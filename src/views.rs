@@ -1328,6 +1328,7 @@ mod tests {
         let source = Source {
             credential: "a1".into(),
             declared_name: Some("someone".into()),
+            request: None,
         };
         Record::new(Kind::Declared, source, 1, body).unwrap()
     }
@@ -1399,6 +1400,7 @@ mod tests {
         let source = Source {
             credential: "a1".into(),
             declared_name: Some(name.into()),
+            request: None,
         };
         let kind = match body["change"].as_str() {
             Some("verify" | "send_back") => Kind::Verified,
@@ -1528,6 +1530,7 @@ mod tests {
         let source = Source {
             credential: "a1".into(),
             declared_name: Some(name.into()),
+            request: None,
         };
         Record::new(kind, source, 5, body).unwrap()
     }
@@ -1706,6 +1709,7 @@ mod tests {
             let source = Source {
                 credential: "rally".into(),
                 declared_name: None,
+                request: None,
             };
             Record::new(Kind::Observed, source, 5, body).unwrap()
         };
@@ -2316,6 +2320,7 @@ mod tests {
             Source {
                 credential: "b2".into(),
                 declared_name: Some("v".into()),
+                request: None,
             },
             1,
             json!({"change": "annotate", "corrects": 6, "team": "watchman", "note": "n"}),
