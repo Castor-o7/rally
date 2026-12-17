@@ -218,6 +218,18 @@ such story in a "Verified, but behind their base (RAL-105)" section:
 
 This doesn't make a digest go sooner: it's part of the next one. It needs `gh` signed in, as RAL-102 does.
 
+## When nobody is working (RAL-225)
+
+When a digest goes and the brief's `everyone_waiting` holds (docs/brief.md), its first line after the header
+says so, naming each team and what it waits on, with the watchman it goes to left out:
+
+```
+Nobody is working: every team waits on the watchman or the operator: a (watchman: RAL-60 in review), b (operator: question #7)
+```
+
+The brief is read only when a digest is due or previewed. Each name and reason is cleaned like any agent-written
+text, and the line is cut at 600 characters.
+
 ## When a digest can't be delivered (RAL-221)
 
 A digest that's due but doesn't go (the watchman can't be found on Marshal, every shim refuses the send, or no

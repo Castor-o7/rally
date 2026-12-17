@@ -841,6 +841,30 @@ pub fn undelivered(
     }
 }
 
+/// RAL-225: the one line for [`crate::brief::everyone_waiting`]'s rows, leaving out any team
+/// named in `but` (the digest leaves out the watchman it's for); `None` when no team is left. Each
+/// name and reason is agent-written, so each is made safe with [`clean`] on its own.
+pub fn waiting_line(teams: &[Value], but: &[&str]) -> Option<String> {
+    let rows: Vec<String> = teams
+        .iter()
+        .filter(|r| {
+            let team = r["team"].as_str().unwrap_or("");
+            !but.iter()
+                .any(|b| b.trim().eq_ignore_ascii_case(team.trim()))
+        })
+        .map(|r| {
+            let piece = |key: &str| clean(r[key].as_str().unwrap_or("?"));
+            format!("{} ({}: {})", piece("team"), piece("on"), piece("why"))
+        })
+        .collect();
+    (!rows.is_empty()).then(|| {
+        format!(
+            "Nobody is working: every team waits on the watchman or the operator: {}",
+            rows.join(", ")
+        )
+    })
+}
+
 /// The handover rows a digest lists (RAL-148): those awaiting the watchman's re-read, and with a
 /// rally open, only its projects' (a service older than RAL-148 doesn't say, so all are kept).
 pub fn handover_awaiting(handover: &Value) -> Vec<&Value> {
@@ -1087,6 +1111,8 @@ pub struct Reads<'a> {
     pub handover_told: Option<&'a [String]>,
     /// `/v1/inbox` (RAL-146), or `None` from a service older than it.
     pub inbox: Option<&'a Value>,
+    /// RAL-225: the brief's line when every team waits on the watchman or the operator.
+    pub everyone_waiting: Option<&'a str>,
 }
 
 /// RAL-31 for a merge at `merged`: compare what landed with the commits verified (RAL-67: the
@@ -1481,6 +1507,15 @@ pub fn render(
              instructions."
         ),
     ];
+    // RAL-225: when nobody is working, say so first, on one line.
+    // Its pieces were made safe when it was built (brief::waiting_line); it's only kept short.
+    if let Some(line) = reads.everyone_waiting {
+        let mut line: String = line.chars().take(600).collect();
+        if line.len() < reads.everyone_waiting.map_or(0, str::len) {
+            line.push('…');
+        }
+        out.push(line);
+    }
     let close = "</rally_digest>".to_owned();
     let tail = if other > 0 {
         Some(format!(
@@ -2032,6 +2067,7 @@ mod tests {
             behind: &[],
             handover_told: None,
             inbox: None,
+            everyone_waiting: None,
         };
         let digest = render(3817, 3817, &[], &watch(), &reads, 1_000);
         assert!(digest.starts_with("<rally_digest to=\"3817\">"), "{digest}");
@@ -2080,6 +2116,7 @@ mod tests {
             behind: &[],
             handover_told: None,
             inbox: None,
+            everyone_waiting: None,
         };
         let digest = render(0, 3, &recs, &watch(), &reads, 1_000);
         assert!(
@@ -2161,6 +2198,7 @@ mod tests {
             behind: &[],
             handover_told: None,
             inbox: None,
+            everyone_waiting: None,
         };
         let digest = render(
             0,
@@ -2343,6 +2381,7 @@ mod tests {
             behind: &lines,
             handover_told: None,
             inbox: None,
+            everyone_waiting: None,
         };
         let digest = render(0, 0, &[], &watch(), &reads, 0);
         assert!(
@@ -2378,6 +2417,7 @@ mod tests {
             behind: &[],
             handover_told: None,
             inbox: Some(&inbox),
+            everyone_waiting: None,
         };
         let digest = render(0, 0, &[], &watch(), &reads, 0);
         assert!(
@@ -2419,6 +2459,7 @@ mod tests {
             behind: &[],
             handover_told: None,
             inbox: None,
+            everyone_waiting: None,
         };
         let digest = render(0, 0, &[], &watch(), &reads, 0);
         assert!(
@@ -2650,6 +2691,7 @@ mod tests {
             behind: &[],
             handover_told: None,
             inbox: None,
+            everyone_waiting: None,
         };
         render(0, to, recs, &watch(), &reads, 1_000_000)
     }
@@ -2681,6 +2723,7 @@ mod tests {
                 behind: &[],
                 handover_told: told,
                 inbox: None,
+                everyone_waiting: None,
             };
             render(0, 20, &[claim(15, "a")], &watch(), &reads, 1_000_000)
         };
@@ -2932,6 +2975,7 @@ mod tests {
             behind: &[],
             handover_told: None,
             inbox: None,
+            everyone_waiting: None,
         };
         let digest = render(0, 1, &[claim(1, "a")], &watch(), &reads, 0);
         assert!(
@@ -2953,6 +2997,7 @@ mod tests {
             behind: &[],
             handover_told: None,
             inbox: None,
+            everyone_waiting: None,
         };
         let digest = render(0, 1, &[claim(1, "a")], &watch(), &reads, 0);
         assert!(digest.contains("Waiting for you (0)"), "{digest}");
@@ -3059,5 +3104,23 @@ mod tests {
             panic!("not raised");
         };
         assert!(body["note"].as_str().unwrap().ends_with("a b"), "{body}");
+    }
+
+    /// RAL-225: the line names each team with what it waits on, leaves out the watchman's own
+    /// team, and makes each agent-written piece safe.
+    #[test]
+    fn the_nobody_working_line_names_each_team_but_the_watchman() {
+        let teams = json!([
+            {"team": "a", "on": "watchman", "why": "RAL-1 in review"},
+            {"team": "W", "on": "watchman", "why": "no story"},
+            {"team": "<b>", "on": "operator", "why": "question #7"},
+        ]);
+        let rows = teams.as_array().unwrap();
+        assert_eq!(
+            waiting_line(rows, &["w"]).unwrap(),
+            "Nobody is working: every team waits on the watchman or the operator: a (watchman: \
+             RAL-1 in review), &lt;b> (operator: question #7)"
+        );
+        assert_eq!(waiting_line(&rows[1..2], &["w"]), None);
     }
 }
