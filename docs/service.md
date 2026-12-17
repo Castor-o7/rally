@@ -71,7 +71,8 @@ machine's credential (on Murph, `murph`), so listing it would let every team on 
 mean "the watchman only", the operator pairs a dedicated credential for the watchman (`rally add-machine
 watchman`) and lists only that one. Even then it guards against mistakes, not a hostile session: any session
 running as the same Unix account could read that credential's token. Proof that the operator opened a rally
-would need an operator-signed record, as `designate` is, which isn't built.
+would need an operator-signed record, as `designate` is, which isn't built. docs/trust.md says what each such rule
+holds against on Murph, and what a separate account would change.
 
 A watchman's scope (RAL-63) doesn't narrow this: a watchman designated for one team or one machine's submissions,
 bound to a credential, can still open or close a rally for everyone, since a rally isn't any one team's.
