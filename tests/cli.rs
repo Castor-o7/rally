@@ -2241,3 +2241,37 @@ fn a_rally_has_legs_and_a_story_serves_one() {
     assert_eq!(legs[1]["claimed"], serde_json::json!([story]), "{brief}");
     assert_eq!(legs[1]["nobody_on_it"], false);
 }
+
+/// RAL-214: `rally withdraw` takes a submitted story whose work was dropped to dropped, the
+/// refusal to release it names withdraw, and `--ready` reopens it.
+#[test]
+fn a_dropped_story_is_withdrawn() {
+    let db = Ledger::new();
+    ok(&db, "t", &["ready", "RAL-3"]);
+    ok(&db, "t", &["claim", "RAL-3", "--team", "rally"]);
+    ok(
+        &db,
+        "t",
+        &["submit", "RAL-3", "--team", "rally", "--evidence", EVIDENCE],
+    );
+    let stuck = refused(&db, "t", &["release", "RAL-3", "--team", "rally"]);
+    assert!(stuck.contains("rally withdraw RAL-3"), "{stuck}");
+    ok(
+        &db,
+        "w",
+        &["withdraw", "RAL-3", "--note", "the work moved elsewhere"],
+    );
+    assert_eq!(
+        ok(&db, "x", &["show", "RAL-3", "--brief"])["state"],
+        "dropped"
+    );
+    let dead = refused(&db, "t", &["claim", "RAL-3", "--team", "rally"]);
+    assert!(dead.contains("--ready"), "{dead}");
+    ok(
+        &db,
+        "w",
+        &["withdraw", "RAL-3", "--ready", "--note", "wanted after all"],
+    );
+    let shown = ok(&db, "x", &["show", "RAL-3", "--brief"]);
+    assert_eq!(shown["state"], "ready", "{shown}");
+}

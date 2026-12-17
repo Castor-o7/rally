@@ -440,7 +440,14 @@ pub fn progress(prefix: &str, roadmap: &Value, ledger: &Value) -> Value {
         .unwrap_or_default();
 
     let mut states = serde_json::Map::new();
-    for state in ["ready", "claimed", "in_review", "verified", "sent_back"] {
+    for state in [
+        "ready",
+        "claimed",
+        "in_review",
+        "verified",
+        "sent_back",
+        "dropped",
+    ] {
         states.insert(state.into(), json!(0));
     }
     for (_, story) in &tracked {

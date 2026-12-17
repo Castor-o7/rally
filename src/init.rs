@@ -107,6 +107,10 @@ Where you use Rally:
   `rally open-rally ... --leg \"2=Why\"` or `rally rally-leg add|remove <ID> [--title \"...\"] --note \"...\"`. Say which
   leg your story serves with `rally new-story <PREFIX> --title \"...\" --leg <ID>`, or later with
   `rally leg <STORY> <ID> --team <team>` (`--clear` for none). `rally brief` lists each leg's claimed stories.
+- **Withdraw a story whose work was dropped** (RAL-214): the operator or the watchman runs
+  `rally withdraw <STORY> --note \"...\"`, from any state, to dropped, which is terminal; with `--ready` it
+  goes back to ready with no team holding it, which also reopens a dropped story. It ends the claim, the
+  assignment and any asked-for reads, and the history and the merge stay.
 - **Record what's standing**: `rally hold`, `rally condition` and `rally grant` (with `--direct` or
   `--relayed-by`), ended with `rally end-standing <N> --note \"why\"`. Declared only: a recorded grant
   confers no authority, so approvals still come from the operator directly.
