@@ -92,6 +92,11 @@ pub struct Source {
     pub credential: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub declared_name: Option<String>,
+    /// The writer's idempotency key (RAL-224), from its `Idempotency-Key` header: a retry guard,
+    /// so a write cut off and sent again is recorded once. Not authentication: it proves nothing
+    /// about who wrote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request: Option<String>,
 }
 
 impl fmt::Display for Source {
@@ -113,6 +118,31 @@ pub struct Record {
     source: Source,
     at_ms: i64,
     body: Value,
+    /// Set only by [`Record::parse`], for a stored record with a field this build doesn't know in
+    /// the record or its source (RAL-224, extending RAL-213): the field, in serde's words. The
+    /// ledger notes such a record as newer than the build rather than applying it.
+    #[serde(skip)]
+    unknown: Option<String>,
+}
+
+/// [`RawRecord`] without refusing unknown fields, for a record a newer build wrote (RAL-224).
+#[derive(Deserialize)]
+struct LenientRecord {
+    version: u64,
+    kind: Kind,
+    source: LenientSource,
+    at_ms: i64,
+    body: Value,
+}
+
+/// [`Source`] without refusing unknown fields (RAL-224).
+#[derive(Deserialize)]
+struct LenientSource {
+    credential: String,
+    #[serde(default)]
+    declared_name: Option<String>,
+    #[serde(default)]
+    request: Option<String>,
 }
 
 /// A record's fields before validation.
@@ -136,6 +166,7 @@ impl TryFrom<RawRecord> for Record {
             source: raw.source,
             at_ms: raw.at_ms,
             body: raw.body,
+            unknown: None,
         };
         record.validate()?;
         Ok(record)
@@ -201,6 +232,7 @@ impl Record {
             source,
             at_ms,
             body,
+            unknown: None,
         };
         record.validate()?;
         Ok(record)
@@ -220,9 +252,44 @@ impl Record {
             return Err(RecordError::UnsupportedVersion(version.to_string()));
         }
         // Go through the raw form so that a validation failure keeps its specific error.
-        let raw: RawRecord =
-            serde_json::from_str(text).map_err(|e| RecordError::Malformed(e.to_string()))?;
-        raw.try_into()
+        match serde_json::from_str::<RawRecord>(text) {
+            Ok(raw) => raw.try_into(),
+            // A field a newer build added, in the record or its source, is read leniently and
+            // marked, so the ledger notes the record as newer instead of calling it corrupt
+            // (RAL-224). Anything else wrong with the text is still malformed.
+            Err(error) if error.to_string().starts_with("unknown field") => {
+                let lenient: LenientRecord = serde_json::from_str(text)
+                    .map_err(|_| RecordError::Malformed(error.to_string()))?;
+                let raw = RawRecord {
+                    version: lenient.version,
+                    kind: lenient.kind,
+                    source: Source {
+                        credential: lenient.source.credential,
+                        declared_name: lenient.source.declared_name,
+                        request: lenient.source.request,
+                    },
+                    at_ms: lenient.at_ms,
+                    body: lenient.body,
+                };
+                let mut record: Record = raw.try_into()?;
+                // Only the field: not serde's list of what it expected, nor where in the line.
+                let message = error.to_string();
+                let end = [", expected", " at line"]
+                    .iter()
+                    .filter_map(|cut| message.find(cut))
+                    .min()
+                    .unwrap_or(message.len());
+                record.unknown = Some(message[..end].to_owned());
+                Ok(record)
+            }
+            Err(error) => Err(RecordError::Malformed(error.to_string())),
+        }
+    }
+
+    /// A field this build doesn't know, in the record or its source, when [`Record::parse`] read
+    /// one (RAL-224).
+    pub fn unknown_field(&self) -> Option<&str> {
+        self.unknown.as_deref()
     }
 
     /// Writes the record as one line of JSON.
@@ -324,6 +391,7 @@ mod tests {
         let source = |name: Option<&str>| Source {
             credential: "a1".into(),
             declared_name: name.map(Into::into),
+            request: None,
         };
         for (kind, name) in [
             (Kind::Observed, None),
@@ -389,15 +457,38 @@ mod tests {
         assert_malformed_naming(parse(&value), "trusted");
     }
 
+    /// RAL-224: a field a newer build added, to the record or its source, is read and marked, for
+    /// the ledger to note the record as newer; anything else wrong with it is still malformed.
     #[test]
-    fn refuses_unknown_fields() {
+    fn marks_unknown_fields_rather_than_refusing_them() {
         let mut value = valid();
         value["points"] = json!(10);
-        assert_malformed_naming(parse(&value), "points");
+        let record = parse(&value).unwrap();
+        assert!(record.unknown_field().unwrap().contains("points"));
 
         let mut value = valid();
         value["source"]["proven"] = json!(true);
-        assert_malformed_naming(parse(&value), "proven");
+        let record = parse(&value).unwrap();
+        assert_eq!(record.unknown_field(), Some("unknown field `proven`"));
+        assert_eq!(record.source().credential, "a1");
+
+        // Still checked as any record is: a newer field doesn't excuse a missing one.
+        let mut value = without("at_ms");
+        value["points"] = json!(10);
+        assert!(matches!(parse(&value), Err(RecordError::Malformed(_))));
+        let mut value = valid();
+        value["points"] = json!(10);
+        value["source"]["credential"] = json!("");
+        assert_eq!(parse(&value), Err(RecordError::EmptyCredential));
+
+        // A known record, and one this build writes, has nothing marked.
+        assert_eq!(parse(&valid()).unwrap().unknown_field(), None);
+        let mut keyed = valid();
+        keyed["source"]["request"] = json!("0123456789abcdef");
+        let record = parse(&keyed).unwrap();
+        assert_eq!(record.unknown_field(), None);
+        assert_eq!(record.source().request.as_deref(), Some("0123456789abcdef"));
+        assert_eq!(Record::parse(&record.to_json()).unwrap(), record);
     }
 
     #[test]
@@ -511,6 +602,7 @@ mod tests {
         let source = Source {
             credential: "a1".into(),
             declared_name: None,
+            request: None,
         };
         assert_eq!(
             Record::new(Kind::Declared, source, 1, json!({})),
@@ -523,6 +615,7 @@ mod tests {
         let declared = Source {
             credential: "a1".into(),
             declared_name: Some("gleaming-tench".into()),
+            request: None,
         };
         assert_eq!(
             declared.to_string(),
@@ -531,6 +624,7 @@ mod tests {
         let observed = Source {
             credential: "github".into(),
             declared_name: None,
+            request: None,
         };
         assert_eq!(observed.to_string(), "github credential");
     }

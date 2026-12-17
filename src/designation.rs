@@ -829,6 +829,7 @@ pub(crate) mod testing {
             let source = Source {
                 credential: credential.into(),
                 declared_name: Some(name.into()),
+                request: None,
             };
             // A verifier's record is of the verified kind, as the ledger wants.
             let kind = match body["change"].as_str() {
@@ -1101,6 +1102,7 @@ mod tests {
             let source = Source {
                 credential: "a1".into(),
                 declared_name: Some("operator".into()),
+                request: None,
             };
             let record = Record::new(Kind::Declared, source, 1_000, body).unwrap();
             assert!(
@@ -1186,6 +1188,7 @@ mod tests {
         let source = Source {
             credential: "a1".into(),
             declared_name: Some("operator".into()),
+            request: None,
         };
         let mut records = chain.records.clone();
         records.push(Record::new(Kind::Declared, source, 1_000, copy).unwrap());
@@ -1677,6 +1680,7 @@ mod tests {
             let source = Source {
                 credential: "a1".into(),
                 declared_name: Some("operator".into()),
+                request: None,
             };
             let record = Record::new(Kind::Declared, source, 1_000, body).unwrap();
             assert!(Ledger::replay(&[record]).is_err(), "{name:?}");

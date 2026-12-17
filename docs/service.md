@@ -44,6 +44,7 @@ Records that end the rollback window, because a binary older than the one named 
 | `rally-project` (first written at record 2183) | `aaabbe2` | RAL-135 |
 | `inbox add` or `inbox done` (an `operator_item` or `close_item`), or Rally filing its own token item | not yet deployed | RAL-146 |
 | `batch start` or `batch end` (a `batch_start` or `batch_end`) | not yet deployed | RAL-157 |
+| a write's idempotency key (`source.request`), once `--request-keys` is on | not yet deployed | RAL-224 |
 
 Before rolling back to a binary older than the story that added one, check that none has been written.
 
@@ -55,6 +56,15 @@ doesn't know … deploy a build that knows it", says so on the host at start ("s
 check` fails with the same words and lists the records in `newer`. A restore by such a build is refused before
 anything is written. A build from before RAL-213 still can't read a ledger newer than itself, so the table above
 still matters for rolling back past RAL-213; a record format other than version 1 is refused by every build.
+
+RAL-213 covered the record's body only. A field a newer build added to the record itself or to its `source`
+failed to parse, and a parse failure reads as a corrupt ledger, not a newer one. Since RAL-224 such a record is
+read leniently, marked, and noted as newer like an unknown change, while anything else wrong with the text (bad
+JSON, a missing field, a bad value, a broken hash) is still corruption. The lesson for the next new field in
+`source` or the record: a build before RAL-224 calls it corruption, so ship the reader first and let nothing write
+the field until that build is the rollback target, as `--request-keys` does (below). One gap remains: a new value
+of the record's `kind` (such as a "signed" kind) is serde's "unknown variant", not an unknown field, so even a
+build from RAL-224 on reads it as corruption; a new kind needs the same reader-first dance.
 
 ### Before a deploy: the replay check (RAL-213)
 
@@ -72,6 +82,23 @@ number of stories, only when every record applies; 2 when the new binary is olde
 the records); 3 when a record is refused under its rules, naming it; and 1 for anything else, such as a damaged or
 empty backup, a head other than `--expect`, or a bad `--expect`. The deploy waits on anything but 0. A restore
 into a scratch database and `rally check` with the new binary, as below, is the fuller check after it.
+
+### Idempotency keys (RAL-224)
+
+A write cut off after it was sent has an unknown outcome (RAL-223): it may have been recorded. With
+`--request-keys` (env `RALLY_REQUEST_KEYS`), the service keeps each write's `Idempotency-Key` header, 16 to 64
+letters, digits, `-` or `_`, in the record as `source.request`. Within 24 hours (`REQUEST_WINDOW_MS`), a write from
+the same credential with the same key and the same kind, name and body is answered `200 {"recorded": <the first
+record>, "repeat": true}` and writes nothing; with the same key and anything different it's refused with a 409.
+Keys are remembered from the ledger itself, so a retry after a restart is answered the same way. `/v1/whoami` says
+`request_keys`, and the CLI resends a cut-off write with its key only when it's `true`.
+
+**It's a retry guard, not authentication:** a key proves nothing about who wrote, and anyone holding a credential
+can send any key.
+
+It's off by default because a build before RAL-224 can't read a record that holds a key (above). Deploy the build
+first, and turn the flag on in a later deploy, once a rollback would go to a build that reads it. Until then the
+header is ignored, and each write is its own record, as before.
 
 ### Who may open or close a rally (RAL-77)
 

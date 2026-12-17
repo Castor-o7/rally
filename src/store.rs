@@ -970,6 +970,7 @@ impl Store {
         let source = crate::record::Source {
             credential: RALLY_ITSELF.to_owned(),
             declared_name: None,
+            request: None,
         };
         let ends_at_ms = now.saturating_add(i64::try_from(times.away_ms).unwrap_or(i64::MAX));
         let body = serde_json::json!({
@@ -2159,6 +2160,7 @@ mod tests {
         let source = Source {
             credential: "a1".into(),
             declared_name: Some("alice".into()),
+            request: None,
         };
         Record::new(Kind::Declared, source, 1_000, body).unwrap()
     }
