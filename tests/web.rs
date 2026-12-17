@@ -3405,23 +3405,32 @@ fn a_tick_from_the_page_closes_an_item_and_nothing_else_can() {
     );
     assert_eq!(inbox_status(&viewer, 3)["ledger"]["inbox"]["open"], 3);
 
-    // The page's own tick.
+    // The page's own tick. The item leaves the open count, and stays a while as ticked (RAL-234).
     let (code, text) = post_tick(&viewer, urgent, &with_token);
     assert_eq!(code, 200, "{text}");
     let status = inbox_status(&viewer, 2);
-    assert!(
-        status["ledger"]["inbox"]["items"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|i| i["seq"] != urgent),
-        "{status}"
-    );
+    let row = status["ledger"]["inbox"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["seq"] == urgent)
+        .cloned()
+        .unwrap_or_else(|| panic!("the ticked item isn't shown: {status}"));
+    assert_eq!(row["closed"]["by"], "operator", "{row}");
+    assert_eq!(status["ledger"]["inbox"]["urgent"], 0, "{status}");
     let (code, text) = post_tick(&viewer, question, &with_token);
     assert_eq!(code, 200, "{text}");
     inbox_status(&viewer, 1);
-    // Ticked twice: refused, as the item is closed.
-    assert_eq!(post_tick(&viewer, urgent, &with_token).0, 502);
+    // Ticked twice: it's done, so the answer says who closed it and when, and writes nothing
+    // (RAL-234). A record that isn't an item at all is still refused.
+    let before = ledger_head(&viewer);
+    let (code, text) = post_tick(&viewer, urgent, &with_token);
+    assert_eq!(code, 200, "{text}");
+    let again: Value = serde_json::from_str(body_of(&text)).unwrap();
+    assert_eq!(again["already_closed"]["by"], "operator", "{again}");
+    assert!(again.get("recorded").is_none(), "{again}");
+    assert_eq!(post_tick(&viewer, 999, &with_token).0, 502);
+    assert_eq!(ledger_head(&viewer), before, "nothing written");
     // Written as the operator, declared, from the viewer, with the viewer's credential.
     let all = rally()
         .arg("--db")
@@ -3458,8 +3467,101 @@ fn a_tick_from_the_page_closes_an_item_and_nothing_else_can() {
     assert_eq!(answered["closed"]["via"], "viewer", "{all}");
 }
 
+/// The record count of the viewer's ledger, as `rally inbox --all` gives it.
+fn ledger_head(viewer: &Viewer) -> u64 {
+    let out = rally()
+        .arg("--db")
+        .arg(&viewer._db.url)
+        .arg("--head-file")
+        .arg(viewer._dir.path().join("ledger.head"))
+        .args(["inbox", "--all"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice::<Value>(&out.stdout).unwrap()["as_of"]
+        .as_u64()
+        .unwrap()
+}
+
+/// Ticks `item` off at a terminal, as `name`, as an agent would.
+fn done_at_terminal(viewer: &Viewer, item: u64, name: &str) {
+    let out = rally()
+        .arg("--db")
+        .arg(&viewer._db.url)
+        .arg("--head-file")
+        .arg(viewer._dir.path().join("ledger.head"))
+        .args(["--credential", "a1", "--as", name, "inbox", "done"])
+        .arg(item.to_string())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// RAL-234: an item ticked off elsewhere, at a terminal, shows in the viewer within seconds, not at
+/// its 30-second read, as a ticked row saying who closed it and when, outside the open count; and
+/// a tick from the page in the gap is answered with that close, and writes nothing.
+#[test]
+fn an_item_ticked_elsewhere_shows_as_ticked_within_seconds() {
+    let viewer = start_ticking();
+    let status = inbox_status(&viewer, 3);
+    let notice = status["ledger"]["inbox"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["note"] == "a notice")
+        .unwrap()["seq"]
+        .as_u64()
+        .unwrap();
+    let token = status["tick"]["token"].as_str().unwrap().to_owned();
+    let generation = |viewer: &Viewer| -> u64 {
+        let (_, text) = get(viewer, "/api/fresh");
+        serde_json::from_str::<Value>(body_of(&text)).unwrap()["generation"]
+            .as_u64()
+            .unwrap()
+    };
+    let read_before = generation(&viewer);
+    let closed_at = std::time::Instant::now();
+    done_at_terminal(&viewer, notice, "lucid-stag");
+    // Far sooner than the viewer's 30-second read.
+    let status = inbox_status(&viewer, 2);
+    assert!(
+        closed_at.elapsed() < std::time::Duration::from_secs(15),
+        "took {:?}",
+        closed_at.elapsed()
+    );
+    assert!(generation(&viewer) > read_before);
+    let row = status["ledger"]["inbox"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["seq"] == notice)
+        .cloned()
+        .unwrap_or_else(|| panic!("the ticked item isn't shown: {status}"));
+    assert_eq!(row["closed"]["by"], "lucid-stag", "{row}");
+    assert!(row["closed"]["at_ms"].as_i64().is_some(), "{row}");
+    assert_eq!(status["ledger"]["inbox"]["open"], 2);
+
+    // The page's tick in the gap: answered with the close, nothing more written.
+    let before = ledger_head(&viewer);
+    let (code, text) = post_tick(&viewer, notice, &format!("x-rally-tick: {token}\r\n"));
+    assert_eq!(code, 200, "{text}");
+    let answer: Value = serde_json::from_str(body_of(&text)).unwrap();
+    assert_eq!(answer["already_closed"]["by"], "lucid-stag", "{answer}");
+    assert_eq!(answer["already_closed"]["at_ms"], row["closed"]["at_ms"]);
+    assert_eq!(ledger_head(&viewer), before, "no second close");
+}
+
 /// RAL-146, in the browser: the operator's inbox panel shows the urgent item first, marked, with
-/// a box to tick; ticking it takes it off the list.
+/// a box to tick; ticking it takes it off the open list, and it stays a while as a ticked row, last
+/// and dimmed, its box ticked and disabled (RAL-234).
 #[test]
 fn ticking_an_item_in_the_browser_takes_it_off_the_list() {
     let Some(chrome) = browser() else { return };
@@ -3482,9 +3584,16 @@ fn ticking_an_item_in_the_browser_takes_it_off_the_list() {
       const questionLabel = question ? question.querySelector("input.inbox-tick").getAttribute("aria-label") : "";
       const count = (document.querySelector(".inbox-count") || {}).textContent || "";
       rows()[0].querySelector("input.inbox-tick").click();
-      const gone = await wait(() => rows().length === 2
-        && !rows().some((row) => row.textContent.includes("restart the service")));
+      const gone = await wait(() => rows().length === 3
+        && document.getElementById("inbox-title").textContent.includes("2 items open")
+        && rows()[2].classList.contains("done")
+        && rows()[2].textContent.includes("restart the service")
+        && rows()[2].textContent.includes("✓ operator, "));
+      const last = rows()[2];
+      const lastBox = last.querySelector("input.inbox-tick");
       return { before, heading, count, gone, questionText, questionLabel,
+        doneBox: { checked: lastBox.checked, disabled: lastBox.disabled },
+        doneOpacity: getComputedStyle(last).opacity, doneUrgent: last.classList.contains("urgent"),
         after: rows().map((row) => row.textContent) };
     })()"##;
     let seen = in_browser(&viewer, &chrome, Some(probe));
@@ -3513,6 +3622,13 @@ fn ticking_an_item_in_the_browser_takes_it_off_the_list() {
         "{seen}"
     );
     assert_eq!(probe["gone"], true, "{seen}");
+    assert_eq!(
+        probe["doneBox"],
+        json!({"checked": true, "disabled": true}),
+        "{seen}"
+    );
+    assert_eq!(probe["doneOpacity"], "0.55", "{seen}");
+    assert_eq!(probe["doneUrgent"], false, "{seen}");
     // RAL-150: a question's row says what its tick means.
     assert!(
         probe["questionText"]
@@ -3529,6 +3645,120 @@ fn ticking_an_item_in_the_browser_takes_it_off_the_list() {
         "{seen}"
     );
     inbox_status(&viewer, 2);
+}
+
+/// RAL-234, in the browser: an item ticked at a terminal shows as a ticked row naming who and when.
+/// A click on an item someone closed in the gap before the page knew is shown ticked, in the good
+/// style, never red; a real refusal (a token not this page's) is still red.
+#[test]
+fn an_item_ticked_elsewhere_shows_ticked_and_a_late_click_is_never_red() {
+    let Some(chrome) = browser() else { return };
+    let viewer = start_ticking();
+    let status = inbox_status(&viewer, 3);
+    let notice = status["ledger"]["inbox"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["note"] == "a notice")
+        .unwrap()["seq"]
+        .as_u64()
+        .unwrap();
+    done_at_terminal(&viewer, notice, "lucid-stag");
+    inbox_status(&viewer, 2);
+    let probe = r##"(async () => {
+      const wait = async (test) => {
+        for (let i = 0; i < 150 && !test(); i++) await new Promise((r) => setTimeout(r, 100));
+        return test();
+      };
+      const rows = () => [...document.querySelectorAll("#inbox .inbox-item")];
+      const row = (note) => rows().find((r) => r.textContent.includes(note));
+      await wait(() => rows().length === 3 && row("a notice") && row("a notice").classList.contains("done"));
+      const elsewhere = row("a notice");
+      const elsewhereLine = elsewhere.querySelector(".inbox-ticked");
+      const elsewhereBox = elsewhere.querySelector("input.inbox-tick");
+      const first = {
+        line: elsewhereLine ? elsewhereLine.textContent : "",
+        lineClass: elsewhereLine ? elsewhereLine.className : "",
+        checked: elsewhereBox.checked, disabled: elsewhereBox.disabled,
+        heading: document.getElementById("inbox-title").textContent,
+      };
+      // Hold the page on what it has, as if its next read hadn't come yet, and close the urgent
+      // item behind its back; then click it.
+      const real = window.fetch.bind(window);
+      const held = await (await real("/api/status", { cache: "no-store" })).text();
+      let badToken = false;
+      window.fetch = (url, options) => {
+        if (url === "/api/status") return Promise.resolve(new Response(held, { status: 200, headers: { "content-type": "application/json" } }));
+        if (url === "/api/fresh") return Promise.resolve(new Response('{"generation":0}', { status: 200 }));
+        if (url === "/api/tick" && badToken) {
+          options = { ...options, headers: { ...options.headers, "x-rally-tick": "0".repeat(64) } };
+        }
+        return real(url, options);
+      };
+      const token = lastStatus.tick.token;
+      const urgent = row("restart the service");
+      const urgentSeq = Number(urgent.dataset.seq);
+      const behind = await real("/api/tick", { method: "POST", cache: "no-store",
+        headers: { "content-type": "application/json", "x-rally-tick": token },
+        body: JSON.stringify({ item: urgentSeq }) });
+      urgent.querySelector("input.inbox-tick").click();
+      await wait(() => { const r = row("restart the service"); const p = r && r.querySelector(".inbox-ticked, .warning");
+        return p && !p.textContent.startsWith("Ticking"); });
+      const late = row("restart the service").querySelector(".inbox-ticked, .warning");
+      // A real refusal: the question, with a token not this page's.
+      badToken = true;
+      row("may we?").querySelector("input.inbox-tick").click();
+      await wait(() => row("may we?").querySelector(".warning"));
+      const refused = row("may we?").querySelector(".warning, .inbox-ticked");
+      return { first, behind: behind.status,
+        late: { text: late.textContent, cls: late.className },
+        refused: refused ? { text: refused.textContent, cls: refused.className } : null };
+    })()"##;
+    let seen = in_browser(&viewer, &chrome, Some(probe));
+    let probe = &seen["probe"];
+    let line = probe["first"]["line"].as_str().unwrap_or_default();
+    assert!(line.starts_with("✓ lucid-stag, "), "{seen}");
+    assert!(
+        probe["first"]["lineClass"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("good"),
+        "{seen}"
+    );
+    assert_eq!(probe["first"]["checked"], true, "{seen}");
+    assert_eq!(probe["first"]["disabled"], true, "{seen}");
+    assert!(
+        probe["first"]["heading"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("2 items open, 1 urgent"),
+        "{seen}"
+    );
+    assert_eq!(probe["behind"], 200, "{seen}");
+    let late = probe["late"]["text"].as_str().unwrap_or_default();
+    assert!(late.starts_with("✓ operator, "), "{seen}");
+    assert!(
+        probe["late"]["cls"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("good"),
+        "{seen}"
+    );
+    assert!(
+        !probe["late"]["cls"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("warning"),
+        "{seen}"
+    );
+    assert!(
+        probe["refused"]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .starts_with("Not ticked: that tick isn't from this page"),
+        "{seen}"
+    );
+    assert_eq!(probe["refused"]["cls"], "warning", "{seen}");
 }
 
 /// RAL-193, in the browser: the arrow beside the operator inbox's heading folds its panel away, by

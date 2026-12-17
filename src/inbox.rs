@@ -142,6 +142,36 @@ pub fn inbox(ledger: &Ledger, all: bool, now_ms: i64) -> Value {
     })
 }
 
+/// How long an item closed by anyone stays in the viewer's inbox, as a ticked row (RAL-234):
+/// 10 minutes, so a tick from a terminal or another agent is seen, not just a row vanishing.
+pub const TICKED_SHOWN_MS: i64 = 10 * 60 * 1000;
+
+/// What the viewer shows of the inbox (RAL-234): from `all`, the inbox with its closed items
+/// (`inbox(ledger, true, ..)`, or the service's `/v1/inbox/all`), the open items and then those
+/// closed within [`TICKED_SHOWN_MS`] of `now_ms`, newest close first. `open` and `urgent` still
+/// count the open items only; `ticked_shown_ms` says how long a closed one stays.
+pub fn shown(all: &Value, now_ms: i64) -> Value {
+    let mut shown = all.clone();
+    let Some(items) = all["items"].as_array() else {
+        return shown;
+    };
+    let rows: Vec<Value> = items
+        .iter()
+        .filter(|row| {
+            let closed = &row["closed"];
+            closed.is_null()
+                || closed["at_ms"]
+                    .as_i64()
+                    .is_some_and(|at| now_ms.saturating_sub(at) < TICKED_SHOWN_MS)
+        })
+        .cloned()
+        .collect();
+    shown["items"] = json!(rows);
+    shown["items_total"] = json!(rows.len());
+    shown["ticked_shown_ms"] = json!(TICKED_SHOWN_MS);
+    shown
+}
+
 /// How the start of the note of an item Rally files when GitHub refuses its token (RAL-146).
 pub const TOKEN_REFUSED: &str = "Rally's GitHub token was refused";
 
@@ -409,6 +439,51 @@ mod tests {
         assert_eq!(all["items"][1]["closed"]["via"], "viewer");
         assert_eq!(all["items"][1]["closed"]["kind"], "declared");
         assert_eq!(all["items"][1]["closed"]["credential"], "murph");
+    }
+
+    /// RAL-234: the viewer's inbox keeps an item closed by anyone for [`TICKED_SHOWN_MS`], after
+    /// the open ones, and counts only the open ones; an older close is left out.
+    #[test]
+    fn the_viewer_shows_an_item_closed_lately_but_counts_only_open_ones() {
+        let item = |at: i64, note: &str, urgent: bool| {
+            record(
+                0,
+                at,
+                Kind::Declared,
+                json!({"change": "operator_item", "item": "action",
+                "urgent": urgent, "team": "ral", "note": note}),
+            )
+        };
+        let close = |at: i64, seq: u64| {
+            record(
+                0,
+                at,
+                Kind::Declared,
+                json!({"change": "close_item", "item": seq,
+                "note": "done"}),
+            )
+        };
+        let now = 20 * 60 * 1000;
+        let records = [
+            item(100, "closed long ago", true),
+            item(200, "closed lately", true),
+            item(300, "still open", false),
+            close(now - TICKED_SHOWN_MS - 1, 1),
+            close(now - 60_000, 2),
+        ];
+        let shown = shown(&inbox(&ledger(&records), true, now), now);
+        let rows: Vec<&str> = shown["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["note"].as_str().unwrap())
+            .collect();
+        assert_eq!(rows, ["still open", "closed lately"]);
+        assert_eq!(shown["open"], 1);
+        assert_eq!(shown["urgent"], 0, "a closed urgent item isn't counted");
+        assert_eq!(shown["items"][1]["closed"]["by"], "earnest-raccoon");
+        assert_eq!(shown["items"][1]["closed"]["at_ms"], now - 60_000);
+        assert_eq!(shown["ticked_shown_ms"], TICKED_SHOWN_MS);
     }
 
     fn by_rally(at_ms: i64, body: Value) -> Record {

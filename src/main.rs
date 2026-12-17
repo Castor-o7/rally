@@ -3946,6 +3946,43 @@ fn read_rallies(backend: &Backend) -> Value {
     }
 }
 
+/// How the viewer sees, cheaply, that the ledger may have changed (RAL-234), so it reads it again
+/// within seconds of a write rather than at its next poll: through the service, the inbox's
+/// `as_of`, a read of the service's kept state; on the host, [`Store::change_mark`], over one
+/// connection kept open, opened again after a failure.
+fn ledger_mark(location: Option<Location>, config: PathBuf) -> web::MarkReader {
+    let held: std::sync::Mutex<Option<Store>> = std::sync::Mutex::new(None);
+    Box::new(move || {
+        let mark = || -> Result<String, Box<dyn std::error::Error>> {
+            match &location {
+                Some(location) => {
+                    let mut held = held.lock().unwrap_or_else(|e| e.into_inner());
+                    if held.is_none() {
+                        *held = Some(Store::open_read_only(location)?);
+                    }
+                    let store = held.as_ref().expect("opened above");
+                    match store.change_mark() {
+                        Ok(mark) => Ok(mark.to_string()),
+                        Err(error) => {
+                            *held = None;
+                            Err(error.into())
+                        }
+                    }
+                }
+                None => {
+                    let Backend::Service(pairing) = Backend::choose(None, &config, false)? else {
+                        unreachable!("no location, so a pairing");
+                    };
+                    let inbox =
+                        reply_value(&client::request(&pairing, "GET", "/v1/inbox", None, &[])?)?;
+                    Ok(inbox["as_of"].to_string())
+                }
+            }
+        };
+        mark().map_err(|error| error.to_string())
+    })
+}
+
 /// Reads the ledger's stories, teams and check, from its database or through the service.
 fn ledger_reader(location: Option<Location>, config: PathBuf) -> LedgerReader {
     let read = move || -> Result<Value, Box<dyn std::error::Error>> {
@@ -3987,22 +4024,28 @@ fn ledger_reader(location: Option<Location>, config: PathBuf) -> LedgerReader {
             |ledger, page| views::track_records(ledger, None, page),
         )?;
         let rallies = read_rallies(&backend);
-        // The operator's inbox (RAL-146). An older service without the read says so.
+        // The operator's inbox (RAL-146), with what was closed in the last few minutes as ticked
+        // rows (RAL-234). An older service without the read says so.
+        let now = now_ms()?;
         let inbox = match &backend {
-            Backend::File(_) => {
-                let now = now_ms()?;
-                backend.read_value("/v1/inbox", None, &Page::default(), move |ledger, _| {
-                    Ok(rally::inbox::inbox(ledger, false, now))
-                })?
-            }
+            Backend::File(_) => rally::inbox::shown(
+                &backend.read_value(
+                    "/v1/inbox/all",
+                    None,
+                    &Page::default(),
+                    move |ledger, _| Ok(rally::inbox::inbox(ledger, true, now)),
+                )?,
+                now,
+            ),
             Backend::Service(pairing) => {
-                match client::request(pairing, "GET", "/v1/inbox", None, &[]) {
+                match client::request(pairing, "GET", "/v1/inbox/all", None, &[]) {
                     Ok(reply) if reply.status == 404 => {
                         json!({"available": false, "older_service": true,
                     "reason": "the service has no /v1/inbox (it's older than RAL-146)"})
                     }
-                    Ok(reply) => reply_value(&reply).unwrap_or_else(
+                    Ok(reply) => reply_value(&reply).map_or_else(
                         |error| json!({"available": false, "reason": error.to_string()}),
+                        |all| rally::inbox::shown(&all, now),
                     ),
                     Err(error) => json!({"available": false, "reason": error.to_string()}),
                 }
@@ -4090,8 +4133,29 @@ fn inbox_ticker(config: &Path) -> Option<web::Ticker> {
                 .to_string();
             post_record(&pairing, &request, &body_of(&request), None)
         };
-        tick().map_err(|error| error.to_string())
+        tick().or_else(|error| {
+            already_closed(&Backend::Service(pairing.clone()), item).ok_or(error.to_string())
+        })
     }))
+}
+
+/// When a tick from the viewer wasn't written (RAL-234): whether its item is closed now, by
+/// someone else or an earlier tick, read from the ledger rather than told from the refusal's words.
+/// A closed item is the tick's answer, `{"already_closed": <its close>}`, and nothing is written;
+/// otherwise the refusal stands. A read that fails leaves the refusal standing too.
+fn already_closed(backend: &Backend, item: u64) -> Option<Value> {
+    let now = now_ms().ok()?;
+    let all = backend
+        .read_value("/v1/inbox/all", None, &Page::default(), move |ledger, _| {
+            Ok(rally::inbox::inbox(ledger, true, now))
+        })
+        .ok()?;
+    let row = all["items"]
+        .as_array()?
+        .iter()
+        .find(|row| row["seq"] == item)?;
+    let closed = row.get("closed").filter(|closed| !closed.is_null())?;
+    Some(json!({"item": item, "already_closed": closed}))
 }
 
 /// How a viewer on the host ticks inbox items off (RAL-146), when it was given `--credential`:
@@ -4113,7 +4177,12 @@ fn host_ticker(location: Location, credential: String) -> web::Ticker {
             let record = Record::new(Kind::Declared, source, now_ms()?, body)?;
             Ok(json!({"recorded": store.append(&record)?}))
         };
-        tick().map_err(|error| error.to_string())
+        tick().or_else(|error| {
+            let closed = Store::open(&location)
+                .ok()
+                .and_then(|store| already_closed(&Backend::File(Box::new(store)), item));
+            closed.ok_or(error.to_string())
+        })
     })
 }
 
@@ -4378,6 +4447,7 @@ fn run_viewer(
     );
     std::io::Write::flush(&mut std::io::stdout())?;
     let reader = ledger_reader(location.clone(), config.clone());
+    let mark = ledger_mark(location.clone(), config.clone());
     let tick = match (&location, credential) {
         (None, _) => inbox_ticker(&config),
         (Some(location), Some(credential)) => Some(host_ticker(location.clone(), credential)),
@@ -4389,7 +4459,11 @@ fn run_viewer(
         listener,
         sign_in.clone(),
         projects,
-        web::LedgerAccess { read: reader, tick },
+        web::LedgerAccess {
+            read: reader,
+            tick,
+            mark: Some(mark),
+        },
         past,
         backup,
         reads,
