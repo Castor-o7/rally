@@ -59,6 +59,7 @@ ok "a failed run writes nothing and keeps the last good status"
 
 # Pruning: runs older than KEEP_DAYS go, but the newest KEEP_MIN always stay.
 for d in 20200101T000000Z 20200102T000000Z 20200103T000000Z 20200104T000000Z; do mkdir -p "$t/dest/$d"; done
+sleep 1.1  # a run's name is its second; test 1's run may share this one
 PGHOST="$src" PGUSER=tester DBS="alpha" DEST="$t/dest" KEEP_DAYS=14 KEEP_MIN=3 RALLY_BACKUP_CONFIG= "$here/db-backup.sh" >/dev/null
 left=$(ls "$t/dest" | grep -c '^20.*Z$')
 [ "$left" -eq 3 ] || fail "prune keeps 3 (has $left)"
