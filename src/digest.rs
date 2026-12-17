@@ -1159,6 +1159,44 @@ fn landed_note(story: &Value, merged: &str, landed: Landed) -> Option<String> {
     }
 }
 
+/// A submission's diff against the default branch, for its "Waiting for you" line (RAL-226): the
+/// totals, and any file that mostly deletes what the default branch added lately, loudly, since
+/// that's how a branch quietly reverting someone's merge looks (0xF W11).
+fn diff_words(diff: &serde_json::Map<String, Value>) -> String {
+    let files = diff["files"].as_array().map_or(&[][..], Vec::as_slice);
+    let count = files.len() as u64 + diff.get("more_files").and_then(Value::as_u64).unwrap_or(0);
+    let branch = clean(diff["branch"].as_str().unwrap_or("main"));
+    let mut words = format!(
+        "; against {branch} [declared]: {count} file{}, +{} -{}",
+        if count == 1 { "" } else { "s" },
+        diff["added"].as_u64().unwrap_or(0),
+        diff["deleted"].as_u64().unwrap_or(0),
+    );
+    let flagged: Vec<String> = files
+        .iter()
+        .filter_map(|f| {
+            let reverts = f["reverts"].as_array().filter(|r| !r.is_empty())?;
+            let commits: Vec<String> = reverts
+                .iter()
+                .filter_map(Value::as_str)
+                .map(clean)
+                .collect();
+            Some(format!(
+                "{} (from {})",
+                clean(f["path"].as_str().unwrap_or("?")),
+                commits.join(", ")
+            ))
+        })
+        .collect();
+    if !flagged.is_empty() {
+        words.push_str(&format!(
+            "; REVERTS? mostly deletes what {branch} added lately: {}",
+            flagged.join("; ")
+        ));
+    }
+    words
+}
+
 /// The digest for `watchman`, covering records after `from` up to `to`. `recs` are those records;
 /// `reads` are the current waiting and handover lists.
 pub fn render(
@@ -1207,6 +1245,9 @@ pub fn render(
                         "; Rally's check [observed]: {}",
                         check_words(&w["evidence_check"]["outcome"])
                     ));
+                }
+                if let Some(diff) = w["diff"]["diff"].as_object() {
+                    line.push_str(&diff_words(diff));
                 }
                 let reads = w["requested_reads"].as_array().map_or(0, Vec::len);
                 if reads > 0 {
@@ -2557,6 +2598,26 @@ mod tests {
             }
         }
         assert_eq!(sent_at, Some(600_000));
+    }
+
+    /// RAL-226: a waiting submission's diff, and loudly any file that mostly deletes what main
+    /// added lately.
+    #[test]
+    fn a_waiting_line_gives_the_diff_and_flags_a_revert() {
+        let diff = json!({"branch": "main", "base": "a".repeat(40), "added": 4, "deleted": 30,
+            "files": [{"path": "src/app.rs", "added": 0, "deleted": 30, "reverts": ["abc1234"]},
+                      {"path": "src/new.rs", "added": 4, "deleted": 0}], "more_files": 2});
+        assert_eq!(
+            diff_words(diff.as_object().unwrap()),
+            "; against main [declared]: 4 files, +4 -30; REVERTS? mostly deletes what main \
+             added lately: src/app.rs (from abc1234)"
+        );
+        let plain = json!({"branch": "main", "base": "a".repeat(40), "added": 1, "deleted": 0,
+            "files": [{"path": "a", "added": 1, "deleted": 0}]});
+        assert_eq!(
+            diff_words(plain.as_object().unwrap()),
+            "; against main [declared]: 1 file, +1 -0"
+        );
     }
 
     #[test]

@@ -43,8 +43,13 @@ fn quiet_gh() -> &'static std::path::Path {
 }
 
 fn rally(db: &Ledger, name: &str, args: &[&str]) -> Output {
+    rally_command(db, name, args).output().unwrap()
+}
+
+fn rally_command(db: &Ledger, name: &str, args: &[&str]) -> Command {
     let path = std::env::var("PATH").unwrap_or_default();
-    Command::new(env!("CARGO_BIN_EXE_rally"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_rally"));
+    command
         .env("PATH", format!("{}:{path}", quiet_gh().display()))
         .arg("--db")
         .arg(&db.db.url)
@@ -60,9 +65,8 @@ fn rally(db: &Ledger, name: &str, args: &[&str]) -> Output {
         .env_remove("RALLY_HARNESS")
         .env_remove("RALLY_PROJECTS")
         // This machine's shims aren't read: a test that wants a roster says so (RAL-120).
-        .env("RALLY_ROSTER_FROM", "rally-test-has-no-shim")
-        .output()
-        .unwrap()
+        .env("RALLY_ROSTER_FROM", "rally-test-has-no-shim");
+    command
 }
 
 fn ok(db: &Ledger, name: &str, args: &[&str]) -> Value {
@@ -2463,4 +2467,97 @@ fn a_merge_is_recorded_only_for_a_commit_on_the_default_branch() {
     assert_eq!(merges.len(), 2, "the refused ones left nothing: {shown}");
     assert!(merges[0]["change"].get("unconfirmed").is_none());
     assert_eq!(merges[1]["change"]["unconfirmed"], true);
+}
+
+/// RAL-226: `rally submit` in a checkout of the story's repository reads the evidence commit's
+/// diff against main and warns when it mostly deletes what main added lately, as a branch squashed
+/// onto a newer main by a soft reset does.
+#[test]
+fn submit_warns_when_the_evidence_reverts_mains_recent_merge() {
+    let db = Ledger::new();
+    let bare = db.dir.path().join("bare.git");
+    let repo = db.dir.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    git(
+        db.dir.path(),
+        &["init", "-q", "--bare", "-b", "main", bare.to_str().unwrap()],
+    );
+    git(&repo, &["init", "-q", "-b", "main"]);
+    git(
+        &repo,
+        &[
+            "config",
+            &format!("url.{}.insteadOf", bare.display()),
+            "https://github.com/Castor-o7/rally",
+        ],
+    );
+    git(
+        &repo,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/Castor-o7/rally",
+        ],
+    );
+    std::fs::write(repo.join("app.rs"), "fn start() {}\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "start"]);
+    git(&repo, &["push", "-q", "origin", "main"]);
+    git(&repo, &["remote", "set-head", "origin", "main"]);
+    let start = git(&repo, &["rev-parse", "HEAD"]);
+    std::fs::write(
+        repo.join("app.rs"),
+        "fn start() {}\nfn theirs_one() {}\nfn theirs_two() {}\n",
+    )
+    .unwrap();
+    git(&repo, &["commit", "-q", "-am", "their work"]);
+    git(&repo, &["push", "-q", "origin", "main"]);
+    git(&repo, &["checkout", "-q", "-b", "ours", &start]);
+    std::fs::write(repo.join("ours.rs"), "fn ours() {}\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "ours"]);
+    git(&repo, &["reset", "-q", "--soft", "origin/main"]);
+    git(&repo, &["commit", "-q", "-m", "ours, squashed"]);
+    let commit = git(&repo, &["rev-parse", "HEAD"]);
+
+    ok(&db, "rally", &["ready", "RAL-3"]);
+    ok(&db, "rally", &["claim", "RAL-3", "--team", "rally"]);
+    let evidence = format!("Castor-o7/rally@{commit}");
+    let out = rally_command(
+        &db,
+        "rally",
+        &[
+            "submit",
+            "RAL-3",
+            "--team",
+            "rally",
+            "--evidence",
+            &evidence,
+        ],
+    )
+    .current_dir(&repo)
+    .output()
+    .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let said: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let diff = &said["diff"];
+    assert_eq!(
+        (
+            diff["files"].as_u64(),
+            diff["added"].as_u64(),
+            diff["deleted"].as_u64()
+        ),
+        (Some(2), Some(1), Some(2)),
+        "{said}"
+    );
+    let warning = diff["warning"].as_str().unwrap_or_default();
+    assert!(
+        warning.contains("app.rs") && warning.contains("reverting someone's merge"),
+        "{said}"
+    );
 }
