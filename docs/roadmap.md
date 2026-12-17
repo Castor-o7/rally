@@ -1676,3 +1676,10 @@ principles named were durable, accurate and reactive. Found in rally 0x7 by plus
   only then does it print the one root line, which installs a root-owned copy, checks that copy's sha256, keeps
   `rally.prev` and restarts, plus a rollback line; `finish` checks the live service runs the prepared binary,
   answers and checks, then installs the client; `docs/murph-deploy.md` describes it.
+- [ ] **RAL-220: rally merge records only a commit on the default branch.** From the 0xF audit (triage item 7;
+  watchman W1, jade-blenny J3) and a third live case on 2026-12-16 (issues log 1.32: a merge recorded while
+  GitHub refused the merge). Done when: `rally merge` asks, before writing, whether the commit is reachable from
+  the repository's default branch, first in the local checkout when its origin is the story's repository (a
+  fetch, then `git merge-base --is-ancestor`), then through GitHub's compare API; refuses a commit either says
+  isn't on it, and one neither can confirm, naming `--unconfirmed`, which records it without checking and is
+  kept in the record; with unit tests over a real checkout and a CLI test through a stand-in `gh`.
