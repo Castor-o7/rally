@@ -10,7 +10,7 @@ use rally::client::{Reply, request};
 use rally::scratch_pg::{self, Cluster, Database};
 use serde_json::{Value, json};
 
-const ROUTES: [(&str, &str); 15] = [
+const ROUTES: [(&str, &str); 16] = [
     ("POST", "/v1/records"),
     ("GET", "/v1/stories"),
     ("GET", "/v1/stories/RAL-13"),
@@ -26,6 +26,7 @@ const ROUTES: [(&str, &str); 15] = [
     ("GET", "/v1/teams/rally/record"),
     ("GET", "/v1/corrections?since=1"),
     ("GET", "/v1/rallies"),
+    ("POST", "/v1/rally/broadcast"),
 ];
 
 struct Service<'a> {
@@ -735,6 +736,56 @@ fn without_rally_openers_anyone_may_open_a_rally_and_is_told_to_set_it() {
     // Other writes carry no such warning.
     let other: Value = serde_json::from_str(&ready(&a1).body).unwrap();
     assert!(other.get("warning").is_none(), "{other}");
+}
+
+/// RAL-233: a broadcast is for those who may open a rally, through a service started with
+/// --rally-rooms, to an open rally's room; it says why when Marshal can't be reached, and records
+/// nothing. These services' Marshal is an address nothing listens on.
+#[test]
+fn a_broadcast_is_for_openers_through_a_service_keeping_the_rally_s_room() {
+    let broadcast = |pairing: &Pairing, body: &str| {
+        let reply = call(pairing, "POST", "/v1/rally/broadcast", Some(body));
+        (reply.status, reply.body)
+    };
+    let hello = r#"{"text": "all teams: stand down at 18:00"}"#;
+    {
+        let plain = start();
+        let a1 = plain.add("a1", false);
+        let (status, body) = broadcast(&a1, hello);
+        assert_eq!(status, 409, "{body}");
+        assert!(body.contains("--rally-rooms"), "{body}");
+    }
+    let mut limits = GENEROUS.to_vec();
+    limits.extend(["--rally-openers", "watchman", "--rally-rooms"]);
+    let service = start_with(&limits);
+    let a1 = service.add("a1", false);
+    let watchman = service.add("watchman", false);
+    let reader = service.add("reader", true);
+    // Refused before any Marshal call: Marshal here is an address nothing listens on, so a call
+    // made first would have answered 502.
+    let (status, body) = broadcast(&a1, hello);
+    assert_eq!(status, 403, "{body}");
+    assert!(body.contains("only the operator or the watchman"), "{body}");
+    assert_eq!(broadcast(&reader, hello).0, 403);
+    assert_eq!(broadcast(&watchman, r#"{"text": "  "}"#).0, 422);
+    assert_eq!(broadcast(&watchman, "not json").0, 422);
+    let long = json!({"text": "x".repeat(4001)}).to_string();
+    assert_eq!(broadcast(&watchman, &long).0, 422);
+    let (status, body) = broadcast(&watchman, hello);
+    assert_eq!(status, 409, "{body}");
+    assert!(body.contains("no rally is open"), "{body}");
+    let open = json!({"change": "open_rally", "name": "Friday", "projects": ["RAL"],
+                      "teams": ["amber-fox"]});
+    assert_eq!(write(&watchman, "w", "declared", open).status, 200);
+    let before: Value = serde_json::from_str(&call(&a1, "GET", "/v1/stories", None).body).unwrap();
+    let (status, body) = broadcast(&watchman, hello);
+    assert_eq!(status, 502, "{body}");
+    assert!(body.contains("couldn't be reached"), "{body}");
+    let after: Value = serde_json::from_str(&call(&a1, "GET", "/v1/stories", None).body).unwrap();
+    assert_eq!(
+        before["as_of"], after["as_of"],
+        "a broadcast records nothing"
+    );
 }
 
 /// RAL-77: with --rally-openers set, only a listed credential opens or closes a rally.

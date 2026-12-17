@@ -150,6 +150,7 @@ pub const ROUTE_STORIES: &[(&str, Option<&str>)] = &[
     ("/v1/standings", Some("RAL-136")),
     ("/v1/inbox", Some("RAL-146")),
     ("/v1/inbox/all", Some("RAL-146")),
+    ("/v1/rally/broadcast", Some("RAL-233")),
 ];
 
 /// The story that added the route `path` asks for, its query left aside (RAL-156).

@@ -717,6 +717,13 @@ enum Command {
         #[command(subcommand)]
         action: Option<InboxAction>,
     },
+    /// Send a message to every team in the open rally, through its room on Marshal, which wakes
+    /// them (RAL-233). Only those who may open a rally may, and only through a service started
+    /// with --rally-rooms.
+    Broadcast {
+        /// What to say, up to 4000 characters.
+        text: String,
+    },
     /// List the rallies, newest first, and the one that's open (RAL-76).
     Rallies {
         /// Show them as they stood after this record.
@@ -4860,6 +4867,25 @@ fn run(cli: Cli) -> Result<String, Box<dyn std::error::Error>> {
             return backend.read(&path, as_of, &page, |ledger, page| {
                 views::track_records(ledger, team.as_deref(), page)
             });
+        }
+        Command::Broadcast { text } => {
+            let backend = Backend::choose(location.as_ref(), &config_path(cli.config)?, false)?;
+            let Backend::Service(pairing) = backend else {
+                return Err(
+                    "rally broadcast goes through the service, which keeps the rally's \
+                            room: pair with it rather than use --db"
+                        .into(),
+                );
+            };
+            let request = json!({"text": text}).to_string();
+            return Ok(reply_value(&client::request(
+                &pairing,
+                "POST",
+                "/v1/rally/broadcast",
+                Some(&request),
+                &[],
+            )?)?
+            .to_string());
         }
         Command::Rallies { as_of } => {
             let backend = Backend::choose(location.as_ref(), &config_path(cli.config)?, false)?;

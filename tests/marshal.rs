@@ -341,3 +341,138 @@ fn rally_sends_as_its_own_service_session_and_leaves_no_row() {
         "Rally's service session was left behind"
     );
 }
+
+/// The members the daemon at `address` holds for `room`, by session id, read as a Myko client.
+fn room_members(address: &str, room: &str) -> Vec<String> {
+    use myko::prelude::Gettable as _;
+    marshal_entities::link();
+    let client = myko::client::MykoClient::new_with_auto_reconnect(false);
+    let watch = client.watch_query_state::<marshal_entities::GetAllRoomMembers>(
+        marshal_entities::GetAllRoomMembers {},
+    );
+    client.set_address(Some(address.to_owned()));
+    let until = Instant::now() + Duration::from_secs(10);
+    let members = loop {
+        if watch.ready().get() {
+            break watch.items().get();
+        }
+        assert!(Instant::now() < until, "no room members from the daemon");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    client.close();
+    let mut ids: Vec<String> = members
+        .iter()
+        .filter(|m| m.room_id.0.as_ref() == room)
+        .map(|m| m.session_id.0.to_string())
+        .collect();
+    ids.sort();
+    ids
+}
+
+/// RAL-233 against MAR-110: Rally's keeper puts a rally's live team in `rally:<seq>` and nobody
+/// else, a second pass changes nothing, a broadcast reaches the team, and the close removes the
+/// room. Rally's own session is gone after each, and the daemon refuses a room that isn't a
+/// rally's. (Waking the member is MAR-108's, tested once both are on Marshal's main.)
+#[test]
+#[ignore = "needs Marshal's marshal-daemon and marshal-shim with MAR-110"]
+fn the_rally_s_room_holds_its_live_team_and_is_closed_at_close() {
+    use rally::rally_room::{Keeper, Rooms as _};
+    let (_daemon, address) = daemon();
+    let limit = Duration::from_secs(10);
+    let config = tempfile::tempdir().expect("a config dir");
+    let cwd = tempfile::tempdir().expect("a session dir");
+    let _shim = shim(&address, config.path(), cwd.path());
+    let until = Instant::now() + Duration::from_secs(20);
+    let team = loop {
+        let roster = rally::marshal::roster_at(&address, limit).expect("a roster");
+        if let Some(row) = sessions(&roster).into_iter().next() {
+            break row;
+        }
+        assert!(
+            Instant::now() < until,
+            "the shim's session never reached the roster"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    let nickname = team["nickname"].as_str().expect("a nickname").to_owned();
+    let id = team["session_id"].as_str().expect("an id").to_owned();
+    assert_eq!(id, TEST_SESSION_ID, "the shim took the runner's identity");
+    let rooms = rally::marshal::DaemonRooms {
+        address: address.clone(),
+        id: "rally-rooms@test".into(),
+        cwd: "/state".into(),
+        limit,
+    };
+    let no_service_row = || {
+        let roster = rally::marshal::roster_at(&address, limit).expect("a roster");
+        assert_eq!(
+            roster["service_sessions"], 0,
+            "Rally's session was left behind: {roster}"
+        );
+    };
+
+    let mut keeper = Keeper::default();
+    let open = json!({"seq": 40, "name": "e2e", "teams": [nickname, "absent-team"]});
+    let said = keeper.pass(&rooms, Some(&open), None, 0);
+    println!("open: {said}");
+    assert!(said.get("error").is_none(), "{said}");
+    assert_eq!(said["did"][0]["set"], "rally:40", "{said}");
+    assert_eq!(said["did"][0]["answer"]["created"], true, "{said}");
+    assert_eq!(said["did"][0]["answer"]["added"], json!([id]), "{said}");
+    assert!(
+        said["wanted"]["left_out"]["absent-team"].is_string(),
+        "{said}"
+    );
+    assert_eq!(
+        room_members(&address, "rally:40"),
+        std::slice::from_ref(&id)
+    );
+    no_service_row();
+
+    // Set again as is: the daemon changes nothing.
+    let same = rooms
+        .set_members("rally:40", "rally e2e", &[id.clone()].into())
+        .expect("set again");
+    println!("again: {same}");
+    assert_eq!(same["created"], false);
+    assert_eq!(same["added"], json!([]));
+    assert_eq!(same["removed"], json!([]));
+
+    let sent = rooms
+        .broadcast("rally:40", "<rally_broadcast>RAL-233 e2e</rally_broadcast>")
+        .expect("a broadcast");
+    println!("broadcast: {sent}");
+    assert_eq!(sent["recipients"], 1, "{sent}");
+    no_service_row();
+
+    let closed = keeper.pass(&rooms, None, Some(40), 1000);
+    println!("close: {closed}");
+    assert_eq!(closed["did"][0]["closed"], "rally:40", "{closed}");
+    assert_eq!(closed["did"][0]["was_there"], true, "{closed}");
+    assert!(room_members(&address, "rally:40").is_empty());
+    assert_eq!(
+        rooms.close("rally:40"),
+        Ok(false),
+        "a second close finds nothing"
+    );
+    no_service_row();
+
+    // Neither side lets Rally touch another room: Rally refuses before calling, and the daemon
+    // refuses when Rally's check is skipped.
+    let refused = rooms.set_members("design", "design", &[id.clone()].into());
+    println!("not a rally room, by Rally: {refused:?}");
+    assert!(
+        matches!(refused, Err(ref why) if why.contains("only touches its own rooms")),
+        "{refused:?}"
+    );
+    for room in ["design", "everyone", "RALLY-40"] {
+        let refused = rooms.set_members_unchecked(room, room, &[id.clone()].into());
+        println!("not a rally room, by the daemon: {refused:?}");
+        assert!(
+            matches!(refused, Err(ref why) if why.contains("isn't a Rally room")),
+            "{refused:?}"
+        );
+    }
+    assert!(room_members(&address, "design").is_empty());
+    no_service_row();
+}
