@@ -86,7 +86,7 @@ pub fn commits(repo: &Path, range: &str) -> Result<Vec<Commit>, String> {
 /// `git merge-base --is-ancestor`, with the same guards as [`commits`]. An error, such as a commit
 /// the checkout doesn't have, counts as no (RAL-79).
 pub fn is_ancestor(repo: &Path, a: &str, b: &str) -> bool {
-    let full = |c: &str| matches!(c.len(), 40 | 64) && c.bytes().all(|x| x.is_ascii_hexdigit());
+    let full = crate::ledger::is_full_commit;
     if !full(a) || !full(b) {
         return false;
     }

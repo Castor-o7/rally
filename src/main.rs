@@ -1412,7 +1412,7 @@ fn wait_green(
     if !rally::evidence::valid_repo(repo) {
         return Err(format!("{repo:?} isn't owner/repo"));
     }
-    let full = |sha: &str| sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit());
+    let full = rally::ledger::is_full_commit;
     if head.is_some_and(|sha| !full(sha)) {
         return Err("--head takes a full commit".into());
     }
@@ -4706,7 +4706,7 @@ fn run(cli: Cli) -> Result<String, Box<dyn std::error::Error>> {
             part,
             verified,
         } => {
-            if head.len() != 40 || !head.bytes().all(|b| b.is_ascii_hexdigit()) {
+            if !rally::ledger::is_full_commit(&head) {
                 return Err("--head takes a full commit".into());
             }
             let backend = Backend::choose(location.as_ref(), &config_path(cli.config)?, false)?;

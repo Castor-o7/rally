@@ -1723,3 +1723,9 @@ principles named were durable, accurate and reactive. Found in rally 0x7 by plus
   gives the key; a field a newer build added to a record or its source is noted as newer (read-only), not
   corrupt, extending RAL-213; docs say the key is a retry guard, not authentication, and when to turn the flag
   on; with record, ledger, service and CLI tests, including a retry after a restart.
+
+- [ ] **RAL-230: A refusal's status says input, permission or state, and one full-hash rule.** From the 0xF
+  triage (item 18: J9, J10). Every refusal was a 409, which reads as a race, and seven modules checked a full commit
+  three different ways. Done when: the service answers 422 for malformed input, 403 for a writer who may not make
+  the change, and 409 for state, by `LedgerError::status`, documented in docs/service.md; and every module that
+  takes a full commit uses `ledger::is_full_commit` (40 or 64 hex digits); with unit and service tests.

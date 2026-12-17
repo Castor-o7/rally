@@ -818,7 +818,7 @@ async fn write_record(
             Ok(Some(false)) => {}
             Ok(Some(true)) => {
                 return failure(
-                    StatusCode::CONFLICT,
+                    StatusCode::FORBIDDEN,
                     format!("{credential} is read-only, so the watchman couldn't verify with it"),
                 );
             }
@@ -922,7 +922,11 @@ async fn write_record(
             }
             Json(answer).into_response()
         }
-        Err(StoreError::Refused(error)) => failure(StatusCode::CONFLICT, error.to_string()),
+        // 0xF triage J9: 422 for malformed input, 403 for a writer who may not, 409 for state.
+        Err(StoreError::Refused(error)) => failure(
+            StatusCode::from_u16(error.status()).unwrap_or(StatusCode::CONFLICT),
+            error.to_string(),
+        ),
         Err(error @ StoreError::Database(_)) => {
             eprintln!("rally: {error}");
             failure(

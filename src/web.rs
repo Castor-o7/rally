@@ -1211,7 +1211,7 @@ pub fn branch_tip(repo: &str, branch: &str) -> Result<String, String> {
         ".sha",
     ])?;
     let sha = out.trim().to_owned();
-    if sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if crate::ledger::is_full_commit(&sha) {
         Ok(sha)
     } else {
         Err("gh returned something that isn't a commit".into())
@@ -1272,7 +1272,7 @@ pub fn first_parent(repo: &str, commit: &str) -> Result<Option<String>, String> 
     if sha.is_empty() {
         return Ok(None);
     }
-    if sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if crate::ledger::is_full_commit(sha) {
         Ok(Some(sha.to_owned()))
     } else {
         Err("gh returned a parent that isn't a commit".into())
@@ -1294,7 +1294,7 @@ pub fn pr_head_and_base(repo: &str, pr: u64) -> Result<(String, String), String>
         .map_err(|_| "gh returned a pull request that can't be read")?;
     let head = value["headRefOid"].as_str().unwrap_or_default();
     let base = value["baseRefName"].as_str().unwrap_or_default();
-    if head.len() != 40 || !head.bytes().all(|b| b.is_ascii_hexdigit()) || base.is_empty() {
+    if !crate::ledger::is_full_commit(head) || base.is_empty() {
         return Err(format!("gh gave no head or base for pull request {pr}"));
     }
     Ok((head.to_owned(), base.to_owned()))

@@ -83,6 +83,21 @@ the records); 3 when a record is refused under its rules, naming it; and 1 for a
 empty backup, a head other than `--expect`, or a bad `--expect`. The deploy waits on anything but 0. A restore
 into a scratch database and `rally check` with the new binary, as below, is the fuller check after it.
 
+### What a refusal's status says (0xF triage J9)
+
+A write the ledger refuses comes back with a status that says why, and the reason in `error`:
+
+- **422:** the record is malformed whatever the ledger holds. For example, a story ID that isn't one, an empty or
+  over-long field, a control or invisible character, something that looks like a secret, a commit that isn't a
+  full hash, or a bad request key.
+- **403:** this writer may not make this change. For example, the wrong team or kind, verifying your own story, a
+  read by its author, a name recording for another team without `--on-behalf`, or a read-only credential bound in
+  a designation.
+- **409:** the ledger's state refuses it now. For example, a story not in the state the change needs, a rally
+  already open or none open, an unknown target, or a request key reused with a different body.
+
+None is retried: only 408, 429 and 5xx are (RAL-86). Before this, every refusal was a 409.
+
 ### Idempotency keys (RAL-224)
 
 A write cut off after it was sent has an unknown outcome (RAL-223): it may have been recorded. With
@@ -135,7 +150,7 @@ A backfill (RAL-30) applies the entry inside it, so a backfilled one of these is
 ### A team records for itself (RAL-215)
 
 The service refuses a `claim`, `release`, `submit` (and amend), `shelve` or `team_state` whose declared name
-isn't its `team`, with a 409 naming `--on-behalf`. It takes one when the open rally confirms the name as a
+isn't its `team`, with a 403 naming `--on-behalf`. It takes one when the open rally confirms the name as a
 restart of the team's session (`rally rally-session add <new> --succeeds <old>`, through any chain of restarts),
 or when the record says `"on_behalf": true` (`rally --on-behalf ...`), which the history keeps. A backfill is
 checked as whoever entered it. Names are declared, so this catches mistakes, not a session set on passing as
