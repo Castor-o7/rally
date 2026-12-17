@@ -78,6 +78,15 @@ bound to a credential, can still open or close a rally for everyone, since a ral
 
 A backfill (RAL-30) applies the entry inside it, so a backfilled one of these is held to the same rule.
 
+### A team records for itself (RAL-215)
+
+The service refuses a `claim`, `release`, `submit` (and amend), `shelve` or `team_state` whose declared name
+isn't its `team`, with a 409 naming `--on-behalf`. It takes one when the open rally confirms the name as a
+restart of the team's session (`rally rally-session add <new> --succeeds <old>`, through any chain of restarts),
+or when the record says `"on_behalf": true` (`rally --on-behalf ...`), which the history keeps. A backfill is
+checked as whoever entered it. Names are declared, so this catches mistakes, not a session set on passing as
+another (docs/trust.md); `--db` writes on the host aren't checked, as for `--rally-openers`.
+
 Rolling back past RAL-77 drops the check, so any credential can open a rally again; nothing it records needs a
 newer binary to read.
 

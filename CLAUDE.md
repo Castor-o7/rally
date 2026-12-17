@@ -27,7 +27,9 @@ Where you use Rally:
 - **Number a new story** with `rally new-story <PREFIX> --title "..."`, which takes the next free
   number, so two teams never write the same ID.
 - **Claim** a ready story: `rally claim <STORY> --team <team>`. Give it up with
-  `rally release <STORY> --team <team>`.
+  `rally release <STORY> --team <team>`. Your team is the name you declare: the service refuses a claim,
+  release, submit, amend, shelve or team state for another team (RAL-215), unless your session is a confirmed
+  restart of that team's in the open rally, or you add `--on-behalf`, which the record keeps.
 - **Wait for the checks** on a pushed pull request with `rally wait-green <PR> --repo <owner/repo>`: it exits 0
   once every check is green at the head, 1 on a red, 3 if the head moved; run it in the background and
   submit when it says green.
