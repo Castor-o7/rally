@@ -52,6 +52,7 @@ fn an_append_keeps_no_more_than_the_store_and_the_kept_state() {
         let source = Source {
             credential: "a1".into(),
             declared_name: Some("x".into()),
+            request: None,
         };
         let body = json!({
             "change": "team_state", "team": format!("t{}", i % 5), "status": "blocked", "note": note

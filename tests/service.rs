@@ -4643,3 +4643,83 @@ fn an_undelivered_digest_tells_the_operator_once_through_the_service() {
     assert_eq!(sent["alarm"]["closed"], seq, "{sent}");
     assert!(raised_items().is_empty());
 }
+
+/// RAL-224: with `--request-keys`, a write keeps its idempotency key, a retry with the same key is
+/// answered with the first record and writes nothing, after a restart too, and the same key for a
+/// different write is refused. Without it, the header changes nothing, as before.
+#[test]
+fn a_retry_with_the_same_idempotency_key_records_once() {
+    let mut limits = GENEROUS.to_vec();
+    limits.push("--request-keys");
+    let mut service = start_with(&limits);
+    let mut a1 = service.add("a1", false);
+    let key = "0123456789abcdef0123456789abcdef";
+    let keyed = |pairing: &Pairing, key: &str, note: &str| {
+        let text = json!({"kind": "declared", "declared_name": "rally",
+                          "body": {"change": "team_state", "team": "rally", "status": "working",
+                                   "note": note}})
+        .to_string();
+        request(
+            pairing,
+            "POST",
+            "/v1/records",
+            Some(&text),
+            &[("Idempotency-Key", key)],
+        )
+        .unwrap()
+    };
+    let whoami: Value = serde_json::from_str(&call(&a1, "GET", "/v1/whoami", None).body).unwrap();
+    assert_eq!(whoami["request_keys"], true, "{whoami}");
+
+    let first = keyed(&a1, key, "one");
+    assert_eq!(first.status, 200, "{}", first.body);
+    let first: Value = serde_json::from_str(&first.body).unwrap();
+    let seq = first["recorded"].as_u64().unwrap();
+    assert!(first.get("repeat").is_none(), "{first}");
+    let shown: Value =
+        serde_json::from_str(&call(&a1, "GET", "/v1/teams/rally", None).body).unwrap();
+    assert!(shown.to_string().contains(key), "the key is kept: {shown}");
+
+    let again = keyed(&a1, key, "one");
+    assert_eq!(again.status, 200, "{}", again.body);
+    let again: Value = serde_json::from_str(&again.body).unwrap();
+    assert_eq!(
+        (again["recorded"].as_u64(), again["repeat"].as_bool()),
+        (Some(seq), Some(true))
+    );
+
+    let other = keyed(&a1, key, "two");
+    assert_eq!(other.status, 409, "{}", other.body);
+    assert!(
+        other.body.contains("already used for a different record"),
+        "{}",
+        other.body
+    );
+    let bad = keyed(&a1, "short", "three");
+    assert_eq!(bad.status, 400, "{}", bad.body);
+
+    // After a restart the service replays the ledger, and knows the key still.
+    service.restart("-TERM");
+    a1.address = service.address.clone();
+    let after: Value = serde_json::from_str(&keyed(&a1, key, "one").body).unwrap();
+    assert_eq!(
+        (after["recorded"].as_u64(), after["repeat"].as_bool()),
+        (Some(seq), Some(true))
+    );
+    let check: Value = serde_json::from_str(&call(&a1, "GET", "/v1/check", None).body).unwrap();
+    assert_eq!(
+        check["head"]["seq"], seq,
+        "nothing more was written: {check}"
+    );
+
+    // Without the flag the header is ignored: each write is its own record, and none keeps a key.
+    let plain = start();
+    let b1 = plain.add("b1", false);
+    let whoami: Value = serde_json::from_str(&call(&b1, "GET", "/v1/whoami", None).body).unwrap();
+    assert_eq!(whoami["request_keys"], false);
+    let one: Value = serde_json::from_str(&keyed(&b1, key, "one").body).unwrap();
+    let two: Value = serde_json::from_str(&keyed(&b1, key, "one").body).unwrap();
+    assert_ne!(one["recorded"], two["recorded"], "{one} {two}");
+    let shown = call(&b1, "GET", "/v1/teams/rally", None).body;
+    assert!(!shown.contains(key), "{shown}");
+}

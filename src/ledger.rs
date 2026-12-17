@@ -1284,6 +1284,12 @@ pub enum LedgerError {
     /// A new record uses `operator` as its own team's name, which is kept for waiting on the
     /// operator, so no team can look like the operator (RAL-56).
     ReservedTeam,
+    /// A new record's idempotency key was used within the window for a different record (RAL-224).
+    RequestKeyReused {
+        seq: u64,
+    },
+    /// A new record's idempotency key isn't 16 to 64 letters, digits, `-` or `_` (RAL-224).
+    InvalidRequestKey,
     /// A new claim, release, submit, shelve or team state whose declared name isn't its team, nor
     /// a confirmed restart of it, and that doesn't say it's on behalf of the team (RAL-215).
     NotOwnTeam {
@@ -1496,6 +1502,14 @@ impl fmt::Display for LedgerError {
                 "a session succeeds another session, and only when it's added"
             ),
             Self::InvalidShelf(seq, why) => write!(f, "can't shelve on record {seq}: {why}"),
+            Self::RequestKeyReused { seq } => write!(
+                f,
+                "this request's idempotency key was already used for a different record, {seq}: \
+                 a key is for retrying one write, so send a new write with a new key"
+            ),
+            Self::InvalidRequestKey => {
+                write!(f, "an idempotency key is 16 to 64 letters, digits, - or _")
+            }
             Self::ReservedTeam => write!(
                 f,
                 "\"{OPERATOR}\" is kept for waiting on the operator, so no team can use it as its name"
@@ -1664,6 +1678,35 @@ pub struct Ledger {
     /// (RAL-213). While there are any, reads are a best effort and every write is refused.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     newer: Vec<Newer>,
+    /// Writes that carried an idempotency key in the last [`REQUEST_WINDOW_MS`] (RAL-224), by
+    /// credential and key, so a retry of one is answered with its record, after a restart too.
+    #[serde(skip)]
+    requests: BTreeMap<(String, String), Requested>,
+}
+
+/// How long an idempotency key is remembered (RAL-224): a retry after this is a new write.
+pub const REQUEST_WINDOW_MS: i64 = 24 * 60 * 60 * 1000;
+
+/// One keyed write (RAL-224): its record, its time, and what it wrote, to tell a retry from a
+/// different write under the same key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Requested {
+    seq: u64,
+    at_ms: i64,
+    wrote: String,
+}
+
+/// What a keyed write wrote, to compare a retry with: its kind, declared name and body.
+fn wrote(record: &Record) -> String {
+    serde_json::json!([record.kind(), record.source().declared_name, record.body()]).to_string()
+}
+
+/// Whether `key` is an idempotency key's form (RAL-224): 16 to 64 letters, digits, `-` or `_`.
+pub fn is_request_key(key: &str) -> bool {
+    (16..=64).contains(&key.len())
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 /// A record a build skipped on replay because the ledger is newer than it (RAL-213): a change
@@ -2342,6 +2385,18 @@ impl Ledger {
             change => (change, record.source().declared_name.as_deref()),
         };
         check_text(record, &parsed, change)?;
+        // RAL-224: a key is well formed, and a retry never becomes a second record. The service
+        // answers a repeat before this, so reaching it means a different write under the key.
+        if let Some(key) = &record.source().request {
+            if !is_request_key(key) {
+                return Err(LedgerError::InvalidRequestKey);
+            }
+            if let Some(repeat) = self.repeat_of(record) {
+                return Err(repeat
+                    .err()
+                    .unwrap_or(LedgerError::RequestKeyReused { seq: 0 }));
+            }
+        }
         if let Change::NewStory { story, .. } = change
             && let Some((prefix, number)) = story.split_once('-')
             && let Ok(number) = number.parse::<u64>()
@@ -2532,7 +2587,41 @@ impl Ledger {
         self.apply_record(seq, record)?;
         self.last_at_ms = record.at_ms();
         self.note_rally_member(seq, record);
+        self.note_request(seq, record);
         Ok(())
+    }
+
+    /// RAL-224: remember a keyed write for [`REQUEST_WINDOW_MS`], and forget those older than that.
+    fn note_request(&mut self, seq: u64, record: &Record) {
+        let now = record.at_ms();
+        self.requests
+            .retain(|_, seen| seen.at_ms > now - REQUEST_WINDOW_MS);
+        if let Some(key) = &record.source().request {
+            self.requests.insert(
+                (record.source().credential.clone(), key.clone()),
+                Requested {
+                    seq,
+                    at_ms: now,
+                    wrote: wrote(record),
+                },
+            );
+        }
+    }
+
+    /// RAL-224: whether `record` repeats a keyed write the ledger holds from the last
+    /// [`REQUEST_WINDOW_MS`]: `Ok` with that write's record number when it wrote the same, an
+    /// error when the key was used for something else. `None` for a new key, or no key.
+    pub fn repeat_of(&self, record: &Record) -> Option<Result<u64, LedgerError>> {
+        let key = record.source().request.as_ref()?;
+        let seen = self
+            .requests
+            .get(&(record.source().credential.clone(), key.clone()))
+            .filter(|seen| seen.at_ms > record.at_ms() - REQUEST_WINDOW_MS)?;
+        Some(if seen.wrote == wrote(record) {
+            Ok(seen.seq)
+        } else {
+            Err(LedgerError::RequestKeyReused { seq: seen.seq })
+        })
     }
 
     /// RAL-108: while a rally is open, note the declared name of each record that names a team,
@@ -2574,6 +2663,19 @@ impl Ledger {
             return Err(LedgerError::OutOfOrder {
                 expected,
                 found: seq,
+            });
+        }
+        // A field a newer build added to the record or its source (RAL-224, extending RAL-213):
+        // noted as newer by `apply_stored`, never applied as if this build understood it.
+        if let Some(field) = record.unknown_field() {
+            return Err(LedgerError::UnknownToBuild {
+                change: record
+                    .body()
+                    .get("change")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("?")
+                    .to_owned(),
+                reason: format!("the record has a field this build doesn't know: {field}"),
             });
         }
         let change: Change = serde_json::from_value(record.body().clone()).map_err(|error| {
@@ -4854,6 +4956,7 @@ mod tests {
         let source = Source {
             credential: "a1".into(),
             declared_name: Some(name.into()),
+            request: None,
         };
         Record::new(kind, source, 1_000, body).unwrap()
     }
@@ -5303,6 +5406,7 @@ mod tests {
                 credential: "a1".into(),
                 // An observed record names no one.
                 declared_name: (kind != Kind::Observed).then(|| "r".into()),
+                request: None,
             };
             Record::new(kind, source, 1_000, body).unwrap()
         };
@@ -5359,6 +5463,7 @@ mod tests {
         let source = Source {
             credential: "rally".into(),
             declared_name: None,
+            request: None,
         };
         Record::new(Kind::Observed, source, 1_000, body).unwrap()
     }
@@ -5832,6 +5937,7 @@ mod tests {
             Source {
                 credential: "a1".into(),
                 declared_name: None,
+                request: None,
             },
             1_000,
             json!({"change": "team_state", "team": "jade-blenny", "status": "working"}),
@@ -5938,6 +6044,7 @@ mod tests {
             let source = crate::record::Source {
                 credential: "a1".into(),
                 declared_name: (kind != Kind::Observed).then(|| "r".into()),
+                request: None,
             };
             Record::new(kind, source, 1_000, body).unwrap()
         };
@@ -6004,6 +6111,7 @@ mod tests {
             let source = crate::record::Source {
                 credential: "a1".into(),
                 declared_name: (kind != Kind::Observed).then(|| "r".into()),
+                request: None,
             };
             Record::new(kind, source, 1_000, body).unwrap()
         };
@@ -6085,6 +6193,7 @@ mod tests {
         let source = Source {
             credential: credential.into(),
             declared_name: Some(name.into()),
+            request: None,
         };
         let body = json!({"change": "annotate", "corrects": corrects, "team": "watchman",
                           "note": "also read #123's head", "also_read": [commit]});
@@ -6631,6 +6740,7 @@ mod tests {
         let source = Source {
             credential: "a1".into(),
             declared_name: Some("alice".into()),
+            request: None,
         };
         Record::new(Kind::Declared, source, at_ms, body).unwrap()
     }
@@ -6802,6 +6912,7 @@ mod tests {
         let source = Source {
             credential: "rally".into(),
             declared_name: None,
+            request: None,
         };
         let body = json!({"change": "operator_away", "entered_at_ms": at_ms,
                           "ends_at_ms": ends_at_ms, "shelves": shelves});
@@ -7051,6 +7162,7 @@ mod tests {
             let source = Source {
                 credential: crate::store::RALLY_ITSELF.into(),
                 declared_name: None,
+                request: None,
             };
             Record::new(Kind::Observed, source, 1_000, body).unwrap()
         };
@@ -7461,6 +7573,7 @@ mod tests {
             let source = Source {
                 credential: "rally".into(),
                 declared_name: None,
+                request: None,
             };
             let body = json!({"change": "evidence_check", "story": STORY, "submit": submit,
                               "outcome": {"checkable": true, "exists": false}});
@@ -7919,6 +8032,7 @@ mod tests {
         let source = Source {
             credential: "github".into(),
             declared_name: None,
+            request: None,
         };
         for body in [
             json!({"change": "correct", "story": STORY, "corrects": 2, "note": "x"}),
@@ -8486,6 +8600,7 @@ mod tests {
         let source = Source {
             credential: "muster".into(),
             declared_name: None,
+            request: None,
         };
         let observed = Record::new(Kind::Observed, source, 1_000, body).unwrap();
         assert!(matches!(
@@ -8612,6 +8727,7 @@ mod tests {
             let source = Source {
                 credential: name.into(),
                 declared_name: Some("alice".into()),
+                request: None,
             };
             let machine = Record::new(Kind::Declared, source, 1_000, body).unwrap();
             assert_eq!(
@@ -8697,6 +8813,109 @@ mod tests {
                 })
             );
         }
+    }
+
+    /// A record from credential `a1` at `at_ms`, with an idempotency key (RAL-224).
+    fn keyed(key: &str, at_ms: i64, body: serde_json::Value) -> Record {
+        let source = Source {
+            credential: "a1".into(),
+            declared_name: Some("alice".into()),
+            request: Some(key.into()),
+        };
+        Record::new(Kind::Declared, source, at_ms, body).unwrap()
+    }
+
+    // RAL-224: a keyed write is remembered for a day, by credential and key, and a retry of it
+    // is its record, after a replay as well; the same key for something else is refused.
+    #[test]
+    fn a_retry_with_the_same_key_is_the_first_record() {
+        const KEY: &str = "0123456789abcdef0123456789abcdef";
+        let first = keyed(KEY, 1_000, json!({"change": "ready", "story": STORY}));
+        let mut ledger = Ledger::default();
+        assert_eq!(ledger.repeat_of(&first), None, "a new key");
+        ledger.check(1, &first).unwrap();
+        ledger.apply(1, &first).unwrap();
+
+        let retry = keyed(KEY, 5_000, json!({"change": "ready", "story": STORY}));
+        assert_eq!(ledger.repeat_of(&retry), Some(Ok(1)));
+        let other = keyed(KEY, 5_000, json!({"change": "ready", "story": "RAL-9"}));
+        assert_eq!(
+            ledger.repeat_of(&other),
+            Some(Err(LedgerError::RequestKeyReused { seq: 1 }))
+        );
+        // The ledger's own check never lets either become a second record.
+        assert!(ledger.check(2, &retry).is_err());
+        let refused = ledger.check(2, &other).unwrap_err().to_string();
+        assert!(
+            refused.contains("already used for a different record, 1"),
+            "{refused}"
+        );
+
+        // Another credential's key is its own, and an unkeyed write is never a repeat.
+        let mut elsewhere = retry.clone();
+        elsewhere = Record::new(
+            elsewhere.kind(),
+            Source {
+                credential: "b2".into(),
+                ..elsewhere.source().clone()
+            },
+            elsewhere.at_ms(),
+            elsewhere.body().clone(),
+        )
+        .unwrap();
+        assert_eq!(ledger.repeat_of(&elsewhere), None);
+        assert_eq!(ledger.repeat_of(&claim()), None);
+
+        // A restart replays the ledger, and the retry is still known.
+        let replayed = Ledger::replay_stored(std::slice::from_ref(&first)).unwrap();
+        assert_eq!(replayed.repeat_of(&retry), Some(Ok(1)));
+
+        // A day later the key is forgotten: the retry is a new write, and later records prune it.
+        let late = keyed(
+            KEY,
+            1_000 + REQUEST_WINDOW_MS,
+            json!({"change": "ready", "story": STORY}),
+        );
+        assert_eq!(ledger.repeat_of(&late), None);
+        let next = keyed(
+            "fedcba9876543210",
+            2_000 + REQUEST_WINDOW_MS,
+            json!({"change": "ready", "story": "RAL-8"}),
+        );
+        ledger.apply(2, &next).unwrap();
+        assert_eq!(ledger.requests.len(), 1, "the old key went");
+
+        // A key's form is checked on new records.
+        for bad in ["short", &"x".repeat(65), "has space in it!!"] {
+            let record = keyed(bad, 9_000, json!({"change": "ready", "story": "RAL-7"}));
+            assert_eq!(
+                ledger.check(3, &record),
+                Err(LedgerError::InvalidRequestKey),
+                "{bad}"
+            );
+        }
+    }
+
+    // RAL-224, extending RAL-213: a field this build doesn't know in a record's source makes it
+    // newer, not corrupt, and the ledger takes no writes until a deploy.
+    #[test]
+    fn a_source_field_this_build_doesnt_know_is_newer() {
+        let mut text: serde_json::Value = serde_json::from_str(&claim().to_json()).unwrap();
+        text["source"]["signed_by"] = json!("someone");
+        let newer = Record::parse(&text.to_string()).unwrap();
+        let ledger = Ledger::replay_stored(&[ready(), newer]).unwrap();
+        assert_eq!(ledger.last_seq(), 2);
+        assert_eq!(ledger.stories()[STORY].state, State::Ready, "not applied");
+        assert_eq!(ledger.newer()[0].change, "claim");
+        assert!(
+            ledger.newer()[0].reason.contains("signed_by"),
+            "{:?}",
+            ledger.newer()
+        );
+        assert!(matches!(
+            ledger.check(3, &claim()),
+            Err(LedgerError::OlderThanLedger(_))
+        ));
     }
 
     // RAL-213: a ledger newer than this build stays readable, and takes no writes.

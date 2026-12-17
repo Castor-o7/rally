@@ -69,6 +69,9 @@ Where you use Rally:
   `rally send-back <STORY> --note \"what's missing\" [--commit <full commit>]`.
 - **Ask for a read** before a merge: `rally request-read <STORY> --commit <full commit> --note \"...\"`.
   An open request blocks the merge, and the read must cover the head being merged.
+- **If a write's outcome is unknown** (the connection broke after it was sent), it may have been recorded:
+  read what the error names before retrying. Where the service keeps idempotency keys, the CLI resends it
+  itself, and the error gives `--request-key <KEY>` to retry by hand; that records it once at most (RAL-224).
 - **Record a merge**: `rally merge <STORY> --commit <full commit>`, run in a checkout of the repository.
   It records only a commit on the default branch (RAL-220): it fetches, then asks git, or GitHub where the
   checkout can't say; `--unconfirmed` records it without checking, and the record keeps that.

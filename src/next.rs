@@ -1105,6 +1105,7 @@ Story IDs are `DSM-N` (see DSM-1).
         let source = crate::record::Source {
             credential: "a1".into(),
             declared_name: Some("r".into()),
+            request: None,
         };
         crate::record::Record::new(crate::record::Kind::Declared, source, at_ms, body).unwrap()
     }
@@ -1136,6 +1137,7 @@ Story IDs are `DSM-N` (see DSM-1).
         let source = crate::record::Source {
             credential: "rally".into(),
             declared_name: None,
+            request: None,
         };
         let body = json!({"change": "operator_away", "entered_at_ms": at_ms,
                           "ends_at_ms": ends_at_ms, "shelves": shelves});

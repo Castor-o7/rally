@@ -273,6 +273,7 @@ mod tests {
         let source = Source {
             credential: "murph".into(),
             declared_name: Some("earnest-raccoon".into()),
+            request: None,
         };
         Record::new(kind, source, at_ms, body).unwrap()
     }
@@ -338,6 +339,7 @@ mod tests {
             let source = Source {
                 credential: "murph".into(),
                 declared_name: Some(name.into()),
+                request: None,
             };
             Record::new(Kind::Declared, source, 100, body).unwrap()
         };
@@ -413,6 +415,7 @@ mod tests {
         let source = Source {
             credential: crate::store::RALLY_ITSELF.into(),
             declared_name: None,
+            request: None,
         };
         Record::new(Kind::Observed, source, at_ms, body).unwrap()
     }

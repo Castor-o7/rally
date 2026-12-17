@@ -1713,3 +1713,13 @@ principles named were durable, accurate and reactive. Found in rally 0x7 by plus
   show <STORY>`, `rally teams <team>`, or `rally check`'s head); a failure before anything was sent, and a read,
   say what broke as before; with tests against a fake service that goes mid-request. The idempotency key that
   would make a retry safe is proposed separately, for the watchman's OK, since it touches the record format.
+- [ ] **RAL-224: Writes carry an idempotency key, so a retry of a cut-off write records once.** From the 0xF
+  audit (triage item 10, part 2; soaring-oasis S3), as proposed to and approved by the watchman. Done when: the
+  CLI sends each write's random key (or `--request-key`) as `Idempotency-Key`; with `--request-keys`, off by
+  default, the service keeps it as `source.request`, answers a repeat from the same credential with the same key
+  and the same write within 24 h with `200 {"recorded": <first>, "repeat": true}` and writes nothing, refuses the
+  key for a different write with a 409, and knows keys after a restart, from the ledger; the CLI resends a write
+  whose outcome is unknown up to three times over about 10 s, only where `/v1/whoami` says `request_keys`, then
+  gives the key; a field a newer build added to a record or its source is noted as newer (read-only), not
+  corrupt, extending RAL-213; docs say the key is a retry guard, not authentication, and when to turn the flag
+  on; with record, ledger, service and CLI tests, including a retry after a restart.

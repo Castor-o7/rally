@@ -97,6 +97,12 @@ pub struct Args {
     /// answer says so. See docs/service.md.
     #[arg(long, env = "RALLY_RALLY_OPENERS")]
     pub rally_openers: Option<String>,
+    /// Keep each write's `Idempotency-Key` in its record and answer a retry with the first record
+    /// (RAL-224). Off by default: turn it on only once a build that reads keys is the one a
+    /// rollback would go to, since an older build can't read a record that holds one. A retry
+    /// guard, not authentication. See docs/service.md.
+    #[arg(long, env = "RALLY_REQUEST_KEYS")]
+    pub request_keys: bool,
     /// The longest a submission's CI is waited for before its check is recorded as pending.
     #[arg(long, default_value = "30m", value_parser = parse_window)]
     pub evidence_ci_wait: u64,
@@ -131,6 +137,7 @@ pub fn run(location: Option<Location>, args: Args) -> Result<String, Box<dyn std
         github_token_file,
         github_owners,
         rally_openers,
+        request_keys,
         evidence_ci_wait,
         evidence_poll,
     } = args;
@@ -238,6 +245,7 @@ pub fn run(location: Option<Location>, args: Args) -> Result<String, Box<dyn std
                 away_ms: operator_away,
             }),
             rally_openers: parse_rally_openers(rally_openers.as_deref())?,
+            request_keys,
         },
         evidence,
     )
@@ -270,6 +278,7 @@ fn run_service(
     "operator_away_after": rules.operator_times.map(|times| times.away_after),
     "operator_away_ms": rules.operator_times.map(|times| times.away_ms),
     "evidence_checked_with_token": evidence_checked,
+    "request_keys": rules.request_keys,
     "rally_openers": rules.rally_openers.as_ref().map_or_else(
         || json!("any paired credential: set --rally-openers"),
         |openers| json!(openers),
