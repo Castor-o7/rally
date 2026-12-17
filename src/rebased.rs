@@ -245,6 +245,11 @@ pub fn local(dir: &Path, verified: &str, head: &str, main: &str) -> Result<Value
             return Err(format!("this checkout doesn't have the {what} {sha}"));
         }
     }
+    // RAL-225: a head already on main, such as the pull request's merge commit, is read as the
+    // change it brought onto its first parent (M^1..M), and the verified commit against that same
+    // first parent; against main's tip, both would be empty.
+    let landed = on_main(dir, head, main)?;
+    let main = landed.as_ref().map_or(main, |l| l.first_parent.as_str());
     let base = |sha: &str| git(dir, &["merge-base", sha, main]).map(|s| s.trim().to_owned());
     let (vbase, hbase) = (base(verified)?, base(head)?);
     let diff = |from: &str, to: &str| {
@@ -268,15 +273,24 @@ pub fn local(dir: &Path, verified: &str, head: &str, main: &str) -> Result<Value
     // a conflict resolved, or a change made in the merge itself. Only the head's own merges, on its
     // first-parent line: main's history brings other branches' merges with it, and a conflict
     // another team resolved in one was read when that team's work was (RAL-172).
-    let merges = git(
+    // For a merge on main, the branch's own line is its second parent's, and the merge itself is
+    // one more: main's first-parent line holds other teams' merges.
+    let branch_tip = landed
+        .as_ref()
+        .and_then(|l| l.second_parent.as_deref())
+        .unwrap_or(head);
+    let mut merges = git(
         dir,
         &[
             "rev-list",
             "--merges",
             "--first-parent",
-            &format!("{verified}..{head}"),
+            &format!("{verified}..{branch_tip}"),
         ],
     )?;
+    if landed.as_ref().is_some_and(|l| l.second_parent.is_some()) {
+        merges.insert_str(0, &format!("{head}\n"));
+    }
     let mut resolved = Vec::new();
     for merge in merges.lines().filter(|l| !l.is_empty()) {
         // With the attributes the merge was made with, its first parent's (the head's side, where
@@ -304,8 +318,12 @@ pub fn local(dir: &Path, verified: &str, head: &str, main: &str) -> Result<Value
         }
     }
     let contains_main = hbase == main;
-    Ok(json!({
-        "how": "local git",
+    let how = match &landed {
+        Some(_) => "local git: the head is on main, so its change onto its first parent",
+        None => "local git",
+    };
+    let mut out = json!({
+        "how": how,
         "verified_base": vbase, "head_base": hbase, "head_contains_main": contains_main,
         "verdict": verdict,
         "why": why,
@@ -313,6 +331,49 @@ pub fn local(dir: &Path, verified: &str, head: &str, main: &str) -> Result<Value
         "differences": differing,
         "conflict_resolutions": resolved,
         "remerge_attributes": REMERGE_ATTRIBUTES,
+    });
+    if let Some(landed) = landed {
+        out["on_main"] = json!({
+            "first_parent": landed.first_parent,
+            "second_parent": landed.second_parent,
+            "note": "the head is already on main: compared as the change it brought onto its \
+                     first parent, and the verified commit against that first parent",
+        });
+    }
+    Ok(out)
+}
+
+/// A head already on main (RAL-225): its parents, for reading it as `M^1..M`.
+struct Landed {
+    first_parent: String,
+    /// A merge's second parent, the branch merged; `None` for a squash or a single commit.
+    second_parent: Option<String>,
+}
+
+/// Whether `head` is already on `main` (an ancestor of its tip, or the tip), and if so its
+/// parents. A root commit has no first parent to read it against, so it's treated as not on main.
+fn on_main(dir: &Path, head: &str, main: &str) -> Result<Option<Landed>, String> {
+    let ancestor = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["merge-base", "--is-ancestor", head, main])
+        .status()
+        .map_err(|e| format!("can't run git: {e}"))?;
+    if !ancestor.success() {
+        return Ok(None);
+    }
+    let parent = |n: u8| {
+        git(
+            dir,
+            &["rev-parse", "--verify", "-q", &format!("{head}^{n}")],
+        )
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+    };
+    Ok(parent(1).map(|first_parent| Landed {
+        first_parent,
+        second_parent: parent(2),
     }))
 }
 
@@ -597,6 +658,72 @@ mod tests {
         let resolved = out["conflict_resolutions"].as_array().unwrap();
         assert_eq!(resolved.len(), 1, "{out}");
         assert_eq!(resolved[0]["files"], json!(["a.txt"]));
+    }
+
+    /// RAL-225: a head already on main, the pull request's merge commit, is read as `M^1..M`
+    /// against the verified commit from that first parent, even once main has moved past it with
+    /// other teams' merges, whose conflicts aren't its own.
+    #[test]
+    fn a_merge_already_on_main_is_read_against_its_first_parent() {
+        let (r, verified) = setup();
+        // Another team's work lands on main first, by a merge that resolved a conflict of its own.
+        r.git(&["checkout", "-q", "-b", "other", "main"]);
+        r.write("b.txt", "alpha\nBETA\ngamma\n");
+        r.commit("other team");
+        r.git(&["checkout", "-q", "main"]);
+        r.write("b.txt", "alpha\nbeta!\ngamma\n");
+        r.commit("main touches it too");
+        assert!(git(r.path(), &["merge", "-q", "--no-edit", "other"]).is_err());
+        r.write("b.txt", "alpha\nBETA!\ngamma\n");
+        r.git(&["add", "-A"]);
+        r.git(&["commit", "-q", "--no-edit"]);
+        // The team merges main in, then the pull request merges into main, and main moves on.
+        r.git(&["checkout", "-q", "story"]);
+        r.git(&["merge", "-q", "--no-edit", "main"]);
+        r.git(&["checkout", "-q", "main"]);
+        r.git(&["merge", "-q", "--no-ff", "--no-edit", "story"]);
+        let merged = main(&r);
+        r.write("c.txt", "later\n");
+        r.commit("main moves past it");
+
+        let out = local(r.path(), &verified, &merged, &main(&r)).unwrap();
+        assert_eq!(out["verdict"], "same change", "{out}");
+        assert_eq!(
+            out["on_main"]["first_parent"],
+            r.git(&["rev-parse", &format!("{merged}^1")]).trim()
+        );
+        assert!(out["on_main"]["second_parent"].is_string());
+        assert!(
+            out["how"].as_str().unwrap().contains("first parent"),
+            "{out}"
+        );
+        // The other team's resolved conflict is on main's line, not this branch's: not named.
+        assert_eq!(out["conflict_resolutions"], json!([]), "{out}");
+    }
+
+    /// RAL-225: a merge on main that brought more than was verified names it; a squash on main is
+    /// read the same way, against its one parent.
+    #[test]
+    fn a_merge_or_squash_on_main_that_brought_more_is_changed() {
+        let (r, verified) = setup();
+        r.git(&["checkout", "-q", "story"]);
+        r.write("a.txt", "one\ntwo\nTHREE\nfour\nFIVE\n");
+        r.commit("after the read");
+        r.git(&["checkout", "-q", "main"]);
+        r.git(&["merge", "-q", "--no-ff", "--no-edit", "story"]);
+        let merged = main(&r);
+        let out = local(r.path(), &verified, &merged, &merged).unwrap();
+        assert_eq!(out["verdict"], "changed", "{out}");
+        assert_eq!(out["differences"][0]["file"], "a.txt");
+
+        // A squash of only the verified change, on main.
+        let (r, verified) = setup();
+        r.git(&["checkout", "-q", "main"]);
+        r.git(&["merge", "-q", "--squash", "story"]);
+        let squash = r.commit("RAL-1 (squash)");
+        let out = local(r.path(), &verified, &squash, &squash).unwrap();
+        assert_eq!(out["verdict"], "same change", "{out}");
+        assert!(out["on_main"]["second_parent"].is_null(), "{out}");
     }
 
     #[test]

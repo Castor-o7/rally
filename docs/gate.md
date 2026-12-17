@@ -113,6 +113,13 @@ rally rebased RAL-174 --verified 8d7adeb… --head 0f17cbb…    # a replay, aft
   remerged with the `.gitattributes` of its first parent, the side it was made on, not the checkout's,
   so a union-merged roadmap isn't named wherever it's checked (RAL-176, `remerge_attributes`). Nobody read that
   change, whatever the verdict.
+- **A head already on main (RAL-225):** given a commit main already holds, such as the pull request's
+  merge commit after it landed, against main's tip both changes would be empty. So it's read as the change
+  it brought onto its first parent (`M^1..M`), and the verified commit against that same first parent.
+  The answer says so in `on_main` (`first_parent`, and `second_parent` for a merge). Only the merged
+  branch's own merges (on its second parent's first-parent line) and the merge itself are remerged, not the
+  other teams' merges on main's line. A squash on main reads the same way, against its one parent. On
+  GitHub, the head counts as on main when main's compare with it says `ahead` or `identical`.
 - **Local git first:** if the checkout has the verified commit, the head and main's tip (`git fetch`
   first). Otherwise GitHub's compares, saying why local git wasn't used; GitHub has no remerge diff,
   so the conflict resolutions are then `null` and said to be unknown, and GitHub's compare shows no

@@ -1675,6 +1675,14 @@ principles named were durable, accurate and reactive. Found in rally 0x7 by plus
   off, and across a restart), and closes it once a digest goes; `--alarm-after` is kept in the pid file; with
   unit tests and tests against a scratch ledger and a scratch service with a roster missing the watchman, and
   docs/digest.md.
+- [ ] **RAL-225: `rally rebased` reads a merge already on main, and the digest says when nobody is working.** From
+  the 0xF triage (W2, C): the watchman compared RAL-216, 217 and 220's merges by hand, because `rally rebased`
+  answered "changed" or "can't tell" for a head already on main. And nothing said when every team was waiting.
+  Done when: given a commit main already holds, `rally rebased` compares the change it brought onto its first
+  parent (`M^1..M`) with the verified change from that first parent, naming only the merged branch's own conflict
+  resolutions, locally and on GitHub; `rally brief` gives `everyone_waiting` when every team of the open rally
+  waits on the watchman or the operator, each with why; and the digest says it first, in one line, without the
+  watchman's own team. With unit tests and a digest test against a scratch ledger.
 - [ ] **RAL-218: One rehearsed way to deploy the service, with one root line.** From the 0xF audit (H3,
   2026-12-16; Josh's triage, grant 6157). Done when: `scripts/murph/rally-deploy.sh prepare <commit>` refuses a
   commit not on main, builds it `--locked`, stages it with its sha256, backs up (RAL-217), runs `replay-check`
