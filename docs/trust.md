@@ -40,7 +40,8 @@ take approvals from the operator directly, as `rally brief` says.
 
 Checked on 2026-12-17 (0xF triage J2). The operator ruled out a separate account, so these files stay where they
 are, owned by `joshd`. **Every session on the account can read every one of them.** Their modes keep out other
-accounts only (and `~` is 700, with `joshd` the only login account). That is the advisory model above: a mode
+accounts only. `~` is 700, so the other accounts with a shell (`postgres` with bash, `git` with git-shell, and
+`root`) can't enter it. That is the advisory model above: a mode
 is a guard rail, not a wall between sessions.
 
 | File | What it holds | Mode |
@@ -66,7 +67,7 @@ nickname, health, channel and waiter files (644), and the systemd drop-in `rally
 which holds only the token file's path.
 
 **Outside the home directory, for the lamplighter (root):** `/etc/rally/github-token`, the service's GitHub token
-(`RALLY_GITHUB_TOKEN_FILE`), is `root:root 644`, readable by every account on the machine. It wants
+(`RALLY_GITHUB_TOKEN_FILE`), is `root:root 644`, readable by every account on the machine, `postgres` and `git` among them. It wants
 `root:joshd 640` or a copy under `~/.local/state/rally/` at 600. `/etc/rally/operator.pub` is a public key, 644 is
 right.
 
