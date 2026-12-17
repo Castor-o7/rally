@@ -4385,6 +4385,8 @@ fn run(cli: Cli) -> Result<String, Box<dyn std::error::Error>> {
         _ => Duration::ZERO,
     };
     let mut merge_found: Option<rally::merge_check::Reach> = None;
+    // A submission's diff against the default branch, read here (RAL-226).
+    let mut submit_diff: Option<Result<rally::ledger::SubmitDiff, String>> = None;
     let (kind, body) = match cli.command {
         Command::Serve(args) => return rally::serve::run(location, args),
         Command::AddMachine {
@@ -5132,6 +5134,7 @@ fn run(cli: Cli) -> Result<String, Box<dyn std::error::Error>> {
             if !not_checkable {
                 check_evidence(&story, &evidence, projects.as_deref())?;
             }
+            submit_diff = read_submit_diff(&evidence);
             submission(&story, &team, &evidence, untested, false, part, of)
         }
         Command::Amend {
@@ -5147,6 +5150,7 @@ fn run(cli: Cli) -> Result<String, Box<dyn std::error::Error>> {
             if !not_checkable {
                 check_evidence(&story, &evidence, projects.as_deref())?;
             }
+            submit_diff = read_submit_diff(&evidence);
             submission(&story, &team, &evidence, untested, true, part, of)
         }
         Command::Verify {
@@ -5927,10 +5931,23 @@ fn run(cli: Cli) -> Result<String, Box<dyn std::error::Error>> {
             json!({"recorded": seq})
         }
         Backend::Service(pairing) => {
+            // The diff goes in the record only where the service takes it (RAL-226).
+            let mut body = body;
+            if let Some(Ok(diff)) = &submit_diff
+                && body["change"] == "submit"
+                && whoami_says(&pairing, "submit_diffs")
+            {
+                body["diff"] = json!(diff);
+            }
             let request = json!({"kind": kind, "declared_name": name, "body": body}).to_string();
-            post_record(&pairing, &request, &body, request_key.as_deref())?
+            let mut out = post_record(&pairing, &request, &body, request_key.as_deref())?;
+            out["diff_recorded"] = json!(body.get("diff").is_some());
+            out
         }
     };
+    if let Some(diff) = &submit_diff {
+        out["diff"] = submit_diff_note(diff);
+    }
     // RAL-171: at a merge, the conditions in force that name the story, and what the merged
     // commit's CI says, read now and printed, recorded nowhere.
     if let Some(found) = merge_found {
@@ -6064,10 +6081,52 @@ fn send_with_retries(
 
 /// Whether the service keeps idempotency keys (RAL-224), as `/v1/whoami` says. Unread means no.
 fn keys_kept(pairing: &Pairing) -> bool {
+    whoami_says(pairing, "request_keys")
+}
+
+/// Whether `/v1/whoami` says `setting` is on. Unread means no.
+fn whoami_says(pairing: &Pairing, setting: &str) -> bool {
     client::request_for(pairing, "GET", "/v1/whoami", Duration::from_secs(5))
         .ok()
         .and_then(|reply| serde_json::from_str::<Value>(&reply.body).ok())
-        .is_some_and(|whoami| whoami["request_keys"] == true)
+        .is_some_and(|whoami| whoami[setting] == true)
+}
+
+/// The evidence commit's diff against its repository's default branch, read in this folder's
+/// checkout (RAL-226); none for evidence that names no repository and commit.
+fn read_submit_diff(evidence: &str) -> Option<Result<rally::ledger::SubmitDiff, String>> {
+    let (repo, commit) = rally::evidence::parse(evidence).ok()?;
+    let here = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    Some(rally::merge_check::submit_diff(&here, &repo, &commit))
+}
+
+/// What `rally submit` prints about its diff (RAL-226): the totals, and a warning naming each file
+/// that mostly deletes what the default branch added lately, or why it couldn't be read.
+fn submit_diff_note(diff: &Result<rally::ledger::SubmitDiff, String>) -> Value {
+    match diff {
+        Ok(diff) => {
+            let mut note = json!({"kind": "observed", "read_with": "git, after a fetch",
+                "against": diff.branch, "base": diff.base,
+                "files": diff.files.len() as u64 + diff.more_files,
+                "added": diff.added, "deleted": diff.deleted});
+            let flagged: Vec<String> = diff
+                .flagged()
+                .map(|f| format!("{} (from {})", f.path, f.reverts.join(", ")))
+                .collect();
+            if !flagged.is_empty() {
+                note["warning"] = json!(format!(
+                    "this mostly deletes lines {} gained lately, in {}: is it reverting someone's \
+                     merge, such as after a reset onto a newer {}? Check `git diff {}...<commit>`",
+                    diff.branch,
+                    flagged.join("; "),
+                    diff.branch,
+                    &diff.base[..12.min(diff.base.len())]
+                ));
+            }
+            note
+        }
+        Err(why) => json!({"kind": "observed", "unread": why}),
+    }
 }
 
 /// The body inside a request to `/v1/records`.

@@ -84,7 +84,10 @@ Operator inbox: 2 open, 1 urgent; the urgent ones (1)
 
 - **Each fact carries its kind** (observed, declared or verified) and its **age**, as the viewer shows them.
 - **Sections,** in this order. An empty one is left out, except "Waiting for you", which always shows its count.
-  - **Waiting for you:** submissions and open read requests.
+  - **Waiting for you:** submissions and open read requests. A submission whose diff against the default
+    branch was recorded (RAL-226) gives its files and lines, `against main [declared]: 4 files, +120 -30`, and
+    `REVERTS? mostly deletes what main added lately: <file> (from <commits>)` for each file whose change is
+    mostly deletions of lines main's own commits added in the last 14 days.
   - **Peer-verified, awaiting your re-read** (RAL-52): verified by a peer since the last designation, with the
     commit read, the verifier, and whether and where it merged. With a rally open it lists only that rally's
     projects, and the watchman's own reads, made before its designation or by a session confirmed as its

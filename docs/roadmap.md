@@ -1715,3 +1715,13 @@ principles named were durable, accurate and reactive. Found in rally 0x7 by plus
   gives the key; a field a newer build added to a record or its source is noted as newer (read-only), not
   corrupt, extending RAL-213; docs say the key is a retry guard, not authentication, and when to turn the flag
   on; with record, ledger, service and CLI tests, including a retry after a restart.
+- [ ] **RAL-226: A submission shows its diff against main, and flags reverting someone's merge.** From the 0xF
+  audit (triage W11, issue 1.26: a soft-reset revert slipped into a submission), as the watchman scoped it.
+  Done when: `rally submit` and `rally amend` read the evidence commit's diff against its merge base with the
+  default branch in the local checkout, after a fetch, and print it, warning for each file whose change is mostly
+  deletions of lines the default branch's own commits added in the last 14 days, naming them; with
+  `--submit-diffs`, off by default, the service keeps it in the submit as `diff` (declared, bounded), `rally
+  waiting` carries it, and the digest's "Waiting for you" line gives the files and lines and flags a revert;
+  without the flag a submit carrying one is refused and the CLI doesn't send it; docs say when to turn the flag
+  on; with git-backed tests of the soft-reset case, a stale base and an old deletion, and ledger, digest,
+  service and CLI tests.
