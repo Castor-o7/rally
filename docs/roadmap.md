@@ -1633,6 +1633,16 @@ principles named were durable, accurate and reactive. Found in rally 0x7 by plus
   <STORY> <ID>` (or `--clear`), only a leg the open rally has; `/v1/rallies` gives the open rally's legs,
   `/v1/stories` and `rally show` a story's, and `rally brief` each leg's claimed stories and whether nobody is on
   it; with ledger, CLI and service tests. The service runs it once it's deployed.
+- [ ] **RAL-213: A rollback never bricks the ledger, and a deploy is gated on a replay.** From the 0xF audit
+  (soaring-oasis S1, S2, S5; triage A3): the previous build couldn't read the ledger once RAL-212's `rally_leg` was
+  written, and its service started, listened and gave 500 to every request. Done when: a build older than the
+  ledger keeps the records it doesn't know (a change kind, field or value), replays past them and past what it
+  then refuses, serves reads, refuses every write and every restore with "this build is older than the ledger"
+  naming the first such record, says so at start, and `rally check` fails in the same words with the records in
+  `newer`; a write of a change the service doesn't know is named as a newer client's or build's, not as
+  malformed; `rally replay-check --from <backup> [--expect]` replays a `rally backup` with no Postgres or
+  service and exits 0, 2 (older than the ledger), 3 (refused under its rules) or 1 (anything else), for the
+  lamplighter's deploy script (RAL-218); with ledger and backup tests, and docs/service.md.
 - [ ] **RAL-214: rally withdraw, a clean exit for a dropped story.** From the 0xF audit (triage item 8;
   watchman W3, soaring-oasis S4): a submitted story whose work was dropped could leave review only by a fake
   send-back, a re-claim and a release. Done when: the operator or the watchman withdraws a story from any state

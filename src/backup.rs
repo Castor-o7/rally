@@ -173,6 +173,103 @@ pub fn read(dir: &Path) -> Result<(Vec<Exported>, Head), BackupError> {
     Ok((records, head))
 }
 
+/// What [`replay_check`] found (RAL-213).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ReplayCheck {
+    pub ok: bool,
+    /// The process's exit code: 0 when every record applies; 2 when this build is older than the
+    /// ledger; 3 when a record is refused under this build's rules; 1 for anything else, such as
+    /// an unreadable backup or a head other than the one expected.
+    #[serde(skip)]
+    pub code: u8,
+    pub records: u64,
+    pub head: Option<Head>,
+    pub stories: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub problems: Vec<String>,
+    /// The records this build couldn't apply because they're newer than it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub newer: Vec<crate::ledger::Newer>,
+}
+
+/// Before a deploy, with the new build: rechecks the backup at `dir` and replays every record in
+/// it, without Postgres or a service (RAL-213). The deploy goes ahead only if every record applies
+/// under this build, and the backup reaches `expect` when given.
+pub fn replay_check(dir: &Path, expect: Option<&Head>) -> ReplayCheck {
+    let mut check = ReplayCheck {
+        ok: false,
+        code: 1,
+        records: 0,
+        head: None,
+        stories: 0,
+        problems: Vec::new(),
+        newer: Vec::new(),
+    };
+    let (exported, head) = match read(dir) {
+        Ok(read) => read,
+        Err(error) => {
+            check.problems.push(error.to_string());
+            return check;
+        }
+    };
+    check.records = exported.len() as u64;
+    check.head = Some(head.clone());
+    // A gate passes nothing on a wrong path or an empty backup.
+    if exported.is_empty() {
+        check.problems.push(format!(
+            "{} holds no records: is it a `rally backup` directory?",
+            dir.display()
+        ));
+        return check;
+    }
+    if let Some(expect) = expect
+        && (expect.seq != head.seq || !expect.hash.eq_ignore_ascii_case(&head.hash))
+    {
+        check.problems.push(format!(
+            "the backup reaches {}:{}, not the expected {}:{}",
+            head.seq, head.hash, expect.seq, expect.hash
+        ));
+        return check;
+    }
+    let mut records = Vec::with_capacity(exported.len());
+    for row in &exported {
+        match crate::record::Record::parse(&row.record) {
+            Ok(record) => records.push(record),
+            Err(error) => {
+                check.code = match error {
+                    crate::record::RecordError::UnsupportedVersion(_) => 2,
+                    _ => 1,
+                };
+                check
+                    .problems
+                    .push(format!("record {} can't be read: {error}", row.seq));
+                return check;
+            }
+        }
+    }
+    let mut ledger = crate::ledger::Ledger::default();
+    for (index, record) in records.iter().enumerate() {
+        let seq = index as u64 + 1;
+        if let Err(error) = ledger.apply_stored(seq, record) {
+            check.code = 3;
+            check.problems.push(format!(
+                "record {seq} is refused under this build's rules: {error}"
+            ));
+            return check;
+        }
+    }
+    check.stories = ledger.stories().len();
+    check.newer = ledger.newer().to_vec();
+    if let Some(first) = check.newer.first() {
+        check.code = 2;
+        check.problems.push(first.to_string());
+    } else {
+        check.code = 0;
+        check.ok = true;
+    }
+    check
+}
+
 /// Pulls whatever is new into the backup at `dir`, asking `fetch` for the page after each record
 /// number. Writes nothing unless every page checks.
 pub fn pull(
@@ -432,5 +529,69 @@ mod tests {
         let error = pull(&backup, 2, |_| Err("connection refused".to_owned())).unwrap_err();
         assert!(matches!(error, BackupError::Unreachable(_)), "{error}");
         assert_eq!(files(&backup), before);
+    }
+
+    /// A backup holding these record bodies, as a service would export them.
+    fn backup_of(dir: &Path, bodies: &[serde_json::Value]) -> Head {
+        let mut previous = CHAIN_START.to_owned();
+        let records: Vec<Exported> = bodies
+            .iter()
+            .enumerate()
+            .map(|(index, body)| {
+                let seq = index as u64 + 1;
+                let record = serde_json::json!({
+                    "version": 1, "kind": "declared", "at_ms": 1_000 + seq,
+                    "source": {"credential": "a1", "declared_name": "alice"}, "body": body,
+                })
+                .to_string();
+                let hash = chain_hash(&previous, seq, &record);
+                previous.clone_from(&hash);
+                Exported { seq, record, hash }
+            })
+            .collect();
+        let head = Head {
+            seq: records.len() as u64,
+            hash: previous,
+        };
+        pull(dir, 1, service(records, 100)).unwrap();
+        head
+    }
+
+    // RAL-213: the deploy gate's exit codes.
+    #[test]
+    fn replay_check_passes_a_backup_this_build_replays_and_names_each_failure_by_its_code() {
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let ready = json!({"change": "ready", "story": "RAL-1"});
+
+        let good = dir.path().join("good");
+        let head = backup_of(&good, std::slice::from_ref(&ready));
+        let check = replay_check(&good, Some(&head));
+        assert_eq!(
+            (check.ok, check.code, check.records, check.stories),
+            (true, 0, 1, 1)
+        );
+
+        let wrong = Head {
+            seq: 1,
+            hash: "0".repeat(64),
+        };
+        assert_eq!(replay_check(&good, Some(&wrong)).code, 1);
+        assert_eq!(replay_check(&dir.path().join("none"), None).code, 1);
+
+        let newer = dir.path().join("newer");
+        backup_of(&newer, &[ready.clone(), json!({"change": "time_travel"})]);
+        let check = replay_check(&newer, None);
+        assert_eq!((check.ok, check.code, check.newer.len()), (false, 2, 1));
+        assert!(check.problems[0].starts_with("this build is older than the ledger: record 2"));
+
+        let refused = dir.path().join("refused");
+        backup_of(
+            &refused,
+            &[json!({"change": "claim", "story": "RAL-1", "team": "t"})],
+        );
+        let check = replay_check(&refused, None);
+        assert_eq!((check.ok, check.code), (false, 3));
+        assert!(check.problems[0].starts_with("record 1 is refused under this build's rules"));
     }
 }

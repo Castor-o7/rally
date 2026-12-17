@@ -1017,6 +1017,18 @@ enum Command {
         #[arg(long, value_parser = parse_head)]
         expect: Option<Head>,
     },
+    /// Before a deploy, run by the NEW build: recheck a backup directory from `rally backup` and
+    /// replay every record in it, with no Postgres or service. Exits 0 when every record applies,
+    /// 2 when this build is older than the ledger (a change kind or field it doesn't know), 3 when
+    /// a record is refused under this build's rules, and 1 for anything else. See docs/service.md.
+    ReplayCheck {
+        #[arg(long)]
+        from: PathBuf,
+        /// The head the backup should reach, as SEQ:HASH, from the pull's output. Read here
+        /// rather than by the argument parser, whose refusals exit 2, which means something else.
+        #[arg(long)]
+        expect: Option<String>,
+    },
     /// From another machine, through the service: pull what's new into a backup directory, after
     /// rechecking it. Refuses, writing nothing, if the service's ledger no longer extends the
     /// backup's saved head. See docs/service.md.
@@ -1308,6 +1320,22 @@ fn main() -> ExitCode {
                 ExitCode::from(2)
             }
         };
+    }
+    if let Command::ReplayCheck { from, expect } = &cli.command {
+        let expect = match expect.as_deref().map(parse_head).transpose() {
+            Ok(expect) => expect,
+            Err(error) => {
+                eprintln!(
+                    "rally: --expect: {}",
+                    escape_for_terminal(&error.to_string())
+                );
+                return ExitCode::FAILURE;
+            }
+        };
+        let check = rally::backup::replay_check(from, expect.as_ref());
+        let text = serde_json::to_string_pretty(&check).unwrap_or_default();
+        println!("{}", escape_for_terminal(&text));
+        return ExitCode::from(check.code);
     }
     if let Command::Roster = &cli.command {
         let now_ms = std::time::SystemTime::now()
@@ -4293,6 +4321,7 @@ fn run(cli: Cli) -> Result<String, Box<dyn std::error::Error>> {
         Command::SessionStart { .. }
         | Command::Levi { .. }
         | Command::Roster
+        | Command::ReplayCheck { .. }
         | Command::CheckGithubToken { .. }
         | Command::WaitGreen { .. } => {
             unreachable!("handled in main")
