@@ -2482,12 +2482,26 @@ fn rebased_value(
     let mut out = match rebased::local(checkout, &verified, head, &main) {
         Ok(out) => out,
         Err(local_why) => {
-            let compares = web::compare_files(&repo, &main, &verified)
-                .and_then(|v| Ok((v, web::compare_files(&repo, &main, head)?)));
+            // RAL-225: a head already on main is compared from its first parent, as local git
+            // does: main's compare with the head says "ahead" or "identical" when it holds it.
+            let landed = web::compare(&repo, head, &main)
+                .ok()
+                .filter(|c| c["status"] == "ahead" || c["status"] == "identical")
+                .and_then(|_| web::first_parent(&repo, head).ok().flatten());
+            let from = landed.as_deref().unwrap_or(&main);
+            let compares = web::compare_files(&repo, from, &verified)
+                .and_then(|v| Ok((v, web::compare_files(&repo, from, head)?)));
             let mut out = match compares {
                 Ok((v, h)) => rebased::from_github(&v, &h),
                 Err(why) => rebased::cant_tell(&format!("GitHub's compare failed: {why}")),
             };
+            if let Some(first_parent) = landed {
+                out["on_main"] = json!({
+                    "first_parent": first_parent,
+                    "note": "the head is already on main: compared as the change it brought onto \
+                             its first parent, and the verified commit against that first parent",
+                });
+            }
             out["local_git"] = json!(format!("not used: {local_why}"));
             out
         }
@@ -3056,6 +3070,8 @@ fn digest_pass(
                 "/v1/handover" => store.handover_report(None)?,
                 // So a due digest can be built straight from the database too (RAL-102).
                 "/v1/waiting" => store.waiting_report(None, false)?,
+                // RAL-225: for the everyone-waiting line.
+                "/v1/brief" => store.brief_report(None, crate::now_ms()?)?,
                 _ => return Err(format!("{path} isn't read from the database here").into()),
             }),
         }
@@ -3294,6 +3310,18 @@ fn digest_pass(
             // RAL-146: the operator's inbox; a service older than it has none to give.
             let inbox = get("/v1/inbox").ok();
             let due = matches!(decision, Decision::Send { .. });
+            // RAL-225: when every team waits on the watchman or the operator, one line saying so,
+            // from the brief, read only when a digest is built; this watchman's own team left out.
+            let everyone = if due || report_only {
+                get("/v1/brief").ok().and_then(|brief| {
+                    rally::digest::waiting_line(
+                        brief["everyone_waiting"]["teams"].as_array()?,
+                        &[watch.name.as_str()],
+                    )
+                })
+            } else {
+                None
+            };
             match decision {
                 Decision::Nothing => row["decision"] = json!("nothing new"),
                 Decision::Batching { due_in_ms } => {
@@ -3315,6 +3343,7 @@ fn digest_pass(
                             behind: &behind,
                             handover_told: told,
                             inbox: inbox.as_ref(),
+                            everyone_waiting: everyone.as_deref(),
                         };
                         row["preview"] = json!(rally::digest::render(
                             kept.head, to, &recs, watch, &reads, now_ms
@@ -3335,6 +3364,7 @@ fn digest_pass(
                         behind: &behind,
                         handover_told: told,
                         inbox: inbox.as_ref(),
+                        everyone_waiting: everyone.as_deref(),
                     };
                     let digest = rally::digest::render(from, to, &recs, watch, &reads, now_ms);
                     if report_only {

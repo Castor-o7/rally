@@ -571,3 +571,74 @@ fn an_undelivered_digest_raises_one_urgent_item_and_closes_it_once_delivered() {
     // And a pass after that has nothing to say about it.
     assert!(pass(&present)["alarm"].is_null());
 }
+
+/// RAL-225: when every team of the open rally waits on the watchman or the operator, the digest
+/// says so first, on one line, leaving out the watchman's own team; once one is working, it doesn't.
+#[test]
+fn the_digest_says_when_nobody_is_working() {
+    let rig = Rig::new();
+    let shims = vec![
+        rig.fake("all", "marshal-shim", Fake::Has),
+        rig.missing("muster-shim"),
+    ];
+    let state = rig.dir.path().join("digest-everyone.json");
+    std::fs::write(&state, r#"{"w": {"head": 0, "seen_to": 0}}"#).unwrap();
+    rig.write(&[
+        "open-rally",
+        "--name",
+        "x",
+        "--project",
+        "RAL",
+        "--team",
+        "a",
+        "--team",
+        "b",
+        "--team",
+        "w",
+    ]);
+    rig.write(&["ready", "RAL-60"]);
+    rig.write(&["claim", "RAL-60", "--team", "a"]);
+    rig.write(&[
+        "submit",
+        "RAL-60",
+        "--team",
+        "a",
+        "--evidence",
+        "Castor-o7/rally@0123456789abcdef0123456789abcdef01234567",
+    ]);
+    let preview = |report_only: bool| {
+        let mut args = vec![
+            "digest",
+            "--quiet",
+            "1s",
+            "--max",
+            "1s",
+            "--watchman",
+            "w",
+            "--state-file",
+            path(&state),
+        ];
+        if report_only {
+            args.push("--report-only");
+        }
+        rig.run(&shims, &args)["watchmen"][0].clone()
+    };
+    assert_eq!(preview(false)["decision"], "batching");
+    std::thread::sleep(std::time::Duration::from_millis(1200));
+    let due = preview(true);
+    let digest = due["digest"].as_str().unwrap_or_else(|| panic!("{due}"));
+    let line = digest.lines().nth(2).unwrap();
+    assert_eq!(
+        line,
+        "Nobody is working: every team waits on the watchman or the operator: a (watchman: \
+         RAL-60 in review), b (watchman: no story)",
+        "{digest}"
+    );
+
+    // b takes a story: somebody is working, so the line goes.
+    rig.write(&["ready", "RAL-61"]);
+    rig.write(&["claim", "RAL-61", "--team", "b"]);
+    let due = preview(true);
+    let digest = due["digest"].as_str().unwrap_or_else(|| panic!("{due}"));
+    assert!(!digest.contains("Nobody is working"), "{digest}");
+}

@@ -149,3 +149,13 @@ projects' roadmaps stands. With a rally open, claims, blockers and teams outside
 `outside_rally`, not listed (`rally show` and `rally blockers` list them all); questions to the operator are
 listed whole. A project whose roadmap has no `<PREFIX>-0` in the ledger says where its roadmap is kept, from
 the projects list, rather than reading as if it had none.
+
+**Everyone waiting (RAL-225).** With a rally open, `everyone_waiting` lists each of its teams when none is
+working and each waits on the watchman or the operator; otherwise it's `null`. A team is working when it holds a
+claimed or sent-back story that none of its own open blockers holds up. Otherwise it waits on one of these:
+- the operator: an open question to the operator;
+- the watchman: an open blocker on a designated watchman (or on `watchman`), a story in review, or no story at all,
+  waiting for work.
+
+The watchmen themselves and `operator` aren't counted. A team blocked on another team or story isn't waiting on
+the watchman or the operator, so nothing is said then. The digest gives this as its first line (docs/digest.md).

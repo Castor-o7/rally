@@ -280,11 +280,22 @@ pub fn brief(ledger: &Ledger, hashes: &[String], key: Option<&OperatorKey>, now_
                                 handover list"}),
     };
 
+    let watchmen: Vec<String> = designation["watchmen"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|w| w["name"].as_str().map(str::to_owned))
+        .collect();
+    let everyone = rally
+        .and_then(|_| everyone_waiting(ledger, &rally_teams, &watchmen, &in_rally))
+        .unwrap_or(Value::Null);
+
     json!({
         "untrusted_text": UNTRUSTED_TEXT,
         "authority": NO_AUTHORITY,
         "as_of": ledger.last_seq(),
         "now_ms": now_ms,
+        "everyone_waiting": everyone,
         "watchman": designation["watchman"],
         "watchmen": designation["watchmen"],
         "teams": teams, "teams_total": teams_total,
@@ -322,6 +333,76 @@ pub fn brief(ledger: &Ledger, hashes: &[String], key: Option<&OperatorKey>, now_
 /// The project list for the brief's rally section (RAL-78): the operator's file's text, or
 /// `Err` saying why it couldn't be read, or `None` with no file. The brief degrades and never fails
 /// (RAL-22a), so an unreadable or malformed file falls back to the built-in list, with a note.
+/// RAL-225: whether every team of the open rally, but the watchman, waits on the watchman or the
+/// operator, so nobody is working; `None` when one team is working (holds a claimed or sent-back
+/// story none of its own blockers covers), waits on someone else, or there's no team. Each team
+/// gets one reason: an open question to the operator, an open blocker on a watchman, a story in
+/// review, or no story at all (it waits for work). Declared, like everything it's read from.
+pub fn everyone_waiting(
+    ledger: &Ledger,
+    teams: &std::collections::BTreeSet<String>,
+    watchmen: &[String],
+    in_rally: &dyn Fn(&str) -> bool,
+) -> Option<Value> {
+    let same = |a: &str, b: &str| a.trim().eq_ignore_ascii_case(b.trim());
+    let is_watchman = |name: &str| same(name, "watchman") || watchmen.iter().any(|w| same(w, name));
+    let mut each = Vec::new();
+    for team in teams {
+        if is_watchman(team) || same(team, crate::ledger::OPERATOR) {
+            continue;
+        }
+        let blockers: Vec<_> = ledger
+            .blockers()
+            .values()
+            .filter(|b| b.closed.is_none() && same(&b.team, team))
+            .collect();
+        let held = |states: &[State]| -> Vec<&String> {
+            ledger
+                .stories()
+                .iter()
+                .filter(|(id, story)| {
+                    in_rally(id)
+                        && states.contains(&story.state)
+                        && story.team.as_deref().is_some_and(|t| same(t, team))
+                })
+                .map(|(id, _)| id)
+                .collect()
+        };
+        // Work in hand that no blocker of its own holds up: it's working.
+        let working = held(&[State::Claimed, State::SentBack])
+            .into_iter()
+            .any(|id| {
+                !blockers
+                    .iter()
+                    .any(|b| b.story.as_deref().is_none_or(|s| same(s, id)))
+            });
+        if working {
+            return None;
+        }
+        let reason = if let Some(b) = blockers.iter().find(|b| {
+            b.on_team
+                .as_deref()
+                .is_some_and(|t| same(t, crate::ledger::OPERATOR))
+        }) {
+            json!({"team": team, "on": "operator", "why": format!("question #{}", b.seq)})
+        } else if let Some(b) = blockers
+            .iter()
+            .find(|b| b.on_team.as_deref().is_some_and(is_watchman))
+        {
+            json!({"team": team, "on": "watchman", "why": format!("blocker #{}", b.seq)})
+        } else if !blockers.is_empty() {
+            // Waiting on another team or story: not the watchman's or the operator's to move.
+            return None;
+        } else if let Some(id) = held(&[State::InReview]).first() {
+            json!({"team": team, "on": "watchman", "why": format!("{id} in review")})
+        } else {
+            json!({"team": team, "on": "watchman", "why": "no story"})
+        };
+        each.push(reason);
+    }
+    (!each.is_empty()).then(|| json!({"kind": "declared", "teams": each}))
+}
+
 pub fn brief_projects(
     file: Option<Result<String, String>>,
 ) -> (Vec<crate::web::Project>, Option<String>) {
@@ -856,5 +937,72 @@ mod tests {
         let mut unknown = brief(&ledger, &chain.hashes, None, 5_000);
         mark_sessions(&mut unknown, None);
         assert_eq!(unknown["claims"][0]["session"]["kind"], "unknown");
+    }
+
+    /// RAL-225: every team of the open rally waits on the watchman or the operator, each named
+    /// with why; one team working, or waiting on another team, and it's not said.
+    #[test]
+    fn the_brief_says_when_every_team_waits_on_the_watchman_or_the_operator() {
+        fn claim(chain: &mut Chain, story: &str, team: &str) {
+            chain.push_as("r", json!({"change": "ready", "story": story}));
+            chain.push_as(
+                team,
+                json!({"change": "claim", "story": story, "team": team}),
+            );
+        }
+        // a has a story in review; b asked the operator; c has nothing.
+        let base = || {
+            let mut chain = Chain::new();
+            chain.push(
+                json!({"change": "open_rally", "name": "x", "projects": ["RAL"],
+                              "teams": ["a", "b", "c"]}),
+            );
+            claim(&mut chain, "RAL-1", "a");
+            chain.push_as(
+                "a",
+                json!({"change": "submit", "story": "RAL-1", "team": "a", "evidence": "e"}),
+            );
+            claim(&mut chain, "RAL-2", "b");
+            chain.push_as(
+                "b",
+                json!({"change": "block", "team": "b", "story": "RAL-2", "on_team": "operator",
+                       "note": "which design?"}),
+            );
+            chain
+        };
+        let chain = base();
+        let ledger = Ledger::replay(&chain.records).unwrap();
+        let out = brief(&ledger, &chain.hashes, None, 5_000);
+        let everyone = &out["everyone_waiting"];
+        assert_eq!(
+            everyone["teams"],
+            json!([
+                {"team": "a", "on": "watchman", "why": "RAL-1 in review"},
+                {"team": "b", "on": "operator", "why": "question #7"},
+                {"team": "c", "on": "watchman", "why": "no story"},
+            ]),
+            "{everyone}"
+        );
+
+        // c takes a story: it's working, so nothing is said.
+        let mut working = base();
+        claim(&mut working, "RAL-3", "c");
+        let ledger = Ledger::replay(&working.records).unwrap();
+        assert!(brief(&ledger, &working.hashes, None, 5_000)["everyone_waiting"].is_null());
+
+        // c waits on another team: not the watchman's or the operator's to move.
+        let mut other = base();
+        other.push_as(
+            "c",
+            json!({"change": "block", "team": "c", "on_team": "a", "note": "after a"}),
+        );
+        let ledger = Ledger::replay(&other.records).unwrap();
+        assert!(brief(&ledger, &other.hashes, None, 5_000)["everyone_waiting"].is_null());
+
+        // With no rally open, there's no roster of teams to say it of.
+        let mut none = Chain::new();
+        none.push_as("r", json!({"change": "ready", "story": "RAL-9"}));
+        let ledger = Ledger::replay(&none.records).unwrap();
+        assert!(brief(&ledger, &none.hashes, None, 5_000)["everyone_waiting"].is_null());
     }
 }
