@@ -1723,3 +1723,10 @@ principles named were durable, accurate and reactive. Found in rally 0x7 by plus
   gives the key; a field a newer build added to a record or its source is noted as newer (read-only), not
   corrupt, extending RAL-213; docs say the key is a retry guard, not authentication, and when to turn the flag
   on; with record, ledger, service and CLI tests, including a retry after a restart.
+- [ ] **RAL-229: Rally's CI under its limit, measured before and after.** From the 0xF triage (item 17): the
+  check job ran at a median of 917 s and a max of 1085 s over the last 30 green runs, against a 20-minute
+  limit (90%). cargo test was 668 s of it (about 311 s compiling, the rest its binaries one after another) and
+  clippy 158 s, all compiled from nothing each run. Done when: dependencies' builds are cached between runs
+  (Swatinem/rust-cache, Marshal's pin), the tests run under cargo-nextest with the doctests on their own
+  (MAR-100's pin), the pass counts are the same (811 passed, 4 ignored), and hosted runs are measured cold and
+  warm against that baseline.
