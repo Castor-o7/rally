@@ -8,6 +8,7 @@ import sys
 import tempfile
 import textwrap
 import threading
+import time
 import unittest
 import urllib.error
 from email.message import Message
@@ -787,6 +788,186 @@ class StateTests(unittest.TestCase):
             again = ci_local.State(Path(d) / "state.json")
             self.assertTrue(again.done("rally@" + "a" * 40))
             self.assertFalse(again.done("rally@" + "b" * 40))
+
+
+class QueueTests(unittest.TestCase):
+    """RAL-247: the target directories' queue: main first, first-come, a dropped head leaves."""
+
+    def setUp(self):
+        self.logged = []
+        self.old = (ci_local.log, ci_local.TARGETS)
+        ci_local.log = lambda *parts: self.logged.append(" ".join(map(str, parts)))
+        ci_local.TARGETS = ci_local.TargetQueue()
+
+    def tearDown(self):
+        ci_local.log, ci_local.TARGETS = self.old
+
+    def _waiters(self, specs, holder):
+        """Starts a waiter for each (label, ref, order, drop) while `holder` holds the directory;
+        gives the order they got their turn in."""
+        got, threads = [], []
+
+        def wait(label, ref, order, drop):
+            try:
+                with ci_local.TARGETS.turn("marshal", "check", ref, drop, None, order):
+                    got.append(label)
+            except ci_local.Superseded:
+                got.append(f"{label} dropped")
+        for spec in specs:
+            t = threading.Thread(target=wait, args=spec)
+            t.start()
+            threads.append(t)
+        deadline = time.time() + 5
+        while ci_local.TARGETS.depth() < len(specs) and time.time() < deadline:
+            time.sleep(0.01)
+        return got, threads
+
+    def test_main_first_then_first_come(self):
+        holder = ci_local.TARGETS.turn("marshal", "check")
+        holder.__enter__()
+        got, threads = self._waiters([("pr-late", "pull/9", 3, None),
+                                      ("pr-early", "pull/8", 1, None),
+                                      ("main", "main", 5, None)], holder)
+        holder.__exit__(None, None, None)
+        for t in threads:
+            t.join(10)
+        self.assertEqual(got, ["main", "pr-early", "pr-late"])
+        # Another job, or another repository, has its own directory and isn't held up.
+        with ci_local.TARGETS.turn("marshal", "conformance"), ci_local.TARGETS.turn("rally", "check"):
+            pass
+
+    def test_a_dropped_head_leaves_the_queue_and_depth_is_said_per_change(self):
+        holder = ci_local.TARGETS.turn("marshal", "check")
+        holder.__enter__()
+        drop = ci_local.Drop()
+        got, threads = self._waiters([("old", "pull/7", 1, drop), ("new", "pull/7", 2, None)], holder)
+        self.assertTrue(drop.drop("superseded by bbbbbbbbbbbb"))
+        self.assertFalse(drop.drop("again"))           # once
+        threads[0].join(5)
+        self.assertEqual(got, ["old dropped"])
+        holder.__exit__(None, None, None)
+        threads[1].join(5)
+        self.assertEqual(got, ["old dropped", "new"])
+        depths = [line for line in self.logged if line.startswith("queue:")]
+        self.assertEqual([d.split(" job")[0] for d in depths],
+                         ["queue: 1", "queue: 2", "queue: 1", "queue: 0"])
+
+
+class DroppedHeadTests(unittest.TestCase):
+    """RAL-247: a head dropped before its turn runs nothing and leaves no status pending."""
+
+    def test_a_dropped_head_closes_every_status_it_opened(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            repo = d / "src"
+            repo.mkdir()
+            write(repo, ".ci/local.toml", """
+                workflows = ["ci.yml"]
+                [jobs.check]
+                run = "touch ran"
+                mem = "256M"
+                [jobs.all]
+                needs = ["check"]
+            """)
+            write(repo, ".github/workflows/ci.yml", """
+                on: workflow_dispatch
+                jobs:
+                  check: {}
+                  all: {}
+            """)
+            g = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t"]
+            subprocess.run(g[:3] + ["init", "-q", "-b", "main"], check=True)
+            subprocess.run(g + ["add", "."], check=True)
+            subprocess.run(g + ["commit", "-qm", "x"], check=True)
+            sha = subprocess.run(g + ["rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+            old = (ci_local.ROOT, ci_local.mirror, ci_local.fetch, ci_local.TARGETS, ci_local.log)
+            ci_local.ROOT = d / "ci"
+            ci_local.mirror = lambda name, full: repo
+            ci_local.fetch = lambda path, sha: None
+            ci_local.TARGETS = ci_local.TargetQueue()
+            ci_local.log = lambda *parts: None
+            posted = []
+
+            class Recorder:
+                def post_status(self, full, sha, context, state, description):
+                    posted.append((context, state, description))
+            # Another run holds the directory, and the head is dropped while it waits.
+            holder = ci_local.TARGETS.turn("demo", "check")
+            holder.__enter__()
+            drop = ci_local.Drop()
+            drop.drop("superseded by ffffffffffff")
+            try:
+                ok = ci_local.run_commit("demo", "x/demo", sha, Recorder(), threading.Event(),
+                                         ref="pull/7", drop=drop)
+            finally:
+                holder.__exit__(None, None, None)
+                (ci_local.ROOT, ci_local.mirror, ci_local.fetch, ci_local.TARGETS,
+                 ci_local.log) = old
+            self.assertFalse(ok)
+            final = {c: (st, desc) for c, st, desc in posted}
+            self.assertEqual(final["local/check"], ("error", "not run: superseded by ffffffffffff"))
+            self.assertEqual(final["local/all"], ("error", "not run: superseded by ffffffffffff"))
+            self.assertNotIn("pending", [st for st, _ in final.values()])
+            self.assertFalse(list((d / "ci").rglob("ran")))
+
+
+class FivePushesTests(unittest.TestCase):
+    """RAL-247's done-when: five rapid pushes to one pull request run one check, main's first."""
+
+    def test_five_rapid_pushes_run_one_check(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        old = (ci_local.log, ci_local.TARGETS, ci_local.run_commit)
+        self.addCleanup(lambda: setattr(ci_local, "log", old[0]))
+        self.addCleanup(lambda: setattr(ci_local, "TARGETS", old[1]))
+        self.addCleanup(lambda: setattr(ci_local, "run_commit", old[2]))
+        logged = []
+        ci_local.log = lambda *parts: logged.append(" ".join(map(str, parts)))
+        ci_local.TARGETS = ci_local.TargetQueue()
+        ran, dropped = [], []
+
+        def run_commit(name, full, sha, gh, stop=None, only=None, ref="main", drop=None, order=None):
+            # The real run_commit's queueing: one job, `check`, waiting its turn.
+            try:
+                with ci_local.TARGETS.turn(name, "check", ref, drop, stop, order):
+                    ran.append(sha)
+            except ci_local.Superseded:
+                dropped.append(sha)
+                return False
+            return True
+        ci_local.run_commit = run_commit
+
+        heads = ["b" * 40, "c" * 40, "d" * 40, "e" * 40, "f" * 40]
+
+        class Gh:
+            polls = 0
+
+            def backoff_seconds(self):
+                return 0.0
+
+            def heads(self, full):
+                at = heads[min(Gh.polls, len(heads) - 1)]
+                return [{"sha": "a" * 40, "ref": "main", "fork": False},
+                        {"sha": at, "ref": "pull/7", "fork": False}]
+
+        # An earlier run holds marshal's check directory through all five pushes.
+        holder = ci_local.TARGETS.turn("marshal", "check")
+        holder.__enter__()
+
+        def sleep(_):
+            Gh.polls += 1
+            if Gh.polls == len(heads):
+                # The earlier run ends; let the queue run before the test's last poll stops serve.
+                holder.__exit__(None, None, None)
+                deadline = time.time() + 10
+                while len(ran) + len(dropped) < len(heads) + 1 and time.time() < deadline:
+                    time.sleep(0.05)
+        alarm = ci_local.TokenAlarm(Path(tmp.name) / "alarm.json", inbox=lambda *a: {"recorded": 1})
+        ci_local.serve({"marshal": "Castor-o7/marshal"}, Gh(), ci_local.State(Path(tmp.name) / "s.json"),
+                       alarm=alarm, sleep=sleep, polls=len(heads) + 1)
+        self.assertEqual(ran, ["a" * 40, "f" * 40], logged)    # main first, then the newest head
+        self.assertEqual(sorted(dropped), heads[:4])
+        self.assertEqual(len([l for l in logged if "dropped, superseded by" in l]), 4)
 
 
 @unittest.skipUnless(os.environ.get("CI_LOCAL_SYSTEMD_TEST") == "1",
