@@ -4,6 +4,12 @@
 //! (0.60.2). It starts its own ephemeral daemon on free loopback ports, never the live one. Run it
 //! with `cargo test --test marshal -- --ignored --nocapture`; `RALLY_TEST_MARSHAL_DAEMON` and
 //! `RALLY_TEST_MARSHAL_SHIM` name the binaries when they aren't on `PATH`.
+//!
+//! The TLS test (RAL-252) needs a daemon and shim with `--tls` and pairing (MAR-23, MAR-24), and a
+//! scratch Postgres for its digest pass. In a network namespace, run it as your own uid, since
+//! `initdb` refuses root, with the ids read before entering it: `u=$(id -u) g=$(id -g); unshare -rn
+//! sh -c "ip link set lo up; exec unshare -U --map-user=$u --map-group=$g cargo test --test marshal
+//! -- --ignored"`.
 
 use std::io::Write as _;
 use std::net::TcpListener;
@@ -475,4 +481,211 @@ fn the_rally_s_room_holds_its_live_team_and_is_closed_at_close() {
     }
     assert!(room_members(&address, "design").is_empty());
     no_service_row();
+}
+
+/// RAL-252: a `marshal-daemon --tls` on free loopback ports, its state and config in `dir`, and
+/// its `wss://` address. Its config directory gets the host's `local-token` from the daemon, and
+/// here the `tls-pin` and `daemon-address` a session on its host has.
+fn tls_daemon(dir: &std::path::Path) -> (Killed, String, String) {
+    let (ws, hook) = (free_port(), free_port());
+    let state = dir.join("state");
+    let mut command = Command::new(binary("RALLY_TEST_MARSHAL_DAEMON", "marshal-daemon"));
+    for (name, _) in std::env::vars_os() {
+        let name = name.to_string_lossy();
+        if name.starts_with("MARSHAL_") || name.starts_with("MYKO_") {
+            command.env_remove(name.as_ref());
+        }
+    }
+    let child = command
+        .arg("--tls")
+        .env("MARSHAL_BIND", format!("127.0.0.1:{ws}"))
+        .env("MARSHAL_HOOK_BIND", format!("127.0.0.1:{hook}"))
+        .env("MARSHAL_STATE_DIR", &state)
+        .env("HOME", dir)
+        .env("XDG_CONFIG_HOME", dir)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("marshal-daemon runs: set RALLY_TEST_MARSHAL_DAEMON");
+    let daemon = Killed(child);
+    let until = Instant::now() + Duration::from_secs(20);
+    while std::net::TcpStream::connect(("127.0.0.1", ws)).is_err()
+        || !state.join("tls/fingerprint").exists()
+    {
+        assert!(
+            Instant::now() < until,
+            "the --tls daemon didn't listen on {ws} within 20s"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let pin = std::fs::read_to_string(state.join("tls/fingerprint")).expect("the fingerprint");
+    let address = format!("wss://127.0.0.1:{ws}");
+    std::fs::write(dir.join("marshal/tls-pin"), &pin).expect("the pin is written");
+    std::fs::write(dir.join("marshal/daemon-address"), format!("{address}\n"))
+        .expect("the address");
+    assert!(
+        dir.join("marshal/local-token").exists(),
+        "the daemon wrote no local-token"
+    );
+    (daemon, address, pin.trim().to_owned())
+}
+
+/// `rally` with `args`, as a process on the TLS daemon's host: its config directory is `config`,
+/// and nothing of the runner's own Marshal setup reaches it.
+fn rally_on(config: &std::path::Path, address: &str, args: &[&str]) -> std::process::Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_rally"));
+    for (name, _) in std::env::vars_os() {
+        let name = name.to_string_lossy();
+        if name.starts_with("MARSHAL_") || name.starts_with("MYKO_") || name.starts_with("RALLY_") {
+            command.env_remove(name.as_ref());
+        }
+    }
+    command
+        .args(args)
+        .env("RALLY_MARSHAL_ADDRESS", address)
+        .env("RALLY_ROSTER_FROM", "marshal")
+        .env("HOME", config)
+        .env("XDG_CONFIG_HOME", config)
+        .output()
+        .expect("rally runs")
+}
+
+#[test]
+#[ignore = "needs Marshal's marshal-daemon and marshal-shim with --tls (MAR-23, MAR-24)"]
+fn rally_reads_and_digests_through_a_tls_daemon_and_names_a_bad_pin_s_file() {
+    let config = tempfile::tempdir().expect("a config dir");
+    std::fs::create_dir_all(config.path().join("marshal")).expect("marshal's config dir");
+    let (_daemon, address, pin) = tls_daemon(config.path());
+    let cwd = tempfile::tempdir().expect("a session dir");
+    // The shim, on the daemon's host: the pin and the local token from the same config.
+    let _shim = shim(&address, config.path(), cwd.path());
+
+    // `rally roster` reads the shim's session through the pinned tunnel, with the local token.
+    let until = Instant::now() + Duration::from_secs(20);
+    let roster = loop {
+        let out = rally_on(config.path(), &address, &["roster"]);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let printed: Value = serde_json::from_slice(&out.stdout).expect("JSON");
+        if !sessions(&printed).is_empty() {
+            break printed;
+        }
+        assert!(
+            Instant::now() < until,
+            "the shim's session never reached `rally roster` over TLS"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    println!("rally roster over TLS: {roster:#}");
+    let rows = sessions(&roster);
+    assert_eq!(rows.len(), 1, "one shim, one row, and none for Rally");
+    assert_eq!(rows[0]["session_id"], TEST_SESSION_ID);
+    let nickname = rows[0]["nickname"].as_str().expect("a nickname").to_owned();
+
+    // A digest pass sends to that session as Rally's own, over TLS.
+    let db = rally::scratch_pg::shared().database();
+    let head = config.path().join("ledger.head");
+    let ledger = |args: &[&str]| {
+        let mut all = vec![
+            "--db",
+            &db.url,
+            "--head-file",
+            head.to_str().unwrap(),
+            "--credential",
+            "a1",
+            "--as",
+            "tester",
+        ];
+        all.extend_from_slice(args);
+        let out = rally_on(config.path(), &address, &all);
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice::<Value>(&out.stdout).expect("JSON")
+    };
+    ledger(&["ready", "RAL-10"]);
+    let state = config.path().join("digest.json");
+    // As of before the record above, so this pass has something new for the watchman.
+    std::fs::write(
+        &state,
+        json!({ nickname.as_str(): {"head": 0, "seen_to": 0} }).to_string(),
+    )
+    .expect("digest state");
+    let pass = || {
+        ledger(&[
+            "digest",
+            "--quiet",
+            "1s",
+            "--max",
+            "1s",
+            "--watchman",
+            &nickname,
+            "--state-file",
+            state.to_str().unwrap(),
+        ])
+    };
+    let first = pass();
+    println!("first pass: {first}");
+    std::thread::sleep(Duration::from_millis(1200));
+    let report = pass();
+    println!("digest over TLS: {report}");
+    let row = &report["watchmen"][0];
+    assert_eq!(row["decision"], "sent", "{report}");
+    assert!(
+        row["sent_by"]
+            .as_str()
+            .is_some_and(|by| by.ends_with("marshal")),
+        "{report}"
+    );
+
+    // A wrong pin: said before connecting, naming the file it came from.
+    let pin_file = config.path().join("marshal/tls-pin");
+    std::fs::write(&pin_file, format!("{}\n", "0".repeat(64))).expect("a wrong pin");
+    let out = rally_on(config.path(), &address, &["roster"]);
+    let said = String::from_utf8_lossy(&out.stderr);
+    println!("wrong pin: {said}");
+    assert!(!out.status.success());
+    assert!(said.contains("isn't the pin"), "{said}");
+    assert!(said.contains(pin_file.to_str().unwrap()), "{said}");
+
+    // No pin at all: the message says where to put one.
+    std::fs::remove_file(&pin_file).expect("the pin is removed");
+    let out = rally_on(config.path(), &address, &["roster"]);
+    let said = String::from_utf8_lossy(&out.stderr);
+    println!("no pin: {said}");
+    assert!(!out.status.success());
+    assert!(said.contains("no TLS pin for"), "{said}");
+    assert!(said.contains(pin_file.to_str().unwrap()), "{said}");
+
+    // The pin by MARSHAL_TLS_PIN instead of the file still works.
+    let out = {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_rally"));
+        for (name, _) in std::env::vars_os() {
+            let name = name.to_string_lossy();
+            if name.starts_with("MARSHAL_")
+                || name.starts_with("MYKO_")
+                || name.starts_with("RALLY_")
+            {
+                command.env_remove(name.as_ref());
+            }
+        }
+        command
+            .arg("roster")
+            .env("RALLY_MARSHAL_ADDRESS", &address)
+            .env("MARSHAL_TLS_PIN", &pin)
+            .env("HOME", config.path())
+            .env("XDG_CONFIG_HOME", config.path())
+            .output()
+            .expect("rally runs")
+    };
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
