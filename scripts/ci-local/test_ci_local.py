@@ -22,6 +22,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 # reach them, whichever function it calls (RAL-248: a serve() test without its own ROOT pruned
 # the live ~/.cache/ci/target on 12-18).
 # Under ~/.cache, as the runner's own root is: nothing builds in /tmp. Short, for socket paths.
+# A fresh machine, such as GitHub's runner (RAL-255), may have no ~/.cache yet.
+(Path.home() / ".cache").mkdir(exist_ok=True)
 _SCRATCH = tempfile.mkdtemp(prefix="clt-", dir=Path.home() / ".cache")
 atexit.register(shutil.rmtree, _SCRATCH, True)
 os.environ["CI_LOCAL_ROOT"] = os.path.join(_SCRATCH, "ci")
