@@ -17,10 +17,22 @@ It waits until every check on the head has finished, then prints what each ended
 | 5    | `not_open`   | the pull request is merged or closed, at the start or mid-wait (RAL-238, 240)     |
 | 2    |              | a usage error, such as a repository that isn't `owner/repo`                      |
 
-**Which checks.** Unless `--check` names them, it waits for every check that ran on the base branch's tip
-and its first parent: GitHub's check runs and the commit statuses, such as ci-local's `local/check`. So a
-head whose GitHub checks have finished while ci-local's status hasn't been posted yet is still waiting,
-not green. A check there that isn't expected still counts: a red is red.
+**Which checks.** Unless `--check` names them, it reads every check that ran on the base branch's tip and
+its first parent: GitHub's check runs and the commit statuses, such as ci-local's `local/check`. A hosted
+check there that isn't expected still counts: a red is red.
+
+**Which checks gate** (RAL-246). The hosted checks gate wherever the base has them: that's the merge gate,
+by the operator's ruling of 2026-12-17, and Actions' `check` stays the required check on the public
+repositories ([ci-local.md](ci-local.md)). There, ci-local's `local/*` statuses are reported but not waited
+for: the local runner queues every pull request behind one target directory, and a `local/check` has sat
+pending 40 minutes after the hosted checks passed (marshal#162). Where the base has nothing but `local/*`
+statuses (a private repository such as RootyRoopsDAW, whose workflows only run by hand), they are the gate and
+are waited for. `--check` names what gates, `local/*` included; a `local/*` it doesn't name is reported. The
+start line says when `local/*` is only reported. A reported `local/*` that finished red is never hidden:
+it's listed in `local_red`, with every reported one and its state in `reported_only`, and a line on
+standard error says "local/check failed on Murph; not the gate, but look: <address>", since a local red
+with the hosted checks green usually means something real the hosted runners don't exercise. If the
+operator makes the local checks the gate, the rule is `wait_green::gate`, in one place.
 
 A check that was `skipped` or `neutral` on the tip (and on its parent, if it's there too) isn't expected
 (RAL-238). A workflow that runs only on a push to the base, such as Marshal's release jobs, leaves a skipped

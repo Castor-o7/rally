@@ -2008,8 +2008,8 @@ fn wait_green_ends_at_once_on_a_merged_pull_request() {
     assert_eq!(out["state"], "merged");
 }
 
-/// RAL-185: `rally wait-green` waits for every check the base's tip had, the local statuses too,
-/// and ends 0 green, 1 red, 3 when the pull request moved, 4 at its timeout; 2 is a usage error.
+/// RAL-185: `rally wait-green` waits for every check the base's tip had (since RAL-246, the
+/// hosted ones, with ci-local's `local/*` reported unless named), and ends 0 green, 1 red, 3 when the pull request moved, 4 at its timeout; 2 is a usage error.
 #[test]
 fn wait_green_waits_for_every_check_the_base_had_and_says_how_it_ended() {
     let dir = tempfile::tempdir().unwrap();
@@ -2052,23 +2052,36 @@ fn wait_green_waits_for_every_check_the_base_had_and_says_how_it_ended() {
     assert_eq!(out["verdict"], "green");
     assert_eq!(out["head"], head);
     assert_eq!(out["pr"], 7);
-    assert_eq!(out["expected"], serde_json::json!(["check", "local/check"]));
+    // RAL-246: the hosted check gates; local/check is reported, not waited for.
+    assert_eq!(out["expected"], serde_json::json!(["check"]));
     assert_eq!(out["recorded"], false);
     assert!(
-        out["waited_s"].as_u64().unwrap() >= 2,
-        "it waited for local/check: {out}"
+        out["waited_s"].as_u64().unwrap() >= 1,
+        "it waited for the hosted check: {out}"
     );
+    assert_eq!(out["local_red"], serde_json::json!([]));
+    assert!(out["reported_only"].is_array(), "{out}");
+    // Named with --check, local/check gates again: it waits for ci-local's status too.
+    let (code, out) = wait_green(d, &[&head, "--check", "check", "--check", "local/check"]);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(out["expected"], serde_json::json!(["check", "local/check"]));
 
     // Pinned to a head the pull request is no longer at.
     let (code, out) = wait_green(d, &["7", "--head", &"b".repeat(40)]);
     assert_eq!(code, 3, "{out}");
     assert_eq!(out["moved_to"], head);
 
-    // A commit whose local check failed: red, named.
+    // A commit whose local check failed while the hosted one passed: the hosted checks gate, so
+    // it's green, and the local red is said, not hidden.
     let red = "c".repeat(40);
     write(&format!("runs-{red}.json"), &runs("success"));
     write(&format!("status-{red}.json"), &status(Some("failure")));
     let (code, out) = wait_green(d, &[&red]);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(out["local_red"], serde_json::json!(["local/check"]));
+    assert_eq!(out["reported_only"][0]["state"], "failure");
+    // Named, it gates: red, named.
+    let (code, out) = wait_green(d, &[&red, "--check", "local/check"]);
     assert_eq!(code, 1, "{out}");
     assert_eq!(
         out["said"],
@@ -2082,15 +2095,13 @@ fn wait_green_waits_for_every_check_the_base_had_and_says_how_it_ended() {
     let (code, out) = wait_green(d, &[&slow, "--timeout", "2s"]);
     assert_eq!(code, 4, "{out}");
     assert_eq!(out["pending"], serde_json::json!(["check"]));
-    assert_eq!(out["missing"], serde_json::json!(["local/check"]));
+    assert_eq!(out["missing"], serde_json::json!([]));
 
     // Named checks instead of the base's; and a usage error is 2, apart from every verdict.
+    // A local/* not named is reported, not the gate (RAL-246): green, with the red said.
     let (code, out) = wait_green(d, &[&red, "--check", "check"]);
-    assert_eq!(
-        (code, &out["verdict"]),
-        (1, &serde_json::json!("red")),
-        "a red is red even if not named: {out}"
-    );
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(out["local_red"], serde_json::json!(["local/check"]));
     let (code, _) = wait_green(d, &["not-a-pr"]);
     assert_eq!(code, 2);
 }

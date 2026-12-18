@@ -1876,3 +1876,11 @@ principles named were durable, accurate and reactive. Found in rally 0x7 by plus
   `--remote`, else the upstream's, else the one Castor-o7 remote (refused if two), else `origin`; it's read-only and
   needs no pairing; with tests on a temp repository and bare remotes for each case; and CLAUDE.md and init's
   template say to submit with `--evidence "$(rally head)"` and send heads only from its output.
+- [ ] **RAL-246: `rally wait-green` waits for the hosted checks; `local/*` is reported, and gates only where it's all
+  there is.** From the watchman (12-18): with ci-local back, main's tip carries `local/*` statuses, so every wait
+  expected them on a pull request's head too, and a `local/check` sat pending 40 minutes behind the local queue
+  (marshal#162) after the hosted checks, the merge gate by the operator's ruling of 12-17, had passed. Done when:
+  where the base has hosted checks, `local/*` statuses are reported, not waited for, unless named with `--check`;
+  where it has only `local/*` (RootyRoopsDAW), they gate as before; the start line says so; a finished red
+  `local/*` is listed in `local_red` and said on standard error with its address; docs/wait-green.md says which
+  checks gate and why in one paragraph; with unit tests for each case and the CLI test updated.
