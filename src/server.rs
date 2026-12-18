@@ -13,7 +13,7 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Path as UrlPath, Query, Request, State};
-use axum::http::{HeaderMap, Method, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -481,7 +481,7 @@ async fn guard(State(service): State<Arc<Service>>, mut request: Request, next: 
         }
     };
     if !service.allow(&identity.credential, Bucket::Request) {
-        return failure(StatusCode::TOO_MANY_REQUESTS, "too many requests");
+        return service.limited(&identity.credential, Bucket::Request, "too many requests");
     }
     // Checked here rather than in each handler, so that a future route can't forget.
     if !matches!(*request.method(), Method::GET | Method::HEAD) {
@@ -489,7 +489,7 @@ async fn guard(State(service): State<Arc<Service>>, mut request: Request, next: 
             return failure(StatusCode::FORBIDDEN, "this credential is read-only");
         }
         if !service.allow(&identity.credential, Bucket::Write) {
-            return failure(StatusCode::TOO_MANY_REQUESTS, "too many writes");
+            return service.limited(&identity.credential, Bucket::Write, "too many writes");
         }
     }
     request.extensions_mut().insert(identity);
@@ -523,6 +523,37 @@ impl Service {
         } else {
             false
         }
+    }
+
+    /// How long until `credential`'s `bucket` holds a whole request again (RAL-244), in whole
+    /// seconds, at least 1: for the `Retry-After` of a request [`Service::allow`] just refused.
+    fn retry_after_s(&self, credential: &str, bucket: Bucket) -> u64 {
+        let per_second = match bucket {
+            Bucket::Request => self.limit.per_second,
+            Bucket::Write => self.limit.write_per_second,
+            Bucket::Heavy => self.limit.heavy_per_second,
+        };
+        if per_second <= 0.0 {
+            return 60;
+        }
+        let buckets = self.buckets.lock().expect("no panics hold this lock");
+        let level = buckets
+            .get(&(credential.to_owned(), bucket))
+            .map_or(0.0, |(level, _)| *level);
+        ((1.0 - level).max(0.0) / per_second)
+            .ceil()
+            .clamp(1.0, 3600.0) as u64
+    }
+
+    /// A 429 for a request the rate limit refused, saying when to retry (RAL-244), so a client
+    /// waits that long rather than guessing or giving up.
+    fn limited(&self, credential: &str, bucket: Bucket, message: &str) -> Response {
+        let mut response = failure(StatusCode::TOO_MANY_REQUESTS, message);
+        response.headers_mut().insert(
+            header::RETRY_AFTER,
+            HeaderValue::from(self.retry_after_s(credential, bucket)),
+        );
+        response
     }
 
     /// Whether an address may present a token: it hasn't used up its failed attempts.
@@ -1038,8 +1069,9 @@ async fn view(
     // A past state is replayed, which costs about as much as a check.
     let work = if query.as_of.is_some() {
         if !service.allow(&identity.credential, Bucket::Heavy) {
-            return failure(
-                StatusCode::TOO_MANY_REQUESTS,
+            return service.limited(
+                &identity.credential,
+                Bucket::Heavy,
                 "too many checks and past-state reads",
             );
         }
@@ -1087,8 +1119,9 @@ async fn check(
         _ => return failure(StatusCode::BAD_REQUEST, "seq and hash go together"),
     };
     if !service.allow(&identity.credential, Bucket::Heavy) {
-        return failure(
-            StatusCode::TOO_MANY_REQUESTS,
+        return service.limited(
+            &identity.credential,
+            Bucket::Heavy,
             "too many checks and past-state reads",
         );
     }
@@ -1155,8 +1188,9 @@ async fn designation(
     Extension(identity): Extension<Identity>,
 ) -> Response {
     if !service.allow(&identity.credential, Bucket::Heavy) {
-        return failure(
-            StatusCode::TOO_MANY_REQUESTS,
+        return service.limited(
+            &identity.credential,
+            Bucket::Heavy,
             "too many checks and past-state reads",
         );
     }
@@ -1195,8 +1229,9 @@ async fn verifications(
     Extension(identity): Extension<Identity>,
 ) -> Response {
     if !service.allow(&identity.credential, Bucket::Heavy) {
-        return failure(
-            StatusCode::TOO_MANY_REQUESTS,
+        return service.limited(
+            &identity.credential,
+            Bucket::Heavy,
             "too many checks and past-state reads",
         );
     }
@@ -1226,8 +1261,9 @@ async fn brief(
     Query(query): Query<BriefQuery>,
 ) -> Response {
     if !service.allow(&identity.credential, Bucket::Heavy) {
-        return failure(
-            StatusCode::TOO_MANY_REQUESTS,
+        return service.limited(
+            &identity.credential,
+            Bucket::Heavy,
             "too many checks and past-state reads",
         );
     }
@@ -1268,8 +1304,9 @@ async fn open_ids(
     Query(query): Query<OpenIdsQuery>,
 ) -> Response {
     if !service.allow(&identity.credential, Bucket::Heavy) {
-        return failure(
-            StatusCode::TOO_MANY_REQUESTS,
+        return service.limited(
+            &identity.credential,
+            Bucket::Heavy,
             "too many checks and past-state reads",
         );
     }
@@ -1300,8 +1337,9 @@ async fn handover(
     Extension(identity): Extension<Identity>,
 ) -> Response {
     if !service.allow(&identity.credential, Bucket::Heavy) {
-        return failure(
-            StatusCode::TOO_MANY_REQUESTS,
+        return service.limited(
+            &identity.credential,
+            Bucket::Heavy,
             "too many checks and past-state reads",
         );
     }
@@ -1335,8 +1373,9 @@ async fn waiting(
         Work::Read
     } else {
         if !service.allow(&identity.credential, Bucket::Heavy) {
-            return failure(
-                StatusCode::TOO_MANY_REQUESTS,
+            return service.limited(
+                &identity.credential,
+                Bucket::Heavy,
                 "too many checks and past-state reads",
             );
         }

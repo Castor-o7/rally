@@ -241,7 +241,40 @@ pub fn request(
     body: Option<&str>,
     extra_headers: &[(&str, &str)],
 ) -> Result<Reply, Box<dyn std::error::Error>> {
-    request_within(pairing, method, path, body, extra_headers, LIMITS)
+    let reply = request_within(pairing, method, path, body, extra_headers, LIMITS)?;
+    match rate_limit_wait(&reply) {
+        Some(wait) => {
+            std::thread::sleep(wait);
+            request_within(pairing, method, path, body, extra_headers, LIMITS)
+        }
+        None => Ok(reply),
+    }
+}
+
+/// [`request`] without its one wait on a rate-limit refusal (RAL-244): for a loop that backs off
+/// on its own (RAL-86), and for tests of that.
+pub fn request_once(
+    pairing: &Pairing,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+) -> Result<Reply, Box<dyn std::error::Error>> {
+    request_within(pairing, method, path, body, &[], LIMITS)
+}
+
+/// The longest a request waits for the rate limit before trying once more (RAL-244).
+pub const RATE_LIMIT_WAIT_MAX: Duration = Duration::from_secs(30);
+
+/// How long to wait before trying `reply`'s request once more (RAL-244): a 429 is refused by the
+/// rate limit before the service does anything, so a retry is safe even for a write. The wait is
+/// the service's `Retry-After`, or 1 s when it gave none. `None` for any other reply, or when it
+/// asked for longer than [`RATE_LIMIT_WAIT_MAX`]: then the caller is told at once.
+pub fn rate_limit_wait(reply: &Reply) -> Option<Duration> {
+    if reply.status != 429 {
+        return None;
+    }
+    let wait = Duration::from_millis(reply.retry_after_ms.unwrap_or(1_000));
+    (wait <= RATE_LIMIT_WAIT_MAX).then_some(wait)
 }
 
 /// [`request`], but given up after `total` overall rather than the usual deadline, for callers
@@ -518,6 +551,119 @@ mod tests {
         }
     }
 
+    /// A fake service that answers one connection after another, each with the next of `replies`
+    /// (RAL-244), counting the requests it took.
+    fn fake_service_seq(
+        replies: Vec<&'static [u8]>,
+    ) -> (Pairing, Arc<std::sync::atomic::AtomicUsize>) {
+        let generated = rcgen::generate_simple_self_signed(vec!["rally".to_owned()]).unwrap();
+        let der = generated.cert.der().clone();
+        let key = PrivatePkcs8KeyDer::from(generated.signing_key.serialize_der());
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let config = Arc::new(
+            ServerConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![der.clone()], key.into())
+                .unwrap(),
+        );
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let taken = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = Arc::clone(&taken);
+        std::thread::spawn(move || {
+            for reply in replies {
+                let Ok((socket, _)) = listener.accept() else {
+                    return;
+                };
+                let connection = ServerConnection::new(Arc::clone(&config)).unwrap();
+                let mut stream = StreamOwned::new(connection, socket);
+                let mut request = Vec::new();
+                let mut byte = [0u8; 1];
+                while !request.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap_or(0) == 1 {
+                    request.push(byte[0]);
+                }
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = stream.write_all(reply).and_then(|()| stream.flush());
+                stream.conn.send_close_notify();
+                let _ = stream.flush();
+            }
+        });
+        let pairing = Pairing {
+            address,
+            fingerprint: crate::access::fingerprint_of_der(&der),
+            token: "t".into(),
+        };
+        (pairing, taken)
+    }
+
+    const LIMITED_1S: &[u8] = b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\ncontent-length: 29\r\n\r\n{\"error\":\"too many requests\"}";
+    const FINE: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}";
+
+    /// RAL-244: a request the rate limit refuses waits the service's `Retry-After` once and is
+    /// sent again; the caller sees the answer.
+    #[test]
+    fn a_rate_limited_request_waits_once_and_gets_the_answer() {
+        let (pairing, taken) = fake_service_seq(vec![LIMITED_1S, FINE]);
+        let started = Instant::now();
+        let reply = request(&pairing, "GET", "/v1/stories", None, &[]).unwrap();
+        assert_eq!((reply.status, reply.body.as_str()), (200, "{}"));
+        assert!(
+            started.elapsed() >= Duration::from_secs(1),
+            "waited as asked"
+        );
+        assert_eq!(taken.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    /// RAL-244: refused again after the one wait, the 429 is the caller's, with its Retry-After;
+    /// there's no third try.
+    #[test]
+    fn a_request_refused_twice_gives_the_refusal_back() {
+        let (pairing, taken) = fake_service_seq(vec![LIMITED_1S, LIMITED_1S, FINE]);
+        let reply = request(&pairing, "GET", "/v1/stories", None, &[]).unwrap();
+        assert_eq!((reply.status, reply.retry_after_ms), (429, Some(1_000)));
+        assert_eq!(
+            taken.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "one wait, not two"
+        );
+    }
+
+    #[test]
+    fn the_rate_limit_wait_is_the_services_and_bounded() {
+        let reply = |status, retry_after_ms| Reply {
+            status,
+            body: String::new(),
+            retry_after_ms,
+            older_than: None,
+        };
+        assert_eq!(
+            rate_limit_wait(&reply(429, Some(7_000))),
+            Some(Duration::from_secs(7))
+        );
+        assert_eq!(
+            rate_limit_wait(&reply(429, None)),
+            Some(Duration::from_secs(1)),
+            "none given: 1 s"
+        );
+        assert_eq!(
+            rate_limit_wait(&reply(429, Some(30_000))),
+            Some(RATE_LIMIT_WAIT_MAX)
+        );
+        assert_eq!(
+            rate_limit_wait(&reply(429, Some(31_000))),
+            None,
+            "too long: told at once"
+        );
+        assert_eq!(
+            rate_limit_wait(&reply(503, Some(1_000))),
+            None,
+            "only the rate limit's 429"
+        );
+        assert_eq!(rate_limit_wait(&reply(200, None)), None);
+    }
+
     /// RAL-86: a fake service that refuses with 429 and `Retry-After`, then one that answers. The
     /// loop logs the refusal, waits as asked, and carries on to the answer.
     #[test]
@@ -549,7 +695,7 @@ mod tests {
                     return Err(Box::new(crate::retry::Fatal("done".into())));
                 }
                 let pairing = services.borrow_mut().remove(0);
-                let reply = request(&pairing, "GET", "/v1/export", None, &[])?;
+                let reply = request_once(&pairing, "GET", "/v1/export", None)?;
                 if reply.status == 200 {
                     Ok(reply.body)
                 } else {

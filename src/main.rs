@@ -1423,10 +1423,37 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(error) => {
+            if let Some(said) = rate_limited(error.as_ref()) {
+                eprintln!("rally: {}", escape_for_terminal(&said));
+                return ExitCode::from(EXIT_RATE_LIMITED);
+            }
             eprintln!("rally: {}", escape_for_terminal(&error.to_string()));
             ExitCode::FAILURE
         }
     }
+}
+
+/// The exit code of a command the service's rate limit refused even after one wait (RAL-244):
+/// sysexits' EX_TEMPFAIL, so a script can tell "try again later" from a real failure.
+const EXIT_RATE_LIMITED: u8 = 75;
+
+/// What to say for an error that's the rate limit's refusal (RAL-244), with when to retry; `None`
+/// for any other error.
+fn rate_limited(error: &(dyn std::error::Error + 'static)) -> Option<String> {
+    let refused = error.downcast_ref::<rally::retry::Refused>()?;
+    if refused.status != 429 {
+        return None;
+    }
+    let when = refused
+        .retry_after_ms
+        .map_or("in a few seconds".to_owned(), |ms| {
+            format!("in {} s", ms.div_ceil(1000))
+        });
+    Some(format!(
+        "the service is rate-limiting this credential ({}); waited once and was refused again; \
+         retry {when}",
+        refused.reason
+    ))
 }
 
 /// `rally wait-green` (RAL-185): pins the head, reads which checks to expect from the base's tip
@@ -6450,6 +6477,33 @@ fn now_ms() -> Result<i64, Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// RAL-244: a 429 after the client's one wait is said as the rate limit, with when to retry;
+    /// any other refusal isn't.
+    #[test]
+    fn a_rate_limited_error_says_when_to_retry() {
+        let refused = |status, retry_after_ms| rally::retry::Refused {
+            status,
+            reason: "too many requests".into(),
+            retry_after_ms,
+            older_service: false,
+        };
+        let said = rate_limited(&refused(429, Some(4_200))).unwrap();
+        assert!(
+            said.starts_with("the service is rate-limiting this credential (too many requests)"),
+            "{said}"
+        );
+        assert!(said.ends_with("retry in 5 s"), "{said}");
+        assert!(
+            rate_limited(&refused(429, None))
+                .unwrap()
+                .ends_with("retry in a few seconds")
+        );
+        assert_eq!(rate_limited(&refused(409, None)), None);
+        let other: Box<dyn std::error::Error> = "no pairing".into();
+        assert_eq!(rate_limited(other.as_ref()), None);
+        assert_eq!(EXIT_RATE_LIMITED, 75);
+    }
 
     /// RAL-224: a write whose outcome is unknown is resent with its key only to a service that
     /// keeps keys, up to three times; otherwise, or after those, it says what to check and the key.
