@@ -1810,3 +1810,8 @@ principles named were durable, accurate and reactive. Found in rally 0x7 by plus
   `not_open`; the wait says on standard error when it gives up; with tests for a tip with skipped push-only
   jobs, a check skipped on the tip but run on its parent, and the give-up line; and, against GitHub, a wait
   on a green Marshal pull request ends green and one on a merged pull request ends 5.
+- [ ] **RAL-240: `rally wait-green` ends when its pull request is merged or closed mid-wait.** From the watchman's
+  read of RAL-238 (12-18): the open-or-merged check ran once, at the start, so a pull request merged or closed
+  while a check was still pending waited out the cap. Done when: each poll reads the head and the state in one
+  `gh pr view`, and a merged or closed pull request ends that poll with exit 5, `not_open`; with a test where it
+  merges while a check is pending.
