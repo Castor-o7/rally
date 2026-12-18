@@ -1,5 +1,8 @@
 # Moving the muster from Muster's daemon to Marshal's (RAL-119, refreshed by RAL-197)
 
+**Addresses, 2026-12-17 (RAL-235):** Murph's LAN address has since moved from 192.168.1.241 to 192.168.1.245, and a1's
+from .229 to .202. The record below keeps the addresses as they were.
+
 **Status, 2026-11-17: Muster is retired (condition 5396), and the muster uses Marshal only.** What follows is
 the record of the move as it stood before that, kept as it was, except Marshal's bind, corrected below: since
 13:45 that day the daemon listens on `0.0.0.0`, not loopback (box, read 15:50 for RAL-203).

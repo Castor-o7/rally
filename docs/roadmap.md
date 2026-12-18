@@ -1696,6 +1696,11 @@ principles named were durable, accurate and reactive. Found in rally 0x7 by plus
   rule for Muster's retired port 6255, names the Rally-paired set `PAIRED_MACHINES` instead of `MUSTER_MACHINES`, and
   still limits 6155/6156 to `MARSHAL_CLIENTS` and 6300/22 to `PAIRED_MACHINES`; the installed file is kept here,
   byte for byte, as `deploy/murph/nftables.conf`, so a change to Murph's firewall is a reviewed diff.
+- [ ] **RAL-235: Murph's and a1's new LAN addresses: the firewall file and the docs follow.** Neither address was
+  reserved on the router, and both moved: Murph from .241 to .245 at its 2026-12-15 boot, and a1 from .229 to .202 by
+  2026-12-17, after which the firewall refused a1 until Josh changed the rules. Done when: `deploy/murph/nftables.conf`
+  is again byte-identical to Murph's `/etc/nftables.conf` (the allow lists name .202), `docs/deploy-murph.md` and
+  `docs/designation.md` give Murph's current address, and the dated records that name the old ones say so in a note.
 - [ ] **RAL-222: The digest honours corrected merges, and chases CI only where there is some.** From the 0xF
   triage (item 16, digest noise). Done when: an `annotate` or `correct` naming a merge record withdraws that
   merge from the digest, which doesn't list it as merged (it says it was corrected, by whom, with the note) and
