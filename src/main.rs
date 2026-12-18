@@ -1525,20 +1525,38 @@ fn wait_green(
     } else {
         (named.to_vec(), "--check".to_owned())
     };
+    // RAL-246: the hosted checks gate where the base has them; local/* is then reported only.
+    let (expected, local_reported) = rally::wait_green::gate(expected, !named.is_empty());
     // RAL-238: say up front what it waits for and when it gives up, so a watcher left running
     // says how long it will hold.
     eprintln!(
-        "rally wait-green: waiting on {pinned} for {}; {}",
+        "rally wait-green: waiting on {pinned} for {}{}; {}",
         if expected.is_empty() {
             "the checks on it".to_owned()
         } else {
             expected.join(", ")
         },
+        if local_reported {
+            "; local/* reported, not waited for (the hosted checks gate; name one with --check to wait for it)"
+        } else {
+            ""
+        },
         rally::wait_green::gives_up_at(std::time::SystemTime::now(), timeout_ms)
     );
     let head_now = |number: u64| move || web::pr_now(repo, number);
     let pr_head = pr.map(head_now);
-    let checks = || web::commit_checks(repo, &pinned);
+    // The wait sees only what gates; the reported-only local/* statuses are kept aside, as of the
+    // latest read, for the report.
+    let reported = std::cell::RefCell::new(Vec::<rally::wait_green::Check>::new());
+    let checks = || {
+        web::commit_checks(repo, &pinned).map(|all| {
+            let (aside, gating): (Vec<_>, Vec<_>) = all.into_iter().partition(|check| {
+                rally::wait_green::reported_only(check, &expected, local_reported)
+            });
+            *reported.borrow_mut() = aside;
+            gating
+        })
+    };
     let sleep = std::thread::sleep;
     let reads = rally::wait_green::Reads {
         head_now: pr_head
@@ -1560,6 +1578,30 @@ fn wait_green(
     }
     out["expected"] = json!(expected);
     out["expected_from"] = json!(expected_from);
+    let reported = reported.into_inner();
+    if local_reported {
+        out["reported_only"] = json!(
+            reported
+                .iter()
+                .map(|check| json!({"name": check.name, "state": check.state, "url": check.url}))
+                .collect::<Vec<_>>()
+        );
+        // A finished local red must be impossible to miss, though it isn't the gate.
+        let reds = rally::wait_green::finished_red(&reported);
+        out["local_red"] = json!(reds.iter().map(|check| &check.name).collect::<Vec<_>>());
+        for red in &reds {
+            eprintln!(
+                "rally wait-green: {} {} on Murph; not the gate, but look: {}",
+                red.name,
+                if red.state == "failure" {
+                    "failed".to_owned()
+                } else {
+                    format!("ended {}", red.state)
+                },
+                red.url.as_deref().unwrap_or("(no address given)")
+            );
+        }
+    }
     Ok((ended.code(), out))
 }
 
