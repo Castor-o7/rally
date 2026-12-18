@@ -43,7 +43,10 @@ DEFAULT_SLOTS = 2
 # from this file before each prune (like the slots); and how long one may go unused.
 TARGET_CAP_FILE = Path(os.environ.get("CI_LOCAL_TARGET_CAP_FILE",
                                       HOME / ".config" / "ci-local.target-cap"))
-DEFAULT_TARGET_CAP_GB = 60
+# Sized from 12-18's targets (RAL-249): marshal's four 71 G, rally's 29 G, RootyRoopsDAW's 5.9 G, so
+# about 106 G for the repositories it builds. Under that, every prune would evict a target the next
+# run rebuilds.
+DEFAULT_TARGET_CAP_GB = 120
 TARGET_IDLE_DAYS = 14
 PRUNE_EVERY = 3600              # seconds between prunes while serving
 USED_STAMP = ".ci-local-used"   # touched in a target directory each time a job takes it

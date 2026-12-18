@@ -138,7 +138,10 @@ and hourly, in this order:
 1. every target of a repository no longer in `repos.toml`;
 2. a target no job has taken in 14 days (each job stamps `.ci-local-used` when it takes its directory);
 3. while the rest are over the cap, the least recently used. The cap is the number of GB in
-   `~/.config/ci-local.target-cap` (default 60), read before each prune.
+   `~/.config/ci-local.target-cap` (default 120), read before each prune. The cap must hold what the
+   current repositories build, or each prune evicts a target the next run rebuilds: on 12-18 marshal's
+   four targets were 71 G, rally's 29 G and RootyRoopsDAW's 5.9 G, about 106 G together. A repository
+   added to `repos.toml` adds its targets; raise the cap file with it.
 
 A target a run holds is never removed: the prune takes its target lock without waiting and skips it if it
 can't, so a run that starts meanwhile waits for the removal instead. A removed target costs its job one
@@ -146,7 +149,9 @@ build from scratch.
 
 **Report only until it's turned on.** Without `serve --prune-targets` the prune only says what it would
 remove: `targets: would remove <path> (<size> G, <why>); report only`, and a summary line. The lamplighter
-turns removal on in the unit after reading one such report. With it, each removal is one journal line,
+reads one such report-only pass (or `ci_local.py targets`) before adding `--prune-targets` to the unit,
+checking that it would remove only what should go and that the cap leaves every current repository's
+targets in place. With it, each removal is one journal line,
 `targets: removed <path> (<size> G, <why>)`. `ci_local.py targets` prints a report now; `targets --remove`
 acts on it.
 
