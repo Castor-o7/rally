@@ -3,7 +3,7 @@
 #   install -D -m 644 deploy/murph/ci-local.service ~/.config/systemd/user/ci-local.service
 #   systemctl --user daemon-reload && systemctl --user enable --now ci-local
 [Unit]
-Description=ci-local: CI for rally, marshal, muster and RootyRoopsDAW on this machine
+Description=ci-local: CI for rally, marshal and RootyRoopsDAW on this machine
 After=network-online.target
 
 [Service]
@@ -11,7 +11,7 @@ After=network-online.target
 # so an unmerged branch can't change what the runner does.
 ExecStart=/usr/bin/python3 %h/.local/share/ci-local/ci_local.py serve
 Environment=PATH=%h/.cargo/bin:%h/.local/bin:/usr/local/bin:/usr/bin
-# A fine-grained token: commit statuses read/write and contents read, on the four repositories only.
+# A fine-grained token: commit statuses read/write and contents read, on the three repositories only.
 Environment=CI_LOCAL_TOKEN_FILE=%h/.config/ci-local/token
 Restart=on-failure
 RestartSec=30

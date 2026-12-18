@@ -1832,3 +1832,14 @@ principles named were durable, accurate and reactive. Found in rally 0x7 by plus
   deploy is a day old; the check closes only the items it raised, when they clear; it writes a status file for
   the lamplighter's health lamp (shape in docs/marshal-pin-check.md); a user timer runs it every 15 minutes;
   with tests in CI on a fake `/proc`, a scratch repository and stand-ins for `rally` and the roster.
+- [ ] **RAL-236: ci-local says so when GitHub refuses its token.** From the lamplighter (12-18): from 11-24 the
+  runner's token was dead, and every 60 s poll of every repository was refused (`401 Bad credentials`), about 4,960
+  log lines a day, with nobody told. Done when: a 401 backs off, doubling from 2 minutes to at most 30, and stops
+  asking the other repositories; a 403 that's a rate limit (secondary: `Retry-After`, or a body naming a rate or
+  abuse limit) waits `Retry-After` or five minutes and raises nothing; any other 403 skips that repository only,
+  and raises the alarm only when every repository answers so (the watchman's read, 12-18); one urgent action is raised in
+  the operator's Rally inbox per outage, kept across a restart, retried if Rally can't take it, and closed by
+  ci-local at the first answer; a line is logged per change, not per poll; a refused token asks again without one
+  whether a repository is public, so `local/ci-config` doesn't fail on it; muster, retired and private, leaves
+  `repos.toml`, and docs/ci-local.md stops calling it watched or public; with tests against a fake GitHub that
+  answers 401 then 200, and a stand-in `rally`.
