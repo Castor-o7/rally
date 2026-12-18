@@ -128,6 +128,36 @@ Murph has 32 GB, no swap, and `/tmp` in RAM, and Josh plays DiscoSim on it.
 - **While Josh's DiscoSim window is open**, jobs don't stop. They run one at a time, at `nice 19`,
   with CPU capped at 200%. Pausing would bring back the bottleneck this replaced.
 
+## Target directories: the bound (RAL-248)
+
+The cargo target directories (`~/.cache/ci/target/<repo>/<job>`) are kept between runs so builds are
+incremental, and nothing removed them: on 12-18 they held 119 G (marshal 71, rally 29, muster 14 though
+muster had left `repos.toml`, RootyRoopsDAW 5.9) with the disk at 77%. Now the runner prunes them at start
+and hourly, in this order:
+
+1. every target of a repository no longer in `repos.toml`;
+2. a target no job has taken in 14 days (each job stamps `.ci-local-used` when it takes its directory);
+3. while the rest are over the cap, the least recently used. The cap is the number of GB in
+   `~/.config/ci-local.target-cap` (default 60), read before each prune.
+
+A target a run holds is never removed: the prune takes its target lock without waiting and skips it if it
+can't, so a run that starts meanwhile waits for the removal instead. A removed target costs its job one
+build from scratch.
+
+**Report only until it's turned on.** Without `serve --prune-targets` the prune only says what it would
+remove: `targets: would remove <path> (<size> G, <why>); report only`, and a summary line. The lamplighter
+turns removal on in the unit after reading one such report. With it, each removal is one journal line,
+`targets: removed <path> (<size> G, <why>)`. `ci_local.py targets` prints a report now; `targets --remove`
+acts on it.
+
+**Why this has guards of its own.** A script's delete isn't seen by Claude Code's safety check, so nothing
+but the code stops it removing the wrong thing. On 12-18, before this merged, a unit-test run of it pruned
+the live `~/.cache/ci/target` (build cache only; a `serve()` test hadn't redirected the root). So:
+`prune_targets` takes its root as an argument and never reads one from the module; `serve` prunes only a
+root it's given; the tests run with `CI_LOCAL_ROOT` and the config files pointed at a scratch dir before
+`ci_local` is imported; and every directory a test removes is checked to be inside a temp dir, failing the
+run otherwise.
+
 ## The queue
 
 Each job name has one target directory per repository, so a repository's `check` runs one at a time

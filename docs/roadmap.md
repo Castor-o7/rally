@@ -1893,3 +1893,11 @@ principles named were durable, accurate and reactive. Found in rally 0x7 by plus
   where it has only `local/*` (RootyRoopsDAW), they gate as before; the start line says so; a finished red
   `local/*` is listed in `local_red` and said on standard error with its address; docs/wait-green.md says which
   checks gate and why in one paragraph; with unit tests for each case and the CLI test updated.
+- [ ] **RAL-248: ci-local bounds its target directories: drops retired repositories' and caps the rest, said in the journal.**
+  From the lamplighter's measurement (12-18): `~/.cache/ci/target` held 119 G (muster's 14 G though it had left
+  `repos.toml`) with the disk at 77%; ci-local removed only work and tmp directories. Done when: at start and hourly
+  it drops a retired repository's targets, then targets unused 14 days, then the least recently used while over the
+  cap (`~/.config/ci-local.target-cap`, default 60 G); never one a run holds; report-only until `serve
+  --prune-targets`, each removal one line with path and size; `prune_targets` takes its root as an argument; and the
+  tests can't reach the live root (a scratch root set before import, and a guard failing the run on any removal
+  outside a temp dir). The watchman's conditions after 1.64, when a test run of this pruned the live root.

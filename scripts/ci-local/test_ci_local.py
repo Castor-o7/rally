@@ -1,8 +1,10 @@
 """Tests for ci-local (RAL-144). Run: python3 -m unittest discover -s scripts/ci-local"""
 
+import atexit
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -15,7 +17,83 @@ from email.message import Message
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+# Never the live runner's: its root (target directories, locks, state), its slots and its target
+# cap are set to a scratch directory before ci_local reads them at import, so no test here can
+# reach them, whichever function it calls (RAL-248: a serve() test without its own ROOT pruned
+# the live ~/.cache/ci/target on 12-18).
+# Under ~/.cache, as the runner's own root is: nothing builds in /tmp. Short, for socket paths.
+_SCRATCH = tempfile.mkdtemp(prefix="clt-", dir=Path.home() / ".cache")
+atexit.register(shutil.rmtree, _SCRATCH, True)
+os.environ["CI_LOCAL_ROOT"] = os.path.join(_SCRATCH, "ci")
+os.environ["CI_LOCAL_SLOTS_FILE"] = os.path.join(_SCRATCH, "slots")
+os.environ["CI_LOCAL_TARGET_CAP_FILE"] = os.path.join(_SCRATCH, "target-cap")
 import ci_local  # noqa: E402
+
+assert not str(ci_local.ROOT).startswith(str(Path.home() / ".cache" / "ci")), ci_local.ROOT
+
+
+# RAL-248: every directory any test here removes, through shutil.rmtree or os.rmdir, must be inside
+# the scratch dir or the system temp dir. Anything else is recorded, and tearDownModule fails the
+# run, whichever test did it.
+_ALLOWED = (os.path.realpath(_SCRATCH), os.path.realpath(tempfile.gettempdir()))
+_OUTSIDE: list[str] = []
+_real_rmtree, _real_rmdir = shutil.rmtree, os.rmdir
+
+
+def _check(path) -> None:
+    if isinstance(path, (str, os.PathLike)) and os.path.isabs(os.fspath(path)):
+        real = os.path.realpath(os.fspath(path))
+        if not any(real == a or real.startswith(a + os.sep) for a in _ALLOWED):
+            _OUTSIDE.append(real)
+
+
+def _guarded_rmtree(path, *args, **kwargs):
+    _check(path)
+    if _OUTSIDE and _OUTSIDE[-1] == os.path.realpath(os.fspath(path)):
+        return None     # recorded, and never done
+    return _real_rmtree(path, *args, **kwargs)
+
+
+def _guarded_rmdir(path, *args, **kwargs):
+    if kwargs.get("dir_fd") is None:
+        _check(path)
+        if _OUTSIDE and _OUTSIDE[-1] == os.path.realpath(os.fspath(path)):
+            return None
+    return _real_rmdir(path, *args, **kwargs)
+
+
+shutil.rmtree = _guarded_rmtree
+os.rmdir = _guarded_rmdir
+
+
+def tearDownModule():
+    shutil.rmtree, os.rmdir = _real_rmtree, _real_rmdir
+    if _OUTSIDE:
+        raise AssertionError(f"tests removed directories outside their temp dirs: {_OUTSIDE}")
+
+
+class DeleteGuardTests(unittest.TestCase):
+    """The guard above works: a removal outside the temp dirs is recorded, and not done."""
+
+    def test_a_removal_outside_is_caught_and_not_done(self):
+        outside = Path.home() / ".cache" / "ci-local-guard-probe-not-made"
+        before = list(_OUTSIDE)
+        shutil.rmtree(outside, ignore_errors=True)
+        self.assertEqual(_OUTSIDE[len(before):], [os.path.realpath(outside)])
+        del _OUTSIDE[len(before):]
+        inside = Path(_SCRATCH) / "probe"
+        inside.mkdir()
+        shutil.rmtree(inside)
+        self.assertFalse(inside.exists())
+        self.assertEqual(_OUTSIDE, before)
+
+
+class LiveRootFenceTests(unittest.TestCase):
+    """RAL-248: the tests run against a scratch root, never the live runner's."""
+
+    def test_the_root_and_the_files_are_scratch(self):
+        for path in (ci_local.ROOT, ci_local.SLOTS_FILE, ci_local.TARGET_CAP_FILE):
+            self.assertTrue(str(path).startswith(_SCRATCH), path)
 
 
 def write(root: Path, rel: str, text: str) -> None:
@@ -790,6 +868,145 @@ class StateTests(unittest.TestCase):
             self.assertFalse(again.done("rally@" + "b" * 40))
 
 
+class PruneTargetsTests(unittest.TestCase):
+    """RAL-248: the cargo target directories stay bounded, by ci-local itself. Every call names its
+    own temp root: prune_targets never reads one from the module."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(dir=_SCRATCH)
+        self.root = Path(self.tmp.name) / "ci"
+        self.old = (ci_local.TARGET_CAP_FILE, ci_local.log)
+        ci_local.TARGET_CAP_FILE = Path(self.tmp.name) / "cap"
+        self.logged = []
+        ci_local.log = lambda *parts: self.logged.append(" ".join(map(str, parts)))
+        self.now = time.time()
+
+    def tearDown(self):
+        ci_local.TARGET_CAP_FILE, ci_local.log = self.old
+        self.tmp.cleanup()
+
+    def target(self, name, job, kb, days_ago):
+        d = self.root / "target" / name / job
+        (d / "debug").mkdir(parents=True)
+        (d / "debug" / "blob").write_bytes(os.urandom(kb * 1024))
+        stamp = d / ci_local.USED_STAMP
+        stamp.touch()
+        at = self.now - days_ago * 86400
+        os.utime(stamp, (at, at))
+        return d
+
+    def five(self):
+        return {
+            "muster": self.target("muster", "check", 8, 1),              # left repos.toml
+            "idle": self.target("rally", "dependency-audit", 8, 20),     # unused 20 days
+            "old": self.target("marshal", "conformance", 40, 3),         # least recently used
+            "mid": self.target("marshal", "check", 40, 2),
+            "new": self.target("rally", "check", 40, 0),
+        }
+
+    REPOS = {"marshal": "x/marshal", "rally": "x/rally"}
+
+    def test_report_only_removes_nothing_and_says_what_it_would(self):
+        t = self.five()
+        ci_local.TARGET_CAP_FILE.write_text("0.0001\n")              # 100 KB
+        done = ci_local.prune_targets(self.root, self.REPOS, now=self.now)
+        self.assertFalse(done["removed"])
+        self.assertEqual(done["retired"], ["muster/check"])
+        self.assertTrue(all(p.exists() for p in t.values()))
+        would = [l for l in self.logged if "would remove" in l]
+        self.assertEqual(len(would), 3)
+        self.assertIn(f"would remove {t['muster']} (0.0 G, not in repos.toml); report only", would[0])
+        self.assertIn("report only, would have dropped retired muster/check", self.logged[-1])
+
+    def test_retired_idle_and_over_the_cap_go_in_that_order(self):
+        t = self.five()
+        ci_local.TARGET_CAP_FILE.write_text("0.0001\n")              # 100 KB
+        done = ci_local.prune_targets(self.root, self.REPOS, remove=True, now=self.now)
+        self.assertEqual(done["retired"], ["muster/check"])
+        self.assertEqual(done["idle"], ["rally/dependency-audit"])
+        self.assertEqual(done["over_cap"], ["marshal/conformance"])
+        self.assertFalse(t["muster"].exists() or t["idle"].exists() or t["old"].exists())
+        self.assertFalse((self.root / "target" / "muster").exists())
+        self.assertTrue(t["mid"].exists() and t["new"].exists())
+        self.assertLessEqual(done["total_gb"], done["cap_gb"])
+        # One line per removal, with its path and size, and one summing up.
+        removed = [l for l in self.logged if l.startswith("targets: removed ")]
+        self.assertEqual(len(removed), 3)
+        self.assertIn(f"targets: removed {t['old']} (0.0 G, least recently used, over the cap)",
+                      removed)
+        line = self.logged[-1]
+        for said in ("dropped retired muster/check", "dropped unused 14d rally/dependency-audit",
+                     "dropped over the cap marshal/conformance", "G cap"):
+            self.assertIn(said, line)
+        # Within the bound: nothing done, nothing said.
+        self.logged.clear()
+        done = ci_local.prune_targets(self.root, self.REPOS, remove=True, now=self.now)
+        self.assertEqual(done["retired"] + done["idle"] + done["over_cap"], [])
+        self.assertEqual(self.logged, [])
+
+    def test_a_target_a_run_holds_is_kept(self):
+        held = self.target("muster", "check", 8, 1)
+        fd = ci_local.target_free(self.root, "muster", "check")
+        job = subprocess.Popen(["sleep", "30"], pass_fds=(fd,))
+        os.close(fd)
+        try:
+            done = ci_local.prune_targets(self.root, {"rally": "x/rally"}, remove=True,
+                                          now=self.now)
+            self.assertEqual(done["held"], ["muster/check"])
+            self.assertTrue(held.exists())
+            self.assertIn("kept, in use muster/check", self.logged[-1])
+        finally:
+            job.kill()
+            job.wait()
+        done = ci_local.prune_targets(self.root, {"rally": "x/rally"}, remove=True, now=self.now)
+        self.assertEqual(done["retired"], ["muster/check"])
+        self.assertFalse(held.exists())
+
+    def test_no_repositories_prunes_nothing(self):
+        kept = self.target("rally", "check", 8, 0)
+        done = ci_local.prune_targets(self.root, {}, remove=True, now=self.now)
+        self.assertEqual(done["retired"], [])
+        self.assertTrue(kept.exists())
+
+    def test_serve_prunes_only_a_root_it_is_given(self):
+        calls = []
+        old = ci_local.prune_targets
+        ci_local.prune_targets = lambda *a, **k: calls.append((a, k)) or {}
+        try:
+            class Gh:
+                def backoff_seconds(self):
+                    return 0.0
+
+                def heads(self, full):
+                    return []
+            alarm = ci_local.TokenAlarm(Path(self.tmp.name) / "alarm.json",
+                                        inbox=lambda *a: {"recorded": 1})
+            state = ci_local.State(Path(self.tmp.name) / "s.json")
+            ci_local.serve({"rally": "x/rally"}, Gh(), state, alarm=alarm,
+                           sleep=lambda _: None, polls=1)
+            self.assertEqual(calls, [])
+            ci_local.serve({"rally": "x/rally"}, Gh(), state, alarm=alarm,
+                           sleep=lambda _: None, polls=1, prune_root=self.root)
+            self.assertEqual(calls, [((self.root, {"rally": "x/rally"}), {"remove": False})])
+        finally:
+            ci_local.prune_targets = old
+
+    def test_the_cap_file_and_the_default(self):
+        self.assertEqual(ci_local.target_cap_gb(), ci_local.DEFAULT_TARGET_CAP_GB)
+        ci_local.TARGET_CAP_FILE.write_text("80\n")
+        self.assertEqual(ci_local.target_cap_gb(), 80.0)
+        for bad in ("0", "-5", "lots"):
+            ci_local.TARGET_CAP_FILE.write_text(bad)
+            self.assertEqual(ci_local.target_cap_gb(), ci_local.DEFAULT_TARGET_CAP_GB)
+
+    def test_a_job_marks_its_target_used(self):
+        ci_local.mark_target_used("rally", "check")
+        stamp = ci_local.ROOT / "target" / "rally" / "check" / ci_local.USED_STAMP
+        self.assertTrue(str(stamp).startswith(_SCRATCH))
+        self.assertTrue(stamp.exists())
+        self.assertAlmostEqual(ci_local.last_used(stamp.parent), time.time(), delta=5)
+
+
 class QueueTests(unittest.TestCase):
     """RAL-247: the target directories' queue: main first, first-come, a dropped head leaves."""
 
@@ -976,7 +1193,7 @@ class EndToEndTests(unittest.TestCase):
     """A real repository, a real scope: a passing job, a failing one and a timed-out one."""
 
     def test_run_commit_against_a_local_repository(self):
-        with tempfile.TemporaryDirectory(dir=Path.home() / ".cache") as d:
+        with tempfile.TemporaryDirectory(dir=_SCRATCH) as d:
             d = Path(d)
             repo = d / "src"
             repo.mkdir()
