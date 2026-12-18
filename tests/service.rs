@@ -460,6 +460,31 @@ fn a_flooding_credential_is_limited_without_affecting_another() {
     assert_eq!(statuses[..5], [200; 5]);
     assert_eq!(statuses[5..], [429; 2]);
     assert_eq!(call(&murph, "GET", "/v1/teams", None).status, 200);
+    // RAL-244: the refusal says when a request will be taken again: 1 / 0.001 per second.
+    let refused = call(&a1, "GET", "/v1/teams", None);
+    assert_eq!(
+        (refused.status, refused.retry_after_ms),
+        (429, Some(1_000_000))
+    );
+}
+
+/// RAL-244: a client the rate limit refuses waits the service's Retry-After once and is answered,
+/// so a sweep of reads slows down instead of breaking.
+#[test]
+fn a_rate_limited_read_waits_out_the_retry_after_and_is_answered() {
+    let service = start_with(&["--burst", "1", "--per-second", "1", "--min-free-bytes", "0"]);
+    let a1 = service.add("a1", false);
+    assert_eq!(call(&a1, "GET", "/v1/teams", None).status, 200);
+    let started = std::time::Instant::now();
+    let second = call(&a1, "GET", "/v1/teams", None);
+    assert_eq!(second.status, 200, "{}", second.body);
+    assert!(
+        started.elapsed() >= std::time::Duration::from_millis(900),
+        "it waited"
+    );
+    // The service's own answer, without the client's wait: a 429 with Retry-After 1.
+    let raw = rally::client::request_once(&a1, "GET", "/v1/teams", None).unwrap();
+    assert_eq!((raw.status, raw.retry_after_ms), (429, Some(1_000)));
 }
 
 #[test]
