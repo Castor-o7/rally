@@ -1843,6 +1843,13 @@ principles named were durable, accurate and reactive. Found in rally 0x7 by plus
   whether a repository is public, so `local/ci-config` doesn't fail on it; muster, retired and private, leaves
   `repos.toml`, and docs/ci-local.md stops calling it watched or public; with tests against a fake GitHub that
   answers 401 then 200, and a stand-in `rally`.
+- [ ] **RAL-245: `rally records`: the ledger's records as JSON lines from /v1/export, paged, with --after, --change
+  and --since.** From the watchman (12-18): the night summary's "merges since 06:00" took 419 `rally show` reads,
+  which tripped the rate limit (issue 1.59); the export is about 35 pages for the whole ledger. Done when: `rally
+  records` prints `{"seq","hash","record"}` per line, oldest first, reading every page from --after to the head its
+  first page named; --change is checked against the ledger's own changes; --since takes ms, RFC 3339 or a span;
+  the untrusted-text notice goes to stderr; works with --db; docs/service.md says who can read the export and what
+  it carries; with unit tests of the sweep and the times, and a service test through a read-only pairing.
 - [ ] **RAL-243: marshal-pin-check fetches into its own mirror, and says "ok" is false while windows are
   behind.** From the watchman's read of RAL-241 (12-18): the 15-minute check ran `git fetch castor main` in
   `~/src/marshal`, a checkout teams and the watchman use, where it could hold a ref lock mid-command; and its

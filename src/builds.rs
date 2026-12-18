@@ -122,6 +122,7 @@ pub const CLIENT_MODULES: &[&str] = &[
     "merge_check",
     "merge_notes",
     "rebased",
+    "records",
     "resume",
     "retry",
     "roadmaps",

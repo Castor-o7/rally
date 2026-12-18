@@ -1113,6 +1113,22 @@ enum Command {
         #[arg(long)]
         before: Option<u64>,
     },
+    /// The ledger's records, oldest first, one JSON object per line: `{"seq", "hash", "record"}`
+    /// (RAL-245). For sweeps: the whole ledger is a few dozen reads of the export. Every page from
+    /// --after on is read, and --change and --since are applied to each record. Not `rally record`,
+    /// which is one team's history.
+    Records {
+        /// Start after this record.
+        #[arg(long, default_value_t = 0)]
+        after: u64,
+        /// Only these changes, such as merge or new_story; comma-separated or given again.
+        #[arg(long, value_delimiter = ',')]
+        change: Vec<String>,
+        /// Only records at or after this time: milliseconds since the epoch, an RFC 3339 time such
+        /// as 2026-12-17T06:00:00-05:00, or a span back from now such as 12h or 2d.
+        #[arg(long)]
+        since: Option<String>,
+    },
     /// Everything recorded about a team, oldest first: its declared states, its stories' records
     /// while it held them, and blockers by or on it, each with teams' annotations beside it (RAL-19).
     Record {
@@ -4967,6 +4983,45 @@ fn run(cli: Cli) -> Result<String, Box<dyn std::error::Error>> {
             return backend.read(&path, as_of, &page, |ledger, page| {
                 views::teams(ledger, team.as_deref(), page)
             });
+        }
+        Command::Records {
+            after,
+            change,
+            since,
+        } => {
+            for name in &change {
+                rally::records::known_change(name)?;
+            }
+            let since_ms = match since.as_deref() {
+                Some(text) => Some(rally::records::parse_since(text, now_ms()?)?),
+                None => None,
+            };
+            let filter = rally::records::Filter {
+                changes: change,
+                since_ms,
+            };
+            let backend = Backend::choose(location.as_ref(), &config_path(cli.config)?, false)?;
+            let fetch = |after: u64| -> Result<Value, Box<dyn std::error::Error>> {
+                match &backend {
+                    Backend::Service(pairing) => reply_value(&client::request(
+                        pairing,
+                        "GET",
+                        &format!("/v1/export?after={after}"),
+                        None,
+                        &[],
+                    )?),
+                    Backend::File(store) => {
+                        let (records, head) = store.export(after)?;
+                        Ok(json!({"records": records, "head": head}))
+                    }
+                }
+            };
+            let mut lines = Vec::new();
+            rally::records::sweep(after, &filter, fetch, |record| {
+                lines.push(record.to_string());
+            })?;
+            eprintln!("rally records: {}", views::UNTRUSTED_TEXT);
+            return Ok(lines.join("\n"));
         }
         Command::Record { team, as_of, after } => {
             let backend = Backend::choose(location.as_ref(), &config_path(cli.config)?, false)?;

@@ -51,6 +51,7 @@ pub mod next;
 pub mod rally_room;
 pub mod rebased;
 pub mod record;
+pub mod records;
 pub mod resume;
 pub mod retry;
 pub mod roadmaps;
