@@ -1428,6 +1428,18 @@ fn wait_green(
     let pr: Option<u64> = target.parse().ok().filter(|_| !full(target));
     let (pinned, base) = match pr {
         Some(number) => {
+            // RAL-238: a merged or closed pull request gets no more checks; waiting on one only
+            // held the watcher to its timeout.
+            if let Some(state) = web::pr_closed_state(repo, number)? {
+                let state = state.to_lowercase();
+                let ended = rally::wait_green::Ended::NotOpen(state.clone());
+                let out = json!({
+                    "kind": "observed", "recorded": false, "verdict": ended.word(), "pr": number,
+                    "repo": repo, "state": state,
+                    "said": format!("pull request {number} is {state}, so there's nothing to wait for"),
+                });
+                return Ok((ended.code(), out));
+            }
             let (now, base) = web::pr_head_and_base(repo, number)?;
             if let Some(wanted) = head.filter(|wanted| *wanted != now) {
                 let out = json!({
@@ -1451,22 +1463,30 @@ fn wait_green(
         // have been posted yet, and the parent's long have.
         let tip = web::branch_tip(repo, &base)?;
         let parent = web::first_parent(repo, &tip)?;
-        let mut names: Vec<String> = Vec::new();
+        let mut on_base = Vec::new();
         for commit in std::iter::once(&tip).chain(parent.as_ref()) {
-            for check in web::commit_checks(repo, commit)? {
-                if !names.contains(&check.name) {
-                    names.push(check.name);
-                }
-            }
+            on_base.push(web::commit_checks(repo, commit)?);
         }
-        names.sort();
         (
-            names,
-            format!("the checks on {base}'s tip, {tip}, and its first parent"),
+            rally::wait_green::expected_names(&on_base),
+            format!(
+                "the checks that ran on {base}'s tip, {tip}, and its first parent (not those skipped there)"
+            ),
         )
     } else {
         (named.to_vec(), "--check".to_owned())
     };
+    // RAL-238: say up front what it waits for and when it gives up, so a watcher left running
+    // says how long it will hold.
+    eprintln!(
+        "rally wait-green: waiting on {pinned} for {}; {}",
+        if expected.is_empty() {
+            "the checks on it".to_owned()
+        } else {
+            expected.join(", ")
+        },
+        rally::wait_green::gives_up_at(std::time::SystemTime::now(), timeout_ms)
+    );
     let head_now = |number: u64| move || web::pr_head_and_base(repo, number).map(|(head, _)| head);
     let pr_head = pr.map(head_now);
     let checks = || web::commit_checks(repo, &pinned);
