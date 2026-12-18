@@ -1487,14 +1487,14 @@ fn wait_green(
         },
         rally::wait_green::gives_up_at(std::time::SystemTime::now(), timeout_ms)
     );
-    let head_now = |number: u64| move || web::pr_head_and_base(repo, number).map(|(head, _)| head);
+    let head_now = |number: u64| move || web::pr_now(repo, number);
     let pr_head = pr.map(head_now);
     let checks = || web::commit_checks(repo, &pinned);
     let sleep = std::thread::sleep;
     let reads = rally::wait_green::Reads {
         head_now: pr_head
             .as_ref()
-            .map(|f| f as &dyn Fn() -> Result<String, String>),
+            .map(|f| f as &dyn Fn() -> Result<rally::wait_green::PrNow, String>),
         checks: &checks,
         sleep: &sleep,
     };

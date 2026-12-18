@@ -1311,6 +1311,34 @@ pub fn pr_closed_state(repo: &str, pr: u64) -> Result<Option<String>, String> {
     }
 }
 
+/// A pull request's head and, if it's no longer open, its state, lowercased (RAL-240): what a
+/// wait reads each poll, in one `gh pr view`.
+pub fn pr_now(repo: &str, pr: u64) -> Result<crate::wait_green::PrNow, String> {
+    let out = run_gh(&[
+        "pr",
+        "view",
+        &pr.to_string(),
+        "--repo",
+        repo,
+        "--json",
+        "headRefOid,state",
+    ])?;
+    let value: Value = serde_json::from_str(out.trim())
+        .map_err(|_| "gh returned a pull request that can't be read")?;
+    let head = value["headRefOid"].as_str().unwrap_or_default();
+    if !crate::ledger::is_full_commit(head) {
+        return Err(format!("gh gave no head for pull request {pr}"));
+    }
+    let closed = match value["state"].as_str() {
+        None | Some("OPEN") => None,
+        Some(state) => Some(state.to_lowercase()),
+    };
+    Ok(crate::wait_green::PrNow {
+        head: head.to_owned(),
+        closed,
+    })
+}
+
 /// A pull request's head commit and base branch (RAL-185), read-only through `gh pr view`.
 pub fn pr_head_and_base(repo: &str, pr: u64) -> Result<(String, String), String> {
     let out = run_gh(&[

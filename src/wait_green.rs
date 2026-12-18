@@ -202,10 +202,19 @@ impl Ended {
     }
 }
 
+/// A pull request as it stands now: its head, and its state if it's no longer open.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrNow {
+    pub head: String,
+    /// `None` while it's open; else `merged` or `closed` (RAL-240).
+    pub closed: Option<String>,
+}
+
 /// What the wait reads, given so a test can stand in for GitHub.
 pub struct Reads<'a> {
-    /// The pull request's head now, for a wait on a pull request; `None` for a commit.
-    pub head_now: Option<&'a dyn Fn() -> Result<String, String>>,
+    /// The pull request now, for a wait on a pull request; `None` for a commit. Read each poll,
+    /// so a move, a merge or a close mid-wait ends it (RAL-240).
+    pub head_now: Option<&'a dyn Fn() -> Result<PrNow, String>>,
     /// The checks on the pinned head.
     pub checks: &'a dyn Fn() -> Result<Vec<Check>, String>,
     pub sleep: &'a dyn Fn(Duration),
@@ -234,7 +243,11 @@ pub fn wait(
     let ended = loop {
         if let Some(head_now) = reads.head_now {
             match head_now() {
-                Ok(now) if now != head => break Ended::Moved(now),
+                Ok(PrNow {
+                    closed: Some(state),
+                    ..
+                }) => break Ended::NotOpen(state),
+                Ok(now) if now.head != head => break Ended::Moved(now.head),
                 Ok(_) => head_error = None,
                 Err(error) => head_error = Some(error),
             }
@@ -456,7 +469,7 @@ mod tests {
         slept: &'a Cell<u32>,
     ) -> (
         impl Fn() -> Result<Vec<Check>, String> + 'a,
-        impl Fn() -> Result<String, String> + 'a,
+        impl Fn() -> Result<PrNow, String> + 'a,
         impl Fn(Duration) + 'a,
     ) {
         let checks = move || {
@@ -467,13 +480,16 @@ mod tests {
                 steps[0].clone()
             })
         };
+        // A head of "merged" or "closed" stands for the pull request in that state.
         let head = move || {
             let mut heads = heads.borrow_mut();
-            Ok(if heads.len() > 1 {
+            let head = if heads.len() > 1 {
                 heads.remove(0)
             } else {
                 heads[0].clone()
-            })
+            };
+            let closed = matches!(head.as_str(), "merged" | "closed").then(|| head.clone());
+            Ok(PrNow { head, closed })
         };
         let sleep = move |_: Duration| slept.set(slept.get() + 1);
         (checks, head, sleep)
@@ -532,6 +548,21 @@ mod tests {
         assert_eq!(ended, Ended::Moved("b".repeat(40)));
         assert_eq!(ended.code(), 3);
         assert_eq!(out["moved_to"], "b".repeat(40));
+
+        // RAL-240: merged while a check is still pending: it ends at that poll, not at its cap.
+        let steps = RefCell::new(vec![c("pending")]);
+        let heads = RefCell::new(vec![h.clone(), h.clone(), "merged".to_owned()]);
+        let slept = Cell::new(0);
+        let (checks, head, sleep) = reads_from(&steps, &heads, &slept);
+        let reads = Reads {
+            head_now: Some(&head),
+            checks: &checks,
+            sleep: &sleep,
+        };
+        let (ended, out) = wait(&h, &expected, &reads, timeout, every);
+        assert_eq!((ended.code(), slept.get()), (5, 2), "{out}");
+        assert_eq!(out["verdict"], "not_open");
+        assert_eq!(out["state"], "merged");
 
         // Never finishes: it stops at the timeout, never past it, and says what was outstanding.
         let steps = RefCell::new(vec![c("pending")]);

@@ -14,7 +14,7 @@ It waits until every check on the head has finished, then prints what each ended
 | 1    | `red`        | a check finished and didn't pass; named, with its address                        |
 | 3    | `moved`      | the pull request's head is no longer the pinned commit (or `--head`): wait again |
 | 4    | `timed_out`  | still not finished: what was pending and what hadn't appeared yet                |
-| 5    | `not_open`   | the pull request is merged or closed, so nothing more will run on it (RAL-238)   |
+| 5    | `not_open`   | the pull request is merged or closed, at the start or mid-wait (RAL-238, 240)     |
 | 2    |              | a usage error, such as a repository that isn't `owner/repo`                      |
 
 **Which checks.** Unless `--check` names them, it waits for every check that ran on the base branch's tip
