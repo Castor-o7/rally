@@ -93,14 +93,14 @@ pub fn roster() -> Result<Value, String> {
 /// couldn't be reached, refused a query, or didn't answer every query in time.
 pub fn roster_at(address: &str, limit: Duration) -> Result<Value, String> {
     // A refused connection is said at once: the Myko client would retry until the limit.
-    reachable(address, limit)?;
+    let dial = Dial::prepare(address, limit)?;
     marshal_entities::link();
     let client = MykoClient::new_with_auto_reconnect(false);
     let sessions = client.watch_query_state::<GetAllSessions>(GetAllSessions {});
     let nicknames = client.watch_query_state::<GetAllSessionNicknames>(GetAllSessionNicknames {});
     let members = client.watch_query_state::<GetAllRoomMembers>(GetAllRoomMembers {});
     let watchers = client.watch_query_state::<GetAllWakeWatchers>(GetAllWakeWatchers {});
-    client.set_address(Some(address.to_owned()));
+    dial.apply(&client);
     let until = Instant::now() + limit;
     let result = loop {
         let errors: Vec<String> = [
@@ -198,16 +198,17 @@ pub fn send(command: &str, to: &str, body: &str) -> Sent {
 
 /// [`send`] to the daemon at `address`, as the session `id` started in `cwd`, within `limit`.
 pub fn send_at(address: &str, id: &str, cwd: &str, to: &str, body: &str, limit: Duration) -> Sent {
-    if let Err(why) = reachable(address, limit) {
-        return Sent::NotHere(why);
-    }
+    let dial = match Dial::prepare(address, limit) {
+        Ok(dial) => dial,
+        Err(why) => return Sent::NotHere(why),
+    };
     marshal_entities::link();
     let until = Instant::now() + limit;
     let client = MykoClient::new_with_auto_reconnect(false);
     let sessions = client.watch_query_state::<GetAllSessions>(GetAllSessions {});
     let nicknames = client.watch_query_state::<GetAllSessionNicknames>(GetAllSessionNicknames {});
     let watchers = client.watch_query_state::<GetAllWakeWatchers>(GetAllWakeWatchers {});
-    client.set_address(Some(address.to_owned()));
+    dial.apply(&client);
     let sent = (|| {
         wait(until, || {
             if let Some(error) = sessions
@@ -386,12 +387,12 @@ impl DaemonRooms {
         doing: &str,
         work: impl FnOnce(&MykoClient, Instant) -> Result<T, String>,
     ) -> Result<T, String> {
-        reachable(&self.address, self.limit)?;
+        let dial = Dial::prepare(&self.address, self.limit)?;
         marshal_entities::link();
         let until = Instant::now() + self.limit;
         let client = MykoClient::new_with_auto_reconnect(false);
         let sessions = client.watch_query_state::<GetAllSessions>(GetAllSessions {});
-        client.set_address(Some(self.address.clone()));
+        dial.apply(&client);
         let done = (|| {
             wait(until, || {
                 if let Some(error) = sessions.error().get() {
@@ -491,7 +492,7 @@ impl DaemonRooms {
 
 impl crate::rally_room::Rooms for DaemonRooms {
     fn roster(&self) -> Result<Vec<crate::rally_room::Row>, String> {
-        reachable(&self.address, self.limit)?;
+        let dial = Dial::prepare(&self.address, self.limit)?;
         marshal_entities::link();
         let until = Instant::now() + self.limit;
         let client = MykoClient::new_with_auto_reconnect(false);
@@ -499,7 +500,7 @@ impl crate::rally_room::Rooms for DaemonRooms {
         let nicknames =
             client.watch_query_state::<GetAllSessionNicknames>(GetAllSessionNicknames {});
         let watchers = client.watch_query_state::<GetAllWakeWatchers>(GetAllWakeWatchers {});
-        client.set_address(Some(self.address.clone()));
+        dial.apply(&client);
         let rows = wait(until, || {
             if let Some(error) = sessions
                 .error()
@@ -724,6 +725,109 @@ pub fn route(designated: &str, open_rally: &Value, live: &[String]) -> Result<Ro
         chain.push(name.clone());
         current = name;
     }
+}
+
+/// What a connection to the daemon dials, and the bearer it presents (RAL-252). A plain `ws://`
+/// address is dialled as it is, with no bearer, as before. A `wss://` one is a `marshal-daemon
+/// --tls`: it needs the daemon's certificate pinned and a token, read the way `marshal-shim` reads
+/// them (`marshal-tls`): the pin from `MARSHAL_TLS_PIN`, `marshal/tls-pin` or the pairing; the
+/// token from `MARSHAL_TOKEN`, the pairing or the daemon host's `marshal/local-token`. myko's
+/// client then dials a pinned loopback tunnel to the daemon.
+struct Dial {
+    address: String,
+    bearer: Option<String>,
+}
+
+/// Never prints the bearer itself.
+impl std::fmt::Debug for Dial {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Dial")
+            .field("address", &self.address)
+            .field("bearer", &self.bearer.as_ref().map(|_| "<set>"))
+            .finish()
+    }
+}
+
+impl Dial {
+    /// Checks the daemon answers at `address` within `limit` and, for `wss://`, that it presents
+    /// the pinned certificate; `Err` says why not, naming what to fix.
+    fn prepare(address: &str, limit: Duration) -> Result<Self, String> {
+        Self::prepare_from(address, limit, &marshal_tls::Sources::system())
+    }
+
+    fn prepare_from(
+        address: &str,
+        limit: Duration,
+        sources: &marshal_tls::Sources<'_>,
+    ) -> Result<Self, String> {
+        let Some((authority, _)) = marshal_tls::split_wss(address) else {
+            reachable(address, limit)?;
+            return Ok(Self {
+                address: address.to_owned(),
+                bearer: None,
+            });
+        };
+        marshal_tls::install_provider();
+        let pin = marshal_tls::pin(sources)
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| marshal_tls::no_pin_message(address, sources))?;
+        handshake(&authority, &pin, limit)?;
+        let bearer = marshal_tls::bearer(sources).ok_or_else(|| {
+            format!(
+                "no bearer token for {address}: pair this machine (`marshal-shim pair <code>`), \
+                 or set MARSHAL_TOKEN"
+            )
+        })?;
+        match marshal_tls::dial(address, sources).map_err(|error| error.to_string())? {
+            marshal_tls::Dial::Tunnel(tunnel) => Ok(Self {
+                address: tunnel,
+                bearer: Some(bearer),
+            }),
+            marshal_tls::Dial::Plain(_) | marshal_tls::Dial::NoPin(_) => {
+                Err(marshal_tls::no_pin_message(address, sources))
+            }
+        }
+    }
+
+    /// Points `client` at the daemon, with the bearer when there is one.
+    fn apply(&self, client: &MykoClient) {
+        if let Some(token) = &self.bearer
+            && let Err(error) = client.set_bearer_token(token.clone())
+        {
+            eprintln!("rally: marshal: can't set the bearer token: {error}");
+        }
+        client.set_address(Some(self.address.clone()));
+    }
+}
+
+/// A TLS handshake with the daemon at `authority`, pinned: a wrong pin is said here, with where it
+/// came from, since through the tunnel it would only look like a refused connection.
+fn handshake(authority: &str, pin: &marshal_tls::Pin, limit: Duration) -> Result<(), String> {
+    use std::net::{TcpStream, ToSocketAddrs as _};
+    let unreachable =
+        |why: String| format!("the daemon at wss://{authority} couldn't be reached ({why})");
+    let addrs: Vec<_> = authority
+        .to_socket_addrs()
+        .map_err(|error| unreachable(error.to_string()))?
+        .collect();
+    let mut last = String::from("no address");
+    for addr in addrs {
+        match TcpStream::connect_timeout(&addr, limit) {
+            Ok(tcp) => {
+                return marshal_tls::connect_https_pinned(tcp, &pin.value)
+                    .map(drop)
+                    .map_err(|error| {
+                        format!(
+                            "{}; the pin is from {}",
+                            marshal_tls::handshake_failure(authority, &error),
+                            pin.source
+                        )
+                    });
+            }
+            Err(error) => last = error.to_string(),
+        }
+    }
+    Err(unreachable(last))
 }
 
 /// `Err` when nothing accepts a TCP connection at `address`'s host and port within `limit`.
@@ -1020,5 +1124,52 @@ mod tests {
         assert_eq!(rows[1]["nickname"], marshal_entities::nickname("s-2"));
         assert_eq!(rows[1]["recorded"]["bound_to_connection"], false);
         assert_eq!(rows[1]["recorded"]["waiting"], false);
+    }
+
+    /// RAL-252: what Rally dials. A plain address is as it was (no pin read, no bearer); a `wss://`
+    /// one with no pin, or a pin that isn't one, is refused before connecting, naming what to fix.
+    #[test]
+    fn a_tls_address_needs_a_pin_and_a_plain_one_is_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("marshal");
+        std::fs::create_dir_all(&config).unwrap();
+        // A local token beside the config, which a plain address must never send.
+        std::fs::write(config.join("local-token"), "secret\n").unwrap();
+        let files = |name: &str| vec![config.join(name)];
+        let no_env = |_: &str| None;
+        let sources = marshal_tls::Sources {
+            env: &no_env,
+            files: &files,
+        };
+
+        // Plain: dialled as it is, with no bearer; an unreachable one says so as before.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let plain = format!("ws://{}", listener.local_addr().unwrap());
+        let dial = Dial::prepare_from(&plain, Duration::from_secs(2), &sources).unwrap();
+        assert_eq!(dial.address, plain);
+        assert_eq!(dial.bearer, None);
+        drop(listener);
+        let gone = Dial::prepare_from(&plain, Duration::from_secs(2), &sources).unwrap_err();
+        assert!(gone.contains("couldn't be reached"), "{gone}");
+
+        // TLS with no pin: names the file to put it in, without connecting.
+        let tls = "wss://127.0.0.1:1";
+        let none = Dial::prepare_from(tls, Duration::from_secs(2), &sources).unwrap_err();
+        assert_eq!(
+            none,
+            format!(
+                "no TLS pin for {tls}: set MARSHAL_TLS_PIN, or put the daemon's fingerprint in {}",
+                config.join("tls-pin").display()
+            )
+        );
+
+        // A pin variable that isn't a fingerprint is refused, naming the variable.
+        let bad_env = |name: &str| (name == "MARSHAL_TLS_PIN").then(|| "nothex".to_owned());
+        let sources = marshal_tls::Sources {
+            env: &bad_env,
+            files: &files,
+        };
+        let bad = Dial::prepare_from(tls, Duration::from_secs(2), &sources).unwrap_err();
+        assert_eq!(bad, "MARSHAL_TLS_PIN isn't a 64-character hex fingerprint");
     }
 }

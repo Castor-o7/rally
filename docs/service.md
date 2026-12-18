@@ -189,7 +189,12 @@ gives a member only what was broadcast after it joined. The answer has the daemo
 count, and the membership pass. Nothing is recorded in the ledger.
 
 How it reaches Marshal: the same way as `rally digest`'s sends (RAL-199). The daemon's address comes from
-`RALLY_MARSHAL_ADDRESS` or `marshal-shim`'s own lookup. The service registers its own `rally-rooms@<host>`
+`RALLY_MARSHAL_ADDRESS` or `marshal-shim`'s own lookup. A `wss://` address is a `marshal-daemon --tls` (RAL-252), reached the way
+the shim reaches it, through Marshal's own `marshal-tls`: its certificate pinned by `MARSHAL_TLS_PIN`, else
+`marshal/tls-pin` in the config directory, else the pairing's; and a token, `MARSHAL_TOKEN`, else the pairing's,
+else the daemon host's `marshal/local-token`. Before connecting, Rally does a pinned handshake, so a wrong pin is
+said as one, naming where it came from, and a missing pin names the file to put it in. There's no fallback to the
+system's certificates. A plain `ws://` address is dialled as before, with no pin read and no token sent. The service registers its own `rally-rooms@<host>`
 session, kind `service` and project `rally`, for as long as each operation takes, then deletes it. Marshal reserves
 the `rally:` prefix, so no agent's `join_room` can make or join such a room, and takes `SetRoomMembers`
 and `CloseRoom` only from a `service`/`rally` session. Rally itself refuses any room but `rally:<record>` before an operation reaches

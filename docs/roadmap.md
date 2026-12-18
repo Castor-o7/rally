@@ -1913,3 +1913,9 @@ principles named were durable, accurate and reactive. Found in rally 0x7 by plus
   several are; with no repository named, `rally head`'s rule; the default branch is `<remote>/HEAD`, and a missing
   one names `git remote set-head <remote> --auto`; with a test on a checkout whose remotes are `castor` and an
   unrelated `upstream`.
+- [ ] **RAL-252: Rally's Marshal client reaches a `--tls` daemon.** From jade-blenny's TLS rehearsal, part 5 (12-18,
+  main c00b2732): `rally roster` said "no roster … unreachable" where `marshal-shim roster` read the same daemon, so
+  with TLS on the digest, `rally roster` and the rally rooms all stop. Done when: Rally reads the pin and the bearer
+  as the shim does, through Marshal's `marshal-tls` crate (MAR-158), shared with marshal-launch; `rally roster` and
+  a digest pass work against a scratch `--tls` daemon (an ignored e2e test in tests/marshal.rs, run in a netns);
+  plain mode is unchanged; and a wrong or missing pin fails with a message naming the file to fix.
