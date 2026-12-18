@@ -33,8 +33,10 @@ Both sha256 lines are always there: a daemon-only deploy carries the shim's forw
 
 The mirror is the check's own (RAL-243): it's made on first use and only ever fetches the
 fork's `main`, so a timer run never fetches into, or takes a ref lock in, a checkout teams work
-in such as `~/src/marshal`. A failed fetch is a note and the last fetch is used; a commit the
-mirror has never seen is a problem.
+in such as `~/src/marshal`. A failed fetch is a note and the last fetch is used. A commit the
+mirror hasn't got is a problem only when this run's fetch succeeded; after a failed fetch (a rate
+limit, the network) it's a note, "couldn't judge the fork's line", since a deploy's own run checks
+a commit that is new by definition.
 
 A daemon restarted since the record was written, with the same binary, is fine: the exe's
 sha256 is what's checked. An unreadable roster is a note, not an alarm (the daemon checks

@@ -212,11 +212,23 @@ class PinCheck(unittest.TestCase):
 		self.assertEqual(out.returncode, 0, out.stdout)
 		self.assertTrue(status["ok"], status)
 		self.assertIn("couldn't fetch", status["notes"][0])
-		# Never fetched at all, the commit can't be vouched for.
-		out, status = self.rig.run(MARSHAL_UPSTREAM_URL=os.path.join(self.rig.root, "nowhere"),
-			MIRROR=os.path.join(self.rig.root, "fresh.git"))
+
+	def test_a_failed_fetch_with_an_empty_mirror_is_a_note_not_an_alarm(self):
+		# The deploy's own run checks a new commit: a fetch refused by a rate limit mustn't say
+		# Marshal isn't the fork's build.
+		out, status = self.rig.run(MARSHAL_UPSTREAM_URL=os.path.join(self.rig.root, "nowhere"))
+		self.assertEqual(out.returncode, 0, out.stdout)
+		self.assertEqual(status["problems"], [])
+		self.assertTrue(any("couldn't judge the fork's line" in n for n in status["notes"]), status)
+		self.assertEqual(self.rig.rally_calls(), [])
+
+	def test_a_fetch_that_succeeds_without_the_commit_is_a_problem(self):
+		self.rig.write_record(commit="1234567" * 5 + "12345")
+		out, status = self.rig.run()
 		self.assertEqual(out.returncode, 1)
-		self.assertIn("never fetched", status["problems"][0])
+		self.assertEqual(status["notes"], [])
+		self.assertIn("isn't on the fork's main", status["problems"][0])
+		self.assertEqual(len(self.rig.rally_calls()), 1)
 
 	def test_no_record_or_a_short_one_is_a_problem(self):
 		os.remove(self.rig.record_path)

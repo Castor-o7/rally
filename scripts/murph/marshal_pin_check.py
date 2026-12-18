@@ -156,14 +156,25 @@ def check_ancestry(rec, problems, notes, state):
 	git = ["git", "-C", mirror]
 	if not os.path.isdir(mirror):
 		subprocess.run(["git", "init", "-q", "--bare", mirror], capture_output=True, check=True)
+	fetched = None   # not tried
 	if setting("MARSHAL_FETCH", "1") == "1":
-		f = subprocess.run(git + ["fetch", "-q", "--no-tags", url, "+refs/heads/%s:refs/heads/%s" % (branch, branch)],
-			capture_output=True, text=True, timeout=120)
-		if f.returncode != 0:
+		try:
+			f = subprocess.run(git + ["fetch", "-q", "--no-tags", url, "+refs/heads/%s:refs/heads/%s" % (branch, branch)],
+				capture_output=True, text=True, timeout=120)
+			fetched = f.returncode == 0
+		except subprocess.TimeoutExpired:
+			fetched = False
+		if not fetched:
 			notes.append("couldn't fetch %s %s; judged against the last fetch" % (url, branch))
 	known = subprocess.run(git + ["cat-file", "-e", rec["commit"] + "^{commit}"], capture_output=True)
 	if known.returncode != 0:
-		problems.append("the recorded commit %s isn't on the fork's %s (or was never fetched)" % (short(rec["commit"]), branch))
+		if fetched is False:
+			# A deploy's own run fetches a commit that's new by definition; a failed fetch (a
+			# rate limit, the network) says nothing about it, so it's not an alarm (RAL-243).
+			notes.append("couldn't judge the fork's line: the fetch failed and the mirror hasn't %s"
+				% short(rec["commit"]))
+		else:
+			problems.append("the recorded commit %s isn't on the fork's %s" % (short(rec["commit"]), branch))
 		return
 	anc = subprocess.run(git + ["merge-base", "--is-ancestor", rec["commit"], "refs/heads/" + branch], capture_output=True)
 	if anc.returncode != 0:

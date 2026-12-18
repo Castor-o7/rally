@@ -1849,6 +1849,8 @@ principles named were durable, accurate and reactive. Found in rally 0x7 by plus
   status file's `ok` is false whenever anything is behind, the normal state between a deploy and a Reconnect
   round, which a lamp keyed on `ok` would show as broken. Done when: the check fetches only the fork's `main`
   into its own bare mirror under its state directory (made on first use; a failed fetch is a note and the last
-  fetch is used; a commit never fetched is a problem) and never touches a working checkout; the docs say a lamp
+  fetch is used; a commit the mirror hasn't got is a problem only after a fetch that succeeded, and after a
+  failed one a note, so a rate-limited deploy run doesn't alarm) and never touches a working checkout; the docs say a lamp
   keys on `problems` and treats `behind` as lesser unless `behind_overdue`; with tests that the mirror is bare
-  and under the state, the source repository's refs are unchanged, and a failed fetch falls back.
+  and under the state, the source repository's refs are unchanged, a failed fetch falls back, a failed fetch with an empty mirror is a
+  note and no alarm, and a successful fetch without the commit is a problem.
