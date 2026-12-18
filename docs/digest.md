@@ -170,6 +170,9 @@ pass checks the base's CI on what landed, until it can say how it went:
   goes that pass.
 - **A project with no CI at all** (RAL-222), such as YggdrasilSystem, says `"gate": "none"` in the projects
   list. Its merges aren't looked for on GitHub and aren't told: no "no CI run" line, and no gate line.
+  Its submissions waiting for a read don't say "CI none" either (RAL-237): Rally's check reads "commit exists ·
+  names the story", since no CI there is no warning. Any other CI state is still said, and a project with a gate
+  that found no checks still says "CI none".
 - **A merge record that's corrected** (RAL-222): an `annotate` or `correct` naming a merge record withdraws it,
   since all a merge record says is that the merge happened. Its CI isn't chased, and "Merged" says it in place
   of the merge: "RAL-217: merge record 6197 at 9dc6299 corrected by sparkling-pronghorn [declared], so not

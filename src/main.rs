@@ -3145,6 +3145,12 @@ fn digest_pass(
             })
             .collect()
     };
+    // RAL-237: projects with no CI at all, whose waiting submissions don't say "CI none".
+    let no_ci_repos: Vec<String> = local_gates
+        .iter()
+        .filter(|g| g.gate.trim().eq_ignore_ascii_case("none"))
+        .map(|g| g.repo.clone())
+        .collect();
     let handover = get("/v1/handover")?;
     let mut watchmen: Vec<Watchman> = handover["watchmen"]
         .as_array()
@@ -3367,6 +3373,7 @@ fn digest_pass(
                             handover_told: told,
                             inbox: inbox.as_ref(),
                             everyone_waiting: everyone.as_deref(),
+                            no_ci_repos: &no_ci_repos,
                         };
                         row["preview"] = json!(rally::digest::render(
                             kept.head, to, &recs, watch, &reads, now_ms
@@ -3389,6 +3396,7 @@ fn digest_pass(
                         handover_told: told,
                         inbox: inbox.as_ref(),
                         everyone_waiting: everyone.as_deref(),
+                        no_ci_repos: &no_ci_repos,
                     };
                     let digest = rally::digest::render(from, to, &recs, watch, &reads, now_ms);
                     if report_only {

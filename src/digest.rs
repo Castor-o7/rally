@@ -960,8 +960,9 @@ fn short(commit: &str) -> String {
     clean(&commit.chars().take(7).collect::<String>())
 }
 
-/// Rally's check of a submission, in words.
-fn check_words(outcome: &Value) -> String {
+/// Rally's check of a submission, in words. `no_ci` leaves out "CI none" for a project whose gate
+/// is `"none"` (RAL-237); any other CI state is still said.
+fn check_words(outcome: &Value, no_ci: bool) -> String {
     if outcome["exists"].is_null() {
         return outcome["reason"]
             .as_str()
@@ -980,7 +981,9 @@ fn check_words(outcome: &Value) -> String {
         }
         .into(),
     );
-    if let Some(ci) = outcome["ci"].as_str() {
+    if let Some(ci) = outcome["ci"].as_str()
+        && !(no_ci && ci == "none")
+    {
         parts.push(format!("CI {}", clean(ci)));
     }
     parts.join(" · ")
@@ -1121,6 +1124,10 @@ pub struct Reads<'a> {
     pub inbox: Option<&'a Value>,
     /// RAL-225: the brief's line when every team waits on the watchman or the operator.
     pub everyone_waiting: Option<&'a str>,
+    /// RAL-237: the repositories of projects whose gate is `"none"` in the projects list. A
+    /// submission to one of them waiting for a read doesn't say "CI none": the project has no CI,
+    /// so that's no warning, where it is for a project that has a gate and found no checks.
+    pub no_ci_repos: &'a [String],
 }
 
 /// RAL-31 for a merge at `merged`: compare what landed with the commits verified (RAL-67: the
@@ -1270,9 +1277,22 @@ pub fn render(
                     clean(w["evidence"].as_str().unwrap_or("")),
                 );
                 if w["evidence_check"].is_object() {
+                    let outcome = &w["evidence_check"]["outcome"];
+                    let repo = outcome["repo"].as_str().or_else(|| {
+                        w["evidence"]
+                            .as_str()
+                            .and_then(|e| e.split_once('@'))
+                            .map(|(repo, _)| repo)
+                    });
+                    let no_ci = repo.is_some_and(|repo| {
+                        reads
+                            .no_ci_repos
+                            .iter()
+                            .any(|r| r.eq_ignore_ascii_case(repo.trim()))
+                    });
                     line.push_str(&format!(
                         "; Rally's check [observed]: {}",
-                        check_words(&w["evidence_check"]["outcome"])
+                        check_words(outcome, no_ci)
                     ));
                 }
                 if let Some(diff) = w["diff"]["diff"].as_object() {
@@ -2099,6 +2119,7 @@ mod tests {
             handover_told: None,
             inbox: None,
             everyone_waiting: None,
+            no_ci_repos: &[],
         };
         let digest = render(3817, 3817, &[], &watch(), &reads, 1_000);
         assert!(digest.starts_with("<rally_digest to=\"3817\">"), "{digest}");
@@ -2149,6 +2170,7 @@ mod tests {
             handover_told: None,
             inbox: None,
             everyone_waiting: None,
+            no_ci_repos: &[],
         };
         let digest = render(0, 3, &recs, &watch(), &reads, 1_000);
         assert!(
@@ -2232,6 +2254,7 @@ mod tests {
             handover_told: None,
             inbox: None,
             everyone_waiting: None,
+            no_ci_repos: &[],
         };
         let digest = render(
             0,
@@ -2416,6 +2439,7 @@ mod tests {
             handover_told: None,
             inbox: None,
             everyone_waiting: None,
+            no_ci_repos: &[],
         };
         let digest = render(0, 0, &[], &watch(), &reads, 0);
         assert!(
@@ -2453,6 +2477,7 @@ mod tests {
             handover_told: None,
             inbox: Some(&inbox),
             everyone_waiting: None,
+            no_ci_repos: &[],
         };
         let digest = render(0, 0, &[], &watch(), &reads, 0);
         assert!(
@@ -2496,6 +2521,7 @@ mod tests {
             handover_told: None,
             inbox: None,
             everyone_waiting: None,
+            no_ci_repos: &[],
         };
         let digest = render(0, 0, &[], &watch(), &reads, 0);
         assert!(
@@ -2656,6 +2682,66 @@ mod tests {
         );
     }
 
+    /// RAL-237: a waiting submission to a project whose gate is "none" doesn't say "CI none",
+    /// which is no warning there; a project with a gate and no checks still says it.
+    #[test]
+    fn a_waiting_submission_to_a_project_with_no_ci_doesnt_say_ci_none() {
+        let row = |story: &str, evidence: &str, outcome: Value| {
+            json!({"story": story, "team": "t", "submitted_at_ms": 0, "evidence": evidence,
+                   "evidence_check": {"kind": "observed", "outcome": outcome}})
+        };
+        let none = |repo: Option<&str>| {
+            let mut o = json!({"checkable": true, "exists": true, "names_story": true,
+                               "ci": "none"});
+            if let Some(repo) = repo {
+                o["repo"] = json!(repo);
+            }
+            o
+        };
+        let waiting = json!({"waiting": [
+            row("YGG-80", "Castor-o7/YggdrasilSystem@abc", none(Some("Castor-o7/YggdrasilSystem"))),
+            row("YGG-81", "castor-o7/yggdrasilsystem@abc", none(None)),
+            row("MAR-9", "Castor-o7/marshal@abc", none(Some("Castor-o7/marshal"))),
+            row("YGG-82", "Castor-o7/YggdrasilSystem@abc",
+                json!({"checkable": true, "exists": true, "names_story": true, "ci": "failed",
+                       "repo": "Castor-o7/YggdrasilSystem"})),
+        ]});
+        let no_ci = ["Castor-o7/YggdrasilSystem".to_owned()];
+        let landed = |_: &str, _: &str| -> Result<Option<(String, String)>, String> { Ok(None) };
+        let reads = Reads {
+            waiting: &waiting,
+            handover: &json!({"stories": []}),
+            stories: &json!({"stories": {}}),
+            landed: &landed,
+            same_change: None,
+            ci: &[],
+            behind: &[],
+            handover_told: None,
+            inbox: None,
+            everyone_waiting: None,
+            no_ci_repos: &no_ci,
+        };
+        let digest = render(0, 1, &[], &watch(), &reads, 1_000);
+        let line = |story: &str| {
+            digest
+                .lines()
+                .find(|l| l.starts_with(&format!("- {story} ")))
+                .unwrap_or_else(|| panic!("no line for {story} in:\n{digest}"))
+                .to_owned()
+        };
+        for story in ["YGG-80", "YGG-81"] {
+            let l = line(story);
+            assert!(!l.contains("CI"), "{l}");
+            assert!(l.ends_with("commit exists · names the story"), "{l}");
+        }
+        assert!(line("MAR-9").ends_with("· CI none"), "{}", line("MAR-9"));
+        assert!(
+            line("YGG-82").ends_with("· CI failed"),
+            "{}",
+            line("YGG-82")
+        );
+    }
+
     #[test]
     fn what_is_kept_survives_a_round_trip_to_disk() {
         let kept = Kept {
@@ -2729,6 +2815,7 @@ mod tests {
             handover_told: None,
             inbox: None,
             everyone_waiting: None,
+            no_ci_repos: &[],
         };
         render(0, to, recs, &watch(), &reads, 1_000_000)
     }
@@ -2762,6 +2849,7 @@ mod tests {
                 handover_told: told,
                 inbox: None,
                 everyone_waiting: None,
+                no_ci_repos: &[],
             };
             render(0, 20, &[claim(15, "a")], &watch(), &reads, 1_000_000)
         };
@@ -3054,6 +3142,7 @@ mod tests {
             handover_told: None,
             inbox: None,
             everyone_waiting: None,
+            no_ci_repos: &[],
         };
         let digest = render(0, 1, &[claim(1, "a")], &watch(), &reads, 0);
         assert!(
@@ -3077,6 +3166,7 @@ mod tests {
             handover_told: None,
             inbox: None,
             everyone_waiting: None,
+            no_ci_repos: &[],
         };
         let digest = render(0, 1, &[claim(1, "a")], &watch(), &reads, 0);
         assert!(digest.contains("Waiting for you (0)"), "{digest}");
