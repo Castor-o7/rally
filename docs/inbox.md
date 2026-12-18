@@ -59,7 +59,11 @@ rally.
 
 ## Ticking an item off
 
-The operator closes an item himself (his choice, 2026-11-13): an action when it's done, a notice when it's seen. A
+The operator closes an item himself (his choice, 2026-11-13): an action when it's done, a notice when it's seen.
+One exception (his word of 2026-12-17, ruled by the watchman on 2026-12-18): an alarm a machine raised on its own,
+such as Rally's token alarm above or ci-local's (RAL-236, [ci-local.md](ci-local.md)), is closed by whatever
+raised it, once the fault has passed, and only that alarm. That isn't an operator action being ticked for him,
+and the viewer shows who closed it. A
 question to the operator ticked off is answered as `rally unblock --direct` would answer it, so it closes as a
 question always has. A tick records no answer, though, so for a question it means "answered elsewhere": the
 viewer's row for a question says so, the inbox marks a question ticked in the viewer `via: viewer`, and the asking
