@@ -1854,3 +1854,11 @@ principles named were durable, accurate and reactive. Found in rally 0x7 by plus
   keys on `problems` and treats `behind` as lesser unless `behind_overdue`; with tests that the mirror is bare
   and under the state, the source repository's refs are unchanged, a failed fetch falls back, a failed fetch with an empty mirror is a
   note and no alarm, and a successful fetch without the commit is a problem.
+- [ ] **RAL-242: `rally head` prints the pushed head, so no one types a sha.** From the watchman (12-18): three teams
+  each sent a head typed before their push returned, caught only because the watchman's check couldn't resolve it,
+  and two submits said "diff not recorded" for a remote named `castor`, not `origin`. Done when: `rally head`, in a
+  checkout, prints `owner/repo@<full sha>` for the branch's head read from the remote with `git ls-remote`; it
+  refuses when HEAD is detached, the branch isn't on the remote, or the branch here and there differ; the remote is
+  `--remote`, else the upstream's, else the one Castor-o7 remote (refused if two), else `origin`; it's read-only and
+  needs no pairing; with tests on a temp repository and bare remotes for each case; and CLAUDE.md and init's
+  template say to submit with `--evidence "$(rally head)"` and send heads only from its output.

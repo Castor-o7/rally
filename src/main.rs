@@ -340,6 +340,16 @@ enum Command {
               default_value = "15m")]
         alarm_after: u64,
     },
+    /// The pushed head of the branch checked out here, as `owner/repo@<full sha>` (RAL-242): paste
+    /// it into `--evidence` or a message rather than typing a sha. Read from the remote with
+    /// `git ls-remote`; refused when HEAD is detached, the branch isn't pushed, or the branch here
+    /// and there differ. Read-only; needs no pairing.
+    Head {
+        /// The remote to read. Without it: the branch's upstream, else the one remote that's a
+        /// Castor-o7 repository (refused if there are two), else origin.
+        #[arg(long)]
+        remote: Option<String>,
+    },
     /// For the operator: show the service's GitHub token can't merge (RAL-18). Reads pull request
     /// --pull, which must be already merged or closed, then tries to merge it naming a head no
     /// commit has, so nothing can merge even if the token could write. Succeeds only when GitHub
@@ -1300,6 +1310,18 @@ fn main() -> ExitCode {
         let who = session.zip(folder).map(|(id, cwd)| (id, cwd, continuing));
         session_start(cli.config.clone(), team.as_deref(), *verbose, harness, who);
         return ExitCode::SUCCESS;
+    }
+    if let Command::Head { remote } = &cli.command {
+        return match rally::head::head(Path::new("."), remote.as_deref()) {
+            Ok(out) => {
+                println!("{}", escape_for_terminal(&out));
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("rally head: {}", escape_for_terminal(&error));
+                ExitCode::FAILURE
+            }
+        };
     }
     if let Command::CheckGithubToken {
         github_token_file,
@@ -4583,6 +4605,7 @@ fn run(cli: Cli) -> Result<String, Box<dyn std::error::Error>> {
         | Command::Roster
         | Command::ReplayCheck { .. }
         | Command::CheckGithubToken { .. }
+        | Command::Head { .. }
         | Command::WaitGreen { .. } => {
             unreachable!("handled in main")
         }
