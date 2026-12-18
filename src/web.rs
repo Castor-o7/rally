@@ -1413,7 +1413,8 @@ pub fn behind_by(repo: &str, base: &str, head: &str) -> Result<u64, String> {
         .map_err(|_| "gh returned a count that can't be read".into())
 }
 
-/// A project's roadmap from GitHub, as `(commit, text)`.
+/// A project's roadmap from GitHub, as `(commit, text)`: the file, then its story files
+/// (RAL-251, [`crate::roadmap_d`]), read at the same commit.
 pub fn read_roadmap(project: &Project) -> Result<(String, String), String> {
     let commit = run_gh(&[
         "api",
@@ -1427,7 +1428,59 @@ pub fn read_roadmap(project: &Project) -> Result<(String, String), String> {
         project.repo, project.path
     );
     let text = run_gh(&["api", &contents, "-H", "Accept: application/vnd.github.raw"])?;
-    Ok((commit, text))
+    let stories = read_story_files(
+        &project.repo,
+        &commit,
+        &crate::roadmap_d::dir_of(&project.path),
+    )?;
+    Ok((commit, crate::roadmap_d::assemble(&text, stories)))
+}
+
+/// The files of a folder with their text, through GraphQL in one request; a missing folder is
+/// none (RAL-251).
+const READ_FOLDER: &str = "query($owner:String!,$name:String!,$expr:String!){repository(owner:$owner,name:$name)\
+{object(expression:$expr){... on Tree{entries{name object{... on Blob{text}}}}}}}";
+
+/// The story files of a roadmap's folder at `commit`, as `(name, text)`, or none when there's no
+/// folder.
+fn read_story_files(repo: &str, commit: &str, dir: &str) -> Result<Vec<(String, String)>, String> {
+    let (owner, name) = repo
+        .split_once('/')
+        .ok_or("the repository isn't owner/name")?;
+    let out = run_gh(&[
+        "api",
+        "graphql",
+        "-F",
+        &format!("owner={owner}"),
+        "-F",
+        &format!("name={name}"),
+        "-F",
+        &format!("expr={commit}:{dir}"),
+        "-f",
+        &format!("query={READ_FOLDER}"),
+    ])?;
+    story_files_from(&out)
+}
+
+/// The `(name, text)` of each story file in [`READ_FOLDER`]'s answer.
+fn story_files_from(answer: &str) -> Result<Vec<(String, String)>, String> {
+    let value: Value = serde_json::from_str(answer)
+        .map_err(|_| "gh returned something unreadable for the roadmap's folder".to_owned())?;
+    let entries = value["data"]["repository"]["object"]["entries"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    Ok(entries
+        .iter()
+        .filter_map(|entry| {
+            let name = entry["name"].as_str()?;
+            crate::roadmap_d::id_of_file(name)?;
+            Some((
+                name.to_owned(),
+                entry["object"]["text"].as_str()?.to_owned(),
+            ))
+        })
+        .collect())
 }
 
 /// Rally's own repository, which also holds the watchman's writeup of the whole muster, in
@@ -3021,6 +3074,33 @@ fn origin_allowed(origin: Option<&HeaderValue>, host: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// RAL-251: the viewer reads a roadmap's story files from GitHub's answer for its folder; a
+    /// missing folder (GitHub's `object: null`) is none, and a file not named for an ID is left out.
+    #[test]
+    fn a_roadmaps_story_files_come_from_the_folder_answer() {
+        let answer = r#"{"data":{"repository":{"object":{"entries":[
+            {"name":"RAL-252.md","object":{"text":"- [ ] **RAL-252: x.**\n"}},
+            {"name":"README.md","object":{"text":"not a story"}},
+            {"name":"sub","object":{}}]}}}}"#;
+        assert_eq!(
+            story_files_from(answer).unwrap(),
+            vec![(
+                "RAL-252.md".to_owned(),
+                "- [ ] **RAL-252: x.**\n".to_owned()
+            )]
+        );
+        let missing = r#"{"data":{"repository":{"object":null}}}"#;
+        assert!(story_files_from(missing).unwrap().is_empty());
+        assert!(story_files_from("not json").is_err());
+        // The viewer's percent counts a story file's box.
+        let text = crate::roadmap_d::assemble(
+            "- [x] **RAL-1: one.**\n",
+            story_files_from(answer).unwrap(),
+        );
+        let (boxes, _) = parse_roadmap(&text);
+        assert_eq!(serde_json::to_value(&boxes).unwrap()["total"], 2);
+    }
 
     /// RAL-80: a session lasts 14 days from its sign-in, only under its own key, and a clock set
     /// back doesn't stretch it.

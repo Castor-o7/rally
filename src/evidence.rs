@@ -550,6 +550,9 @@ pub trait Roadmaps {
     fn open_pulls(&self, repo: &str) -> Result<Vec<OpenPull>, String>;
     /// The file at `path` in `repo` at `sha`, or `None` when it isn't there.
     fn file_at(&self, repo: &str, path: &str, sha: &str) -> Result<Option<String>, String>;
+    /// The names of the files in the folder `dir` in `repo` at `sha`, none when it isn't there
+    /// (RAL-251: a roadmap's story files, each named for its story's ID).
+    fn names_at(&self, repo: &str, dir: &str, sha: &str) -> Result<Vec<String>, String>;
 }
 
 /// The most open pull requests whose roadmaps are read.
@@ -623,20 +626,33 @@ pub fn open_pull_ids(
     }
     let mut highest = 0u64;
     let mut uses = Vec::new();
+    let dir = crate::roadmap_d::dir_of(path);
     for pull in &pulls {
-        let text = match roadmaps.file_at(&pull.repo, path, &pull.sha) {
-            Ok(Some(text)) => text,
-            Ok(None) => continue,
-            Err(error) => {
-                return refuse(format!(
-                    "pull request #{}'s roadmap couldn't be read: {error}",
-                    pull.number
-                ));
-            }
+        let couldnt = |error: String| {
+            refuse(format!(
+                "pull request #{}'s roadmap couldn't be read: {error}",
+                pull.number
+            ))
         };
+        let text = match roadmaps.file_at(&pull.repo, path, &pull.sha) {
+            Ok(text) => text.unwrap_or_default(),
+            Err(error) => return couldnt(error),
+        };
+        // RAL-251: a new story's entry is a file of its own, named for its ID.
+        let names = match roadmaps.names_at(&pull.repo, &dir, &pull.sha) {
+            Ok(names) => names,
+            Err(error) => return couldnt(error),
+        };
+        let lead = format!("{prefix}-");
         let top = crate::next::items(&text, prefix)
             .iter()
             .filter_map(|item| item.id.split_once('-')?.1.parse::<u64>().ok())
+            .chain(names.iter().filter_map(|name| {
+                crate::roadmap_d::id_of_file(name)?
+                    .strip_prefix(&lead)?
+                    .parse::<u64>()
+                    .ok()
+            }))
             .max();
         if let Some(top) = top {
             highest = highest.max(top);
@@ -711,6 +727,23 @@ impl Roadmaps for GitHub {
                     .map_err(|_| "the file isn't text".into())
             }
             (404, _) => Ok(None),
+            (status, value) => Err(format!(
+                "GitHub answered {status}: {}",
+                value["message"].as_str().unwrap_or("no reason given")
+            )),
+        }
+    }
+
+    fn names_at(&self, repo: &str, dir: &str, sha: &str) -> Result<Vec<String>, String> {
+        match self.get(&format!("/repos/{repo}/contents/{dir}?ref={sha}"))? {
+            (200, value) => Ok(value
+                .as_array()
+                .ok_or("GitHub didn't list a folder")?
+                .iter()
+                .filter(|entry| entry["type"] == "file")
+                .filter_map(|entry| entry["name"].as_str().map(str::to_owned))
+                .collect()),
+            (404, _) => Ok(Vec::new()),
             (status, value) => Err(format!(
                 "GitHub answered {status}: {}",
                 value["message"].as_str().unwrap_or("no reason given")
@@ -1768,6 +1801,8 @@ mod tests {
     struct FakeRoadmaps {
         pulls: Result<Vec<OpenPull>, String>,
         files: Vec<(u64, Result<Option<String>, String>)>,
+        /// Each pull's story files' names (RAL-251); none when not listed.
+        names: Vec<(u64, Vec<String>)>,
     }
 
     impl Roadmaps for FakeRoadmaps {
@@ -1781,6 +1816,15 @@ mod tests {
                 .find(|(n, _)| *n == number)
                 .map(|(_, file)| file.clone())
                 .unwrap_or(Ok(None))
+        }
+        fn names_at(&self, _: &str, _: &str, sha: &str) -> Result<Vec<String>, String> {
+            let number: u64 = sha.parse().unwrap();
+            Ok(self
+                .names
+                .iter()
+                .find(|(n, _)| *n == number)
+                .map(|(_, names)| names.clone())
+                .unwrap_or_default())
         }
     }
 
@@ -1796,6 +1840,9 @@ mod tests {
             panic!("GitHub was asked about a repository outside the allowlist")
         }
         fn file_at(&self, _: &str, _: &str, _: &str) -> Result<Option<String>, String> {
+            panic!("GitHub was asked about a repository outside the allowlist")
+        }
+        fn names_at(&self, _: &str, _: &str, _: &str) -> Result<Vec<String>, String> {
             panic!("GitHub was asked about a repository outside the allowlist")
         }
     }
@@ -1816,6 +1863,7 @@ mod tests {
         }
         // The owner's case doesn't matter, as on GitHub.
         let fake = FakeRoadmaps {
+            names: vec![],
             pulls: Ok(vec![]),
             files: vec![],
         };
@@ -1848,6 +1896,7 @@ mod tests {
     #[test]
     fn an_id_in_an_open_pull_requests_roadmap_is_seen() {
         let fake = FakeRoadmaps {
+            names: vec![],
             pulls: Ok(vec![pull(140), pull(141), pull(142)]),
             files: vec![
                 (140, Ok(Some(roadmap(&["MUS-90", "MUS-95"])))),
@@ -1872,9 +1921,39 @@ mod tests {
         assert_eq!(out["uses"].as_array().unwrap().len(), 2);
     }
 
+    /// RAL-251: a new story's entry in an open pull request is a file of its own under the
+    /// roadmap's folder, named for its ID; that ID counts as one written in the file does, and a
+    /// pull request that changes only the folder is read too.
+    #[test]
+    fn an_id_in_an_open_pull_requests_story_file_is_seen() {
+        let fake = FakeRoadmaps {
+            pulls: Ok(vec![pull(150), pull(151)]),
+            files: vec![(150, Ok(Some(roadmap(&["MUS-90"])))), (151, Ok(None))],
+            names: vec![
+                (
+                    150,
+                    vec!["MUS-97.md".into(), "README.md".into(), "RAL-120.md".into()],
+                ),
+                (151, vec!["MUS-98.md".into()]),
+            ],
+        };
+        let out = open_pull_ids(
+            &fake,
+            &owners(),
+            "Castor-o7/muster",
+            "docs/roadmap.md",
+            "MUS",
+        );
+        assert_eq!(out["checked"], true, "{out}");
+        assert_eq!(out["highest"], 98);
+        assert_eq!(out["uses"][0]["highest"], "MUS-97");
+        assert_eq!(out["uses"][1]["highest"], "MUS-98");
+    }
+
     #[test]
     fn when_github_cant_be_read_it_says_so_and_gives_no_number() {
         let unreadable_list = FakeRoadmaps {
+            names: vec![],
             pulls: Err("GitHub answered 503".into()),
             files: vec![],
         };
@@ -1890,6 +1969,7 @@ mod tests {
         assert!(out.get("highest").is_none());
         // One pull request's file failing fails the whole check, rather than a partial guess.
         let one_unreadable = FakeRoadmaps {
+            names: vec![],
             pulls: Ok(vec![pull(140), pull(141)]),
             files: vec![
                 (140, Ok(Some(roadmap(&["MUS-95"])))),
@@ -1907,6 +1987,7 @@ mod tests {
         assert!(out["reason"].as_str().unwrap().contains("#141"), "{out}");
         // Too many to read.
         let many = FakeRoadmaps {
+            names: vec![],
             pulls: Ok((0..=MAX_OPEN_PULLS as u64).map(pull).collect()),
             files: vec![],
         };
@@ -1923,6 +2004,7 @@ mod tests {
     #[test]
     fn only_a_plain_repository_path_and_prefix_are_asked_for() {
         let fake = FakeRoadmaps {
+            names: vec![],
             pulls: Ok(vec![]),
             files: vec![],
         };
@@ -1961,13 +2043,19 @@ mod tests {
     /// GETs only.
     #[test]
     fn the_client_reads_open_pull_requests_and_their_roadmaps_with_gets() {
-        let (base, server) = recording_github(3, |_, path| {
+        let (base, server) = recording_github(5, |_, path| {
             if path.starts_with("/repos/Castor-o7/muster/pulls") {
                 (
                     200,
                     r#"[{"number": 140, "head": {"sha": "aa11", "repo": {"full_name": "Castor-o7/muster"}}},
                           {"number": 141, "head": {"sha": "bb22", "repo": null}},
                           {"number": 142, "head": {"sha": "cc33", "repo": {"full_name": "a-fork/muster"}}}]"#,
+                )
+            } else if path.starts_with("/repos/Castor-o7/muster/contents/docs/roadmap.d?") {
+                // RAL-251: the story files' folder, listed.
+                (
+                    200,
+                    r#"[{"name": "MUS-96.md", "type": "file"}, {"name": "x", "type": "dir"}]"#,
                 )
             } else if path.contains("ref=aa11") {
                 // "- [ ] **MUS-95: x.**\n", base64.
@@ -1989,7 +2077,7 @@ mod tests {
         );
         let seen = server.join().unwrap();
         assert_eq!(out["checked"], true, "{out}");
-        assert_eq!(out["highest"], 95);
+        assert_eq!(out["highest"], 96);
         // A deleted fork's pull request has no head repository and is passed over.
         assert_eq!(out["pulls"], 2);
         assert!(
@@ -2006,7 +2094,15 @@ mod tests {
         );
         assert_eq!(
             seen[2].1,
+            "/repos/Castor-o7/muster/contents/docs/roadmap.d?ref=aa11"
+        );
+        assert_eq!(
+            seen[3].1,
             "/repos/a-fork/muster/contents/docs/roadmap.md?ref=cc33"
+        );
+        assert_eq!(
+            seen[4].1,
+            "/repos/a-fork/muster/contents/docs/roadmap.d?ref=cc33"
         );
     }
 

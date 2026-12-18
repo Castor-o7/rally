@@ -2326,8 +2326,8 @@ fn new_story(
         return Err(format!("{prefix:?} isn't a prefix: capital letters, such as RAL").into());
     }
     let name = name.ok_or("--as or RALLY_NAME is needed to write")?;
-    // A roadmap that isn't there has no numbers to avoid.
-    let written = std::fs::read_to_string(roadmap)
+    // A roadmap that isn't there has no numbers to avoid. Its story files count (RAL-251).
+    let written = rally::roadmap_d::read_local(roadmap)
         .map(|text| {
             rally::next::items(&text, prefix)
                 .iter()
@@ -3810,7 +3810,8 @@ fn next(
     location: Option<&Location>,
     config: &Path,
 ) -> Result<String, Box<dyn std::error::Error>> {
-    let text = std::fs::read_to_string(roadmap).map_err(|e| {
+    // The file and its story files (RAL-251).
+    let text = rally::roadmap_d::read_local(roadmap).map_err(|e| {
         format!(
             "can't read {} (from {roadmap_from}): {e}; give --roadmap or --prefix",
             roadmap.display()
