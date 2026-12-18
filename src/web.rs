@@ -1290,6 +1290,27 @@ pub fn first_parent(repo: &str, commit: &str) -> Result<Option<String>, String> 
     }
 }
 
+/// Whether a pull request is open (RAL-238): `None` if it is, else its state (`MERGED` or
+/// `CLOSED`), read-only through `gh pr view`.
+pub fn pr_closed_state(repo: &str, pr: u64) -> Result<Option<String>, String> {
+    let out = run_gh(&[
+        "pr",
+        "view",
+        &pr.to_string(),
+        "--repo",
+        repo,
+        "--json",
+        "state",
+    ])?;
+    let value: Value = serde_json::from_str(out.trim())
+        .map_err(|_| "gh returned a pull request that can't be read")?;
+    // No state said: treat it as open, as before RAL-238, rather than refuse to wait.
+    match value["state"].as_str() {
+        None | Some("OPEN") => Ok(None),
+        Some(state) => Ok(Some(state.to_owned())),
+    }
+}
+
 /// A pull request's head commit and base branch (RAL-185), read-only through `gh pr view`.
 pub fn pr_head_and_base(repo: &str, pr: u64) -> Result<(String, String), String> {
     let out = run_gh(&[

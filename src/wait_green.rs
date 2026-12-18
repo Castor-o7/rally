@@ -127,6 +127,46 @@ pub fn judge(checks: &[Check], expected: &[String]) -> Standing {
 }
 
 /// How a wait ended.
+/// The checks to wait for, by name, from those on the base branch's tip and its first parent
+/// (RAL-238): every one that ran there, except one that was `skipped` or `neutral` on each commit
+/// it appears on. A workflow that runs only on a push to the base (Marshal's release jobs) leaves
+/// a skipped check on every tip, which a pull request's head never gets; waiting for it held every
+/// green wait to its timeout (issue 1.39). A check that does appear on the head is still waited for.
+pub fn expected_names(on_base: &[Vec<Check>]) -> Vec<String> {
+    let mut ran: Vec<String> = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    for commit in on_base {
+        for check in commit {
+            if !seen.contains(&check.name) {
+                seen.push(check.name.clone());
+            }
+            if !matches!(check.state.as_str(), "skipped" | "neutral") && !ran.contains(&check.name)
+            {
+                ran.push(check.name.clone());
+            }
+        }
+    }
+    ran.sort();
+    ran
+}
+
+/// When a wait that starts at `now` gives up, as said when it starts (RAL-238): "gives up at
+/// HH:MM UTC, in N min".
+pub fn gives_up_at(now: std::time::SystemTime, timeout_ms: u64) -> String {
+    let end = now + Duration::from_millis(timeout_ms);
+    let secs = end
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let of_day = secs % 86_400;
+    format!(
+        "gives up at {:02}:{:02} UTC, in {} min",
+        of_day / 3600,
+        of_day % 3600 / 60,
+        timeout_ms.div_ceil(60_000)
+    )
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Ended {
     Green,
@@ -134,25 +174,30 @@ pub enum Ended {
     /// The pull request's head moved off the pinned commit: to this one.
     Moved(String),
     TimedOut,
+    /// The pull request is merged or closed (RAL-238): nothing more will run on it. Its state.
+    NotOpen(String),
 }
 
 impl Ended {
-    /// The process's exit code: 0 green, 1 red, 3 moved, 4 timed out (2 is a usage error).
+    /// The process's exit code: 0 green, 1 red, 3 moved, 4 timed out, 5 merged or closed (2 is a
+    /// usage error).
     pub fn code(&self) -> u8 {
         match self {
             Self::Green => 0,
             Self::Red => 1,
             Self::Moved(_) => 3,
             Self::TimedOut => 4,
+            Self::NotOpen(_) => 5,
         }
     }
 
-    fn word(&self) -> &'static str {
+    pub fn word(&self) -> &'static str {
         match self {
             Self::Green => "green",
             Self::Red => "red",
             Self::Moved(_) => "moved",
             Self::TimedOut => "timed_out",
+            Self::NotOpen(_) => "not_open",
         }
     }
 }
@@ -241,6 +286,12 @@ pub fn wait(
             };
             out["said"] = json!(format!("not green at {head}: {}", red.join(", ")));
         }
+        Ended::NotOpen(state) => {
+            out["state"] = json!(state);
+            out["said"] = json!(format!(
+                "the pull request is {state}: nothing more will run on it"
+            ));
+        }
         Ended::Moved(now) => {
             out["moved_to"] = json!(now);
             out["said"] = json!(format!(
@@ -282,6 +333,48 @@ fn list(names: &[String]) -> String {
 
 #[cfg(test)]
 mod tests {
+    fn check_named(name: &str, state: &str) -> Check {
+        Check {
+            name: name.into(),
+            state: state.into(),
+            url: None,
+        }
+    }
+
+    #[test]
+    fn a_base_tip_with_skipped_push_only_jobs_expects_only_what_ran() {
+        // Marshal's main: release.yml's jobs run only on a push to main, and are skipped there.
+        let tip = vec![
+            check_named("build-macos", "skipped"),
+            check_named("check", "success"),
+            check_named("release", "skipped"),
+            check_named("notify-pulse-deploy", "neutral"),
+        ];
+        let parent = vec![
+            check_named("check", "success"),
+            check_named("local/check", "success"),
+        ];
+        assert_eq!(expected_names(&[tip, parent]), ["check", "local/check"]);
+    }
+
+    #[test]
+    fn a_check_skipped_on_the_tip_but_run_on_its_parent_is_expected() {
+        let tip = vec![check_named("conformance", "skipped")];
+        let parent = vec![check_named("conformance", "failure")];
+        assert_eq!(expected_names(&[tip, parent]), ["conformance"]);
+    }
+
+    #[test]
+    fn the_wait_says_when_it_gives_up() {
+        let start = std::time::UNIX_EPOCH + Duration::from_secs(5 * 3600 + 57 * 60);
+        assert_eq!(
+            gives_up_at(start, 3_600_000),
+            "gives up at 06:57 UTC, in 60 min"
+        );
+        assert_eq!(Ended::NotOpen("merged".into()).code(), 5);
+        assert_eq!(Ended::NotOpen("closed".into()).word(), "not_open");
+    }
+
     use super::*;
     use std::cell::{Cell, RefCell};
 

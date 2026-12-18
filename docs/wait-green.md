@@ -14,12 +14,22 @@ It waits until every check on the head has finished, then prints what each ended
 | 1    | `red`        | a check finished and didn't pass; named, with its address                        |
 | 3    | `moved`      | the pull request's head is no longer the pinned commit (or `--head`): wait again |
 | 4    | `timed_out`  | still not finished: what was pending and what hadn't appeared yet                |
+| 5    | `not_open`   | the pull request is merged or closed, so nothing more will run on it (RAL-238)   |
 | 2    |              | a usage error, such as a repository that isn't `owner/repo`                      |
 
 **Which checks.** Unless `--check` names them, it waits for every check that ran on the base branch's tip
 and its first parent: GitHub's check runs and the commit statuses, such as ci-local's `local/check`. So a
 head whose GitHub checks have finished while ci-local's status hasn't been posted yet is still waiting,
 not green. A check there that isn't expected still counts: a red is red.
+
+A check that was `skipped` or `neutral` on the tip (and on its parent, if it's there too) isn't expected
+(RAL-238). A workflow that runs only on a push to the base, such as Marshal's release jobs, leaves a skipped
+check on every tip that a pull request's head never gets; waiting for it held every green wait on Marshal
+to its timeout, and left watchers polling for an hour (issue 1.39, 12-17). If such a check does appear on
+the head, it's still waited for.
+
+**Says when it gives up.** At the start it writes on standard error what it waits for and when it will
+give up ("gives up at HH:MM UTC, in N min"), so a watcher left running says how long it will hold.
 
 **Observed, recording nothing.** It reads GitHub through `gh` and writes nothing to the ledger. A read that
 fails is tried again until the timeout, and the last failure is said as `last_read_failed`.
