@@ -5,15 +5,16 @@ so a pull request shows `local/check` (and the rest) next to Actions' checks. It
 Josh's Actions minutes ran out (blocked until 2026-12-02, with a $0 budget). Only private
 repositories spend minutes, so:
 
-- **Public repositories (rally, marshal, muster) run both** (Josh, 2026-11-11). GitHub's standard
+- **Public repositories (rally, marshal) run both** (Josh, 2026-11-11). GitHub's standard
   hosted runners bill nothing there, so their workflows keep their `push` and `pull_request`
   triggers, and Actions' `check` stays the required check. `local/*` runs alongside, as a second
   check that doesn't depend on GitHub. Each says so with `hosted_runs` in its `.ci/local.toml`.
 - **A private repository (RootyRoopsDAW)** has no `hosted_runs`. Its workflows run only by hand,
   and `local/*` is its required check.
 
-It watches four repositories (`scripts/ci-local/repos.toml`): rally, marshal, muster and
-RootyRoopsDAW. DiscoSim isn't one of them: it keeps `dsm-gate`.
+It watches three repositories (`scripts/ci-local/repos.toml`): rally, marshal and RootyRoopsDAW.
+DiscoSim isn't one of them: it keeps `dsm-gate`. muster was, until it was retired and made private
+(RAL-236, 12-18).
 
 ## What it runs, and when
 
@@ -27,7 +28,7 @@ Each commit it hasn't run yet is run once:
   noise. It runs once the branch merges `main` in. A branch that *removes* the file from a base
   that had it is still checked, and fails.
 - **A fork's branch**: never run here. It gets `local/skipped-fork` (failure), saying a maintainer
-  has to push the branch to the repository to test it. rally, marshal and muster are public, so
+  has to push the branch to the repository to test it. rally and marshal are public, so
   anyone can open a pull request from a fork, and running it would run a stranger's code on the
   machine that holds the daemons and their tokens. That's why this isn't a self-hosted Actions
   runner.
@@ -39,9 +40,9 @@ credentials, SSH keys, Josh's saves. The scrubbed environment (below) keeps toke
 on environment variables, but it isn't a sandbox, and nothing stops a job from reading a file.
 
 So **"same-repository branches only" is the whole security boundary**: anyone who can push a branch
-to rally, marshal, muster or RootyRoopsDAW can run code on Murph with Josh's account. Forks can't,
+to rally, marshal or RootyRoopsDAW can run code on Murph with Josh's account. Forks can't,
 because their pull requests are never run. Keep each repository's collaborators (Settings →
-Collaborators) to people and agents Josh would let run code on Murph. **Josh: confirm the four
+Collaborators) to people and agents Josh would let run code on Murph. **Josh: confirm the three
 collaborator lists match that.**
 
 A job's environment is an allow-list (`PATH`, `HOME`, `USER`, `LANG`, `LC_*`, `TZ`,
@@ -88,8 +89,9 @@ workflow, which runs on GitHub as before on a public repository and by hand on R
   two can't drift apart, or
 - `hosted_runs` is set but GitHub doesn't confirm the repository is public. The checkout declares
   it, so a private repository's branch could otherwise turn on billed runs just by saying so. The
-  runner asks `GET /repos/{owner}/{repo}` (with its token) for each commit that declares it. A
-  private answer, or no answer, is a problem, and the workflows are then held to the
+  runner asks `GET /repos/{owner}/{repo}` (with its token) for each commit that declares it. If
+  GitHub refuses the token, it asks again without one, which a public repository answers (RAL-236),
+  so a dead token doesn't fail `local/ci-config`. A private answer, or no answer, is a problem, and the workflows are then held to the
   dispatch-only rule below, or
 - with `hosted_runs` set (a public repository), a job's `runs-on` names a larger runner (such as
   `ubuntu-latest-8-cores` or `windows-2022-xlarge`), which bills even on a public repository, or
@@ -139,11 +141,29 @@ first lines say the slot, the caps and whether it ran throttled.
 
 ## GitHub's rate limit
 
-The watcher makes two requests a repository a minute, about 480 an hour for four repositories,
+The watcher makes two requests a repository a minute, about 360 an hour for three repositories,
 against GitHub's 5,000. Both are conditional (`If-None-Match` with the last ETag), and GitHub
 doesn't count a `304 Not Modified`, so a quiet hour costs almost nothing. It reads
 `X-RateLimit-Remaining` from every answer. Below 300 it stops polling until GitHub's reset time,
 and logs when it backs off and when it resumes.
+
+## When GitHub refuses the token
+
+From 11-24 to 12-18 the token was dead, and every poll was refused (`401 Bad credentials`): about
+4,960 log lines a day, and nobody was told (RAL-236). Now a refusal (a 401, or a 403 that isn't the
+rate limit) is handled once, not once a poll:
+
+- **It backs off.** It stops asking the other repositories (the token is the same for all), and
+  tries again after 2 minutes, then twice the last wait each time, up to 30 minutes.
+- **It raises one alarm.** An urgent action in the operator's Rally inbox, raised with `rally inbox add`
+  under the name `ci-local`, asks for a new token. It's raised once per outage: its record number is
+  kept in `token-alarm.json` under the runner's root, so a restart mid-outage doesn't raise another.
+  If Rally can't be reached, it's tried again at the next refusal.
+- **It clears it.** At the first poll GitHub answers, it says so, closes the item itself
+  (`rally inbox done`, noted "closed by ci-local"), and polls every 60 seconds again.
+- **It logs changes, not polls**: refused, the alarm raised or closed, answered again.
+
+The `rally` it runs is the one on the unit's `PATH`, or `CI_LOCAL_RALLY`.
 
 ## Releases, and the macOS and Windows jobs
 
@@ -152,10 +172,10 @@ included. On RootyRoopsDAW, each one keeps only `workflow_dispatch`. To run one 
 repository's Actions tab, "Run workflow", or:
 
 ```bash
-gh workflow run release.yml -R Castor-o7/muster --ref main
+gh workflow run <workflow>.yml -R Castor-o7/RootyRoopsDAW --ref main
 ```
 
-On a public repository (rally, marshal, muster), GitHub's hosted Linux, macOS and Windows runners
+On a public repository (rally, marshal), GitHub's hosted Linux, macOS and Windows runners
 bill no minutes, so a hand-run release or macOS job costs nothing. On RootyRoopsDAW, which is
 private, it does: run its `portable` job by hand only when it's worth the minutes. marshal's jobs
 that name `self-hosted` runners stay dispatch-only and must not be pointed at Murph (see the fork
@@ -165,10 +185,10 @@ note above).
 
 1. **Packages the workflows installed with `apt`**, which Murph doesn't have yet:
    `sudo pacman -S lsof openbsd-netcat mingw-w64-gcc`. Without `lsof`, rally's socket test reads
-   `/proc` only. Without `nc` and the mingw compiler, muster's and marshal's jobs that need them
+   `/proc` only. Without `nc` and the mingw compiler, marshal's jobs that need them
    fail and say so.
-2. **A token**: a fine-grained personal access token for Castor-o7, limited to the four
-   repositories, with *Commit statuses: read and write*, *Contents: read* and *Pull requests: read*,
+2. **A token**: a fine-grained personal access token for Castor-o7, limited to the three
+   repositories (rally, marshal, RootyRoopsDAW), with *Commit statuses: read and write*, *Contents: read* and *Pull requests: read*,
    in `~/.config/ci-local/token` (mode 600). It's what the runner posts with and fetches the private
    repository with. Without it, `serve` and `run --post` refuse to start: they never fall back to
    `gh`'s token, which can do far more. A `run` without `--post` needs no token.

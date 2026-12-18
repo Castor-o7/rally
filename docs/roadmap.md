@@ -1822,3 +1822,12 @@ principles named were durable, accurate and reactive. Found in rally 0x7 by plus
   while a check was still pending waited out the cap. Done when: each poll reads the head and the state in one
   `gh pr view`, and a merged or closed pull request ends that poll with exit 5, `not_open`; with a test where it
   merges while a check is pending.
+- [ ] **RAL-236: ci-local says so when GitHub refuses its token.** From the lamplighter (12-18): from 11-24 the
+  runner's token was dead, and every 60 s poll of every repository was refused (`401 Bad credentials`), about 4,960
+  log lines a day, with nobody told. Done when: a refusal (a 401, or a 403 that isn't the rate limit) backs off,
+  doubling from 2 minutes to at most 30, and stops asking the other repositories; one urgent action is raised in
+  the operator's Rally inbox per outage, kept across a restart, retried if Rally can't take it, and closed by
+  ci-local at the first answer; a line is logged per change, not per poll; a refused token asks again without one
+  whether a repository is public, so `local/ci-config` doesn't fail on it; muster, retired and private, leaves
+  `repos.toml`, and docs/ci-local.md stops calling it watched or public; with tests against a fake GitHub that
+  answers 401 then 200, and a stand-in `rally`.
