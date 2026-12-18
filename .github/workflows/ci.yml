@@ -87,6 +87,12 @@ jobs:
       # RAL-241: the check that the running Marshal is the deployed build, on scratch copies.
       - name: Marshal pin check
         run: python3 -W error::ResourceWarning -m unittest scripts/murph/test_marshal_pin_check.py
+      # RAL-255: ci-local's own tests, here too, so the code that deletes target directories
+      # (RAL-248, RAL-254) is tested where it can't delete anything that matters, not only on Murph
+      # beside the live root. Scratch directories only; the systemd e2e skips itself here
+      # (CI_LOCAL_SYSTEMD_TEST unset). The same command as .ci/local.toml's check job.
+      - name: ci-local tests
+        run: python3 -m unittest discover -s scripts/ci-local
       - name: Builds without the window
         run: cargo check --no-default-features
 

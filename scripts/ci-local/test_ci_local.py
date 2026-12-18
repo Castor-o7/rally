@@ -22,6 +22,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 # reach them, whichever function it calls (RAL-248: a serve() test without its own ROOT pruned
 # the live ~/.cache/ci/target on 12-18).
 # Under ~/.cache, as the runner's own root is: nothing builds in /tmp. Short, for socket paths.
+# A fresh machine, such as GitHub's runner (RAL-255), may have no ~/.cache yet.
+(Path.home() / ".cache").mkdir(exist_ok=True)
 _SCRATCH = tempfile.mkdtemp(prefix="clt-", dir=Path.home() / ".cache")
 atexit.register(shutil.rmtree, _SCRATCH, True)
 os.environ["CI_LOCAL_ROOT"] = os.path.join(_SCRATCH, "ci")
@@ -853,7 +855,13 @@ class TmpTests(unittest.TestCase):
     def test_tmpdir_leaves_room_for_unix_sockets(self):
         t = ci_local.short_tmp("RootyRoopsDAW", "f" * 40, "windows-cross-check")
         # marshal's codex_bridge test binds a socket some 60 bytes deep in TMPDIR; 108 is the limit.
-        self.assertLess(len(str(t)) + 60, 108)
+        # Measured for the live root's length (~/.cache/ci), not this run's scratch root, which is
+        # longer (RAL-255: on GitHub's /home/runner it came to exactly 108). Only lengths are added:
+        # ROOT is never pointed at the live root, even for a moment (RAL-248's incident).
+        self.assertEqual(t.parent.parent, ci_local.ROOT)
+        below_root = len(str(t)) - len(str(ci_local.ROOT))
+        live_root = Path.home() / ".cache" / "ci"
+        self.assertLess(len(str(live_root)) + below_root + 60, 108)
         self.assertNotEqual(t, ci_local.short_tmp("RootyRoopsDAW", "f" * 40, "rust"))
         self.assertFalse(str(t).startswith("/tmp"))
 
