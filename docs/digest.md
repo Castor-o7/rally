@@ -276,6 +276,14 @@ again:
   These are checked before every pass. It also exits if its state file can't be written (below). Bad flags are refused before the loop starts.
 - Without `--every`, one pass, and a failure exits as before.
 
+**Every command waits out the rate limit once (RAL-244).** The service's 429s for its rate limit say when a request
+will be taken again (`Retry-After`, whole seconds, from the refill of the bucket that refused it). Any `rally`
+command refused so waits that long, up to 30 s, and sends the request once more: a 429 is refused before the service
+does anything, so this is safe for a write too. Refused again, or asked to wait longer than 30 s, it stops, saying
+"the service is rate-limiting this credential (…); … retry in N s", and exits **75** (sysexits' EX_TEMPFAIL), so a
+script can tell "try again later" from a real failure (exit 1). A sweep of many reads therefore slows to the service's
+pace instead of breaking. The session-start hook, which has its own short deadline, doesn't wait.
+
 **The kept heads stay consistent.** Each watchman's head is kept as soon as its own turn in the pass ends, and
 written even when a later watchman's turn fails. So a digest that was sent is never sent again after a failure part
 way through, and one that wasn't sent is still due next pass. If the state file can't be written (a full disk,

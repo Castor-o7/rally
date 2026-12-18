@@ -1850,6 +1850,13 @@ principles named were durable, accurate and reactive. Found in rally 0x7 by plus
   first page named; --change is checked against the ledger's own changes; --since takes ms, RFC 3339 or a span;
   the untrusted-text notice goes to stderr; works with --db; docs/service.md says who can read the export and what
   it carries; with unit tests of the sweep and the times, and a service test through a read-only pairing.
+- [ ] **RAL-244: A rate-limited request waits the service's Retry-After once, then says so with its own exit
+  code.** From the watchman (12-18, issue 1.59): a sweep of ~420 `rally show` calls drew 429s, and each refused call
+  exited 1 with "refused (429): too many requests", like any failure, so the sweep broke. Done when: the service's
+  rate-limit 429s carry `Retry-After` from the refusing bucket's refill; the client waits it once (up to 30 s, 1 s
+  when none is given) and resends; refused again, a command says the service is rate-limiting and when to retry, and
+  exits 75; the RAL-86 loops keep their own backoff (`request_once`); with client tests against a fake service, a
+  service test of the header and of a read answered after the wait, and docs/digest.md.
 - [ ] **RAL-243: marshal-pin-check fetches into its own mirror, and says "ok" is false while windows are
   behind.** From the watchman's read of RAL-241 (12-18): the 15-minute check ran `git fetch castor main` in
   `~/src/marshal`, a checkout teams and the watchman use, where it could hold a ref lock mid-command; and its
