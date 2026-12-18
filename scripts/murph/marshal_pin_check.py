@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""marshal-pin-check (MAR-121): is the Marshal running on Murph the build the lamplighter deployed?
+"""marshal-pin-check (RAL-241): is the Marshal running on Murph the build the lamplighter deployed?
 
 Marshal ran upstream 0.60.2 for a month while every check said the fork was deployed: the
 installed files were right, the running processes weren't. This compares what runs with the

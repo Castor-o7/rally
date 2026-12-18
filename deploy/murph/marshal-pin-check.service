@@ -1,11 +1,11 @@
-# marshal-pin-check (MAR-121): is the running Marshal the build the lamplighter deployed? See
+# marshal-pin-check (RAL-241): is the running Marshal the build the lamplighter deployed? See
 # docs/marshal-pin-check.md. Reads and reports only: never restarts or changes Marshal.
 # Install (Josh; agents can't write unit files), from a merged main:
 #   install -D -m 755 scripts/murph/marshal-pin-check.sh scripts/murph/marshal_pin_check.py -t ~/.local/share/rally-ops/
 #   install -D -m 644 deploy/murph/marshal-pin-check.{service,timer} -t ~/.config/systemd/user/
 #   systemctl --user daemon-reload && systemctl --user enable --now marshal-pin-check.timer
 [Unit]
-Description=Check the running Marshal is the deployed build (MAR-121)
+Description=Check the running Marshal is the deployed build (RAL-241)
 
 [Service]
 Type=oneshot

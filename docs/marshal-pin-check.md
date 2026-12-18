@@ -1,4 +1,4 @@
-# marshal-pin-check (MAR-121)
+# marshal-pin-check (RAL-241)
 
 Marshal on Murph ran upstream 0.60.2 for a month while the fork was "deployed": the installed
 files were right, the running processes weren't, and nothing compared the two. This check does,

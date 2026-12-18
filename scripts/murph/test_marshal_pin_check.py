@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests for marshal_pin_check.py (MAR-121), on scratch copies only: a fake /proc, a scratch git
+"""Tests for marshal_pin_check.py (RAL-241), on scratch copies only: a fake /proc, a scratch git
 repository, and stand-ins for `rally` and the roster that record what they're asked. Nothing here
 reads or touches the live Marshal or the live Rally inbox.
 
