@@ -1,0 +1,12 @@
+# marshal-pin-check (RAL-241): every 15 minutes, and soon after boot. The lamplighter also runs
+# scripts/murph/marshal-pin-check.sh as the last step of each Marshal deploy.
+[Unit]
+Description=Check the running Marshal is the deployed build, every 15 minutes (RAL-241)
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=15min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

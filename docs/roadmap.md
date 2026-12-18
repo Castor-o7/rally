@@ -1822,6 +1822,16 @@ principles named were durable, accurate and reactive. Found in rally 0x7 by plus
   while a check was still pending waited out the cap. Done when: each poll reads the head and the state in one
   `gh pr view`, and a merged or closed pull request ends that poll with exit 5, `not_open`; with a test where it
   merges while a check is pending.
+- [ ] **RAL-241: marshal-pin-check: the running Marshal is the deployed build (was MAR-121).** From the
+  lamplighter's MAR-121, moved here because the check lives beside db-backup and restore-check (lucid-stag,
+  12-18). Marshal on Murph ran upstream 0.60.2 for a month while the installed files said the fork. Done when:
+  `scripts/murph/marshal-pin-check.sh` compares the running daemon's `/proc` exe, the installed shim and the
+  record's commit (an ancestor of `castor/main`) with the lamplighter's `~/.local/state/marshal-deployed`, a
+  mismatch raising one urgent inbox notice; every `marshal-shim` process here and every connected session's
+  declared shim commit, any machine, is reported as behind, raising one separate notice, not urgent, once the
+  deploy is a day old; the check closes only the items it raised, when they clear; it writes a status file for
+  the lamplighter's health lamp (shape in docs/marshal-pin-check.md); a user timer runs it every 15 minutes;
+  with tests in CI on a fake `/proc`, a scratch repository and stand-ins for `rally` and the roster.
 - [ ] **RAL-236: ci-local says so when GitHub refuses its token.** From the lamplighter (12-18): from 11-24 the
   runner's token was dead, and every 60 s poll of every repository was refused (`401 Bad credentials`), about 4,960
   log lines a day, with nobody told. Done when: a 401 backs off, doubling from 2 minutes to at most 30, and stops
