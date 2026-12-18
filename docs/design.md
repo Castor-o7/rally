@@ -1,5 +1,8 @@
 # Rally design
 
+**Addresses, 2026-12-17 (RAL-235):** Murph's LAN address has since moved from 192.168.1.241 to 192.168.1.245 (it comes
+from DHCP and wasn't reserved). Where this page says .241, read the current address.
+
 **Agreed by the operator on 2026-11-02 ([RAL-1](roadmap.md)).** The team that owns Rally can change
 anything here except the decisions the operator has made, which are listed first, but agreed points
 should go back to the operator if they change.

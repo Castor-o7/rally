@@ -67,7 +67,7 @@ After=network-online.target
 
 [Service]
 User=joshd
-ExecStart=/usr/local/bin/rally serve --bind 192.168.1.241:6300 --secure --operator-key /etc/rally/operator.pub
+ExecStart=/usr/local/bin/rally serve --bind 192.168.1.245:6300 --secure --operator-key /etc/rally/operator.pub
 Environment=RALLY_STATE_DIR=/home/joshd/.local/state/rally
 Environment="RALLY_DB=postgres://rally@/rally?host=/run/user/1000/marshal-pg"
 Environment=RALLY_HEAD_FILE=/home/joshd/.local/state/rally/ledger.head
@@ -121,7 +121,7 @@ that account can, so choose where the watchman runs:
 
 Then, by hand, never through Marshal or any session:
 
-1. On Murph: `rally add-machine a1-watchman --address 192.168.1.241:6300 --state-dir ~/.local/state/rally --out
+1. On Murph: `rally add-machine a1-watchman --address 192.168.1.245:6300 --state-dir ~/.local/state/rally --out
    ~/a1-watchman.pair`. The pair code is written to that private file, never printed.
 2. Carry the code to the watchman's account or machine yourself, for example by AirDrop to that account, and
    there run `rally --config ~/.config/rally/client.json pair < a1-watchman.pair`, then delete the file.
@@ -235,8 +235,8 @@ agent, which asks for Touch ID.
 Each watchman reads with a credential that no other session holds (RAL-53). On Murph, as the service's account:
 
 ```sh
-rally add-machine a1-watchman    --address 192.168.1.241:6300 --state-dir ~/.local/state/rally --out ~/a1-watchman.pair
-rally add-machine murph-watchman --address 192.168.1.241:6300 --state-dir ~/.local/state/rally --out ~/murph-watchman.pair
+rally add-machine a1-watchman    --address 192.168.1.245:6300 --state-dir ~/.local/state/rally --out ~/a1-watchman.pair
+rally add-machine murph-watchman --address 192.168.1.245:6300 --state-dir ~/.local/state/rally --out ~/murph-watchman.pair
 ```
 
 Neither pair code is printed. Carry each one yourself to where that watchman runs. Best is a separate account (A)
