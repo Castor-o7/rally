@@ -12,7 +12,8 @@ a "done when" line isn't ready to claim.
 New entries are appended at the end. This file merges with git's `union` driver (`.gitattributes`, RAL-169):
 when two branches each append, a local merge keeps both instead of conflicting. An edit to an existing
 entry merged against another edit to the same entry keeps both versions, silently, so after merging main into
-a branch that edited an entry, look at it before pushing. GitHub's web merge ignores merge drivers: a pull
+a branch that edited an entry, look at it before pushing; `cargo test` fails if a story then heads two entries
+(`tests/roadmap_entries.rs`, RAL-239). GitHub's web merge ignores merge drivers: a pull
 request whose roadmap conflicts with main still needs main merged in locally.
 
 Rally tracks itself. Its ledger is the source of truth for every project in `web/projects.json`, Rally's own
@@ -1801,6 +1802,12 @@ principles named were durable, accurate and reactive. Found in rally 0x7 by plus
   writes nothing, while a real failure stays red; with a unit test of what's shown, viewer tests of the late tick,
   the second tick and a terminal's close shown within seconds, and browser tests of the ticked row, the late click
   and a real refusal.
+- [ ] **RAL-239: The roadmap test fails when a story heads two entries.** From the watchman (12-18), the Rally
+  half of Marshal's MAR-135: a union merge (RAL-169) of two edits to one entry keeps both texts without a
+  conflict, so the story is listed twice and nothing says so. Done when: `tests/roadmap_entries.rs`, run by
+  `cargo test`, reads `docs/roadmap.md` with the parser `rally next` uses and fails naming any story that heads
+  more than one entry, with no exceptions (none today, of 226 entries); with a test that a story listed twice
+  is found; and the roadmap's header says so.
 - [ ] **RAL-238: `rally wait-green` ends on green for a repository with push-only jobs, and on a merged pull
   request.** From the watchman (12-18), after a leaked watcher: wait-green expected every check on the base's
   tip, and Marshal's main carries release.yml's jobs there, skipped, which a pull request never gets, so every
