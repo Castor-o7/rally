@@ -356,14 +356,47 @@ class GitHub:
         return self._request("POST", f"/repos/{full}/statuses/{sha}", body)
 
 
-def refused(e: Exception) -> bool:
-    """Whether GitHub refused the token itself (RAL-236): a 401, or a 403 that isn't the rate
-    limit. A dead token is refused on every call, so polling again in 60 s only repeats it."""
+# How long to wait on a rate limit that doesn't say (GitHub's secondary limit without Retry-After):
+# the crew's standing rule for a 403.
+LIMIT_WAIT = 5 * 60
+RATE_WORDS = re.compile(r"rate limit|abuse", re.I)
+
+
+def github_error(e: Exception) -> tuple[str, float]:
+    """What a refusal from GitHub means for the poller (RAL-236), and for a limit how long to wait:
+
+    - `refused`: a 401, the token itself (dead, revoked, expired), on every call alike;
+    - `limited`: a 403 that's a rate limit, the primary (no requests left) or the secondary, which
+      answers 403 with the primary quota untouched, often with Retry-After, and whose body names a
+      rate or abuse limit. Every agent shares one account, so a burst from any of them can cause it;
+      the token is fine;
+    - `forbidden`: any other 403, such as a token that doesn't cover that one repository;
+    - `other`: anything else (a 404, a 500, the network)."""
     if not isinstance(e, urllib.error.HTTPError):
-        return False
+        return "other", 0.0
     if e.code == 401:
-        return True
-    return e.code == 403 and (e.headers is None or e.headers.get("X-RateLimit-Remaining") != "0")
+        return "refused", 0.0
+    if e.code != 403:
+        return "other", 0.0
+    headers = e.headers
+    retry = headers.get("Retry-After") if headers is not None else None
+    try:
+        body = (e.read() or b"").decode(errors="replace")
+    except Exception:
+        body = ""
+    if retry is not None or RATE_WORDS.search(body) or (
+            headers is not None and headers.get("X-RateLimit-Remaining") == "0"):
+        try:
+            wait = float(retry) if retry is not None else float(LIMIT_WAIT)
+        except ValueError:
+            wait = float(LIMIT_WAIT)
+        return "limited", max(wait, 1.0)
+    return "forbidden", 0.0
+
+
+def refused(e: Exception) -> bool:
+    """Whether GitHub refused the token itself: a 401 (RAL-236)."""
+    return github_error(e)[0] == "refused"
 
 
 def rally_inbox(*args: str) -> dict:
@@ -378,6 +411,11 @@ def rally_inbox(*args: str) -> dict:
     except ValueError:
         m = re.search(r'"recorded":\s*(\d+)', out.stdout)
         return {"recorded": int(m.group(1))} if m else {}
+
+
+def describe(e: Exception) -> str:
+    code = getattr(e, "code", None)
+    return f"HTTP {code}" if code else str(e)
 
 
 class TokenAlarm:
@@ -424,7 +462,7 @@ class TokenAlarm:
             try:
                 out = self.inbox(
                     "add", "--team", ALARM_NAME, "--action", "--urgent",
-                    "--note", f"ci-local: GitHub refuses its token (HTTP {getattr(e, 'code', '?')}) "
+                    "--note", f"ci-local: GitHub refuses its token ({describe(e)}) "
                               f"since {stamp}; no local/* check is run or posted on any repository",
                     "--ask", f"make a new fine-grained token as docs/ci-local.md says and put it in "
                              f"{token_file()} (chmod 600); ci-local picks it up on restart and "
@@ -923,6 +961,8 @@ def serve(repos: dict[str, str], gh: GitHub, state: State, once: bool = False,
     """Polls until stopped. `once` is one pass that then waits for its jobs; `polls` (for tests)
     stops after that many passes."""
     alarm = alarm or TokenAlarm()
+    forbidden: set[str] = set()     # repositories last answered with a plain 403, said once
+    limited = False                 # a 403 rate limit said and not yet lifted
     stop = threading.Event()
     running: set[str] = set()
     pool = concurrent.futures.ThreadPoolExecutor(max_workers=8)
@@ -950,19 +990,43 @@ def serve(repos: dict[str, str], gh: GitHub, state: State, once: bool = False,
                 sleep(wait)
                 log("rate limit: resuming")
             pause = float(POLL_SECONDS)
+            barred: list[str] = []      # repositories this pass answered with a plain 403
             for name, full in repos.items():
                 try:
                     heads = gh.heads(full)
                 except urllib.error.HTTPError as e:
-                    if refused(e):
+                    kind, wait = github_error(e)
+                    if kind == "refused":
                         # One token for every repository: the rest would be refused too.
                         pause = alarm.refused(full, e)
                         break
+                    if kind == "limited":
+                        # The account's limit, not the token: wait it out, no alarm, said once.
+                        if not limited:
+                            log(f"rate limit: GitHub answered 403 for {full} ({e}); waiting "
+                                f"{int(wait)}s before the next poll; said once until it lifts")
+                        limited = True
+                        pause = max(wait, pause)
+                        break
+                    if kind == "forbidden":
+                        # That repository's problem (a token that doesn't cover it): skip it.
+                        barred.append(full)
+                        if full not in forbidden:
+                            log(f"{full}: GitHub forbids it to this token ({e}); skipping it, "
+                                f"the others carry on; said once until it changes")
+                            forbidden.add(full)
+                        continue
                     log(f"{full}: couldn't list heads: {e}")
                     continue
                 except (urllib.error.URLError, KeyError, ValueError) as e:
                     log(f"{full}: couldn't list heads: {e}")
                     continue
+                if full in forbidden:
+                    log(f"{full}: GitHub answers for it again")
+                    forbidden.discard(full)
+                if limited:
+                    log("rate limit: lifted")
+                    limited = False
                 alarm.answered()
                 for h in heads:
                     key = f"{name}@{h['sha']}"
@@ -982,6 +1046,10 @@ def serve(repos: dict[str, str], gh: GitHub, state: State, once: bool = False,
                     log(f"{key} ({h['ref']}): queued")
                     running.add(key)
                     pool.submit(work, name, full, h["sha"], key)
+            if repos and len(barred) == len(repos):
+                # Every repository forbidden: that's the token, whatever the code says.
+                pause = alarm.refused("every repository",
+                                      RuntimeError("HTTP 403 on every repository"))
             if once:
                 break
             if polls is not None:

@@ -467,6 +467,29 @@ class RefusingGitHub(FakeGitHub):
         return super().__call__(req, data, timeout)
 
 
+class ForbiddingGitHub(FakeGitHub):
+    """GitHub answering 403 for some repositories, each for its first N calls: a plain 403 (a token
+    that doesn't cover it), or with `retry_after` or a `body`, a secondary rate limit."""
+
+    def __init__(self, counts, retry_after=None, body=b'{"message": "Resource not accessible"}'):
+        super().__init__()
+        self.counts = dict(counts)
+        self.retry_after = retry_after
+        self.body = body
+
+    def __call__(self, req, data=None, timeout=None):
+        for repo, left in self.counts.items():
+            if f"/repos/{repo}/" in req.full_url and left > 0:
+                self.counts[repo] = left - 1
+                self.calls.append((req.get_method(), req.full_url, None, None))
+                headers = {"X-RateLimit-Remaining": "4000"}
+                if self.retry_after:
+                    headers["Retry-After"] = self.retry_after
+                raise urllib.error.HTTPError(req.full_url, 403, "Forbidden", _headers(headers),
+                                             io.BytesIO(self.body))
+        return super().__call__(req, data, timeout)
+
+
 class TokenAlarmTests(unittest.TestCase):
     """RAL-236: a refused token backs off, raises one alarm per outage, and clears it."""
 
@@ -551,16 +574,59 @@ class TokenAlarmTests(unittest.TestCase):
         self.assertEqual([c[0] for c in self.inbox_calls], ["add", "add"])
         self.assertEqual(alarm.item, 77)
 
-    def test_only_a_refusal_backs_off(self):
-        self.assertTrue(ci_local.refused(urllib.error.HTTPError("u", 401, "x", _headers({}), None)))
-        self.assertTrue(ci_local.refused(urllib.error.HTTPError(
-            "u", 403, "x", _headers({"X-RateLimit-Remaining": "4000"}), None)))
-        # The rate limit's 403 has its own wait until GitHub's reset; a 404 or a 500 isn't the token.
-        self.assertFalse(ci_local.refused(urllib.error.HTTPError(
-            "u", 403, "x", _headers({"X-RateLimit-Remaining": "0"}), None)))
-        self.assertFalse(ci_local.refused(urllib.error.HTTPError("u", 404, "x", _headers({}), None)))
-        self.assertFalse(ci_local.refused(urllib.error.HTTPError("u", 500, "x", _headers({}), None)))
-        self.assertFalse(ci_local.refused(urllib.error.URLError("no network")))
+    def test_what_each_refusal_means(self):
+        err = lambda code, headers=None, body=b"": urllib.error.HTTPError(
+            "u", code, "x", _headers(headers or {}), io.BytesIO(body))
+        kind = lambda e: ci_local.github_error(e)
+        self.assertEqual(kind(err(401)), ("refused", 0.0))
+        # The secondary rate limit: 403 with the primary quota untouched.
+        self.assertEqual(kind(err(403, {"Retry-After": "90", "X-RateLimit-Remaining": "4000"})),
+                         ("limited", 90.0))
+        self.assertEqual(kind(err(403, {"X-RateLimit-Remaining": "4000"},
+                                  b'{"message": "You have exceeded a secondary rate limit."}')),
+                         ("limited", 300.0))
+        self.assertEqual(kind(err(403, {}, b'{"message": "abuse detection mechanism"}')),
+                         ("limited", 300.0))
+        self.assertEqual(kind(err(403, {"X-RateLimit-Remaining": "0"})), ("limited", 300.0))
+        # Any other 403: that repository's, such as a token that doesn't cover it.
+        self.assertEqual(kind(err(403, {"X-RateLimit-Remaining": "4000"},
+                                  b'{"message": "Resource not accessible by personal access token"}')),
+                         ("forbidden", 0.0))
+        self.assertEqual(kind(err(404)), ("other", 0.0))
+        self.assertEqual(kind(err(500)), ("other", 0.0))
+        self.assertEqual(kind(urllib.error.URLError("no network")), ("other", 0.0))
+        self.assertTrue(ci_local.refused(err(401)))
+        self.assertFalse(ci_local.refused(err(403, {"Retry-After": "60"})))
+
+    def test_a_secondary_rate_limit_waits_and_raises_nothing(self):
+        fake = ForbiddingGitHub({"Castor-o7/rally": 2}, retry_after="90",
+                                body=b'{"message": "You have exceeded a secondary rate limit"}')
+        slept, _ = self.serve(fake, polls=4)
+        self.assertEqual(slept, [90, 90, 60])
+        self.assertEqual(self.inbox_calls, [])
+        self.assertEqual(len([l for l in self.logged if "rate limit: GitHub answered 403" in l]), 1)
+        self.assertEqual(len([l for l in self.logged if "rate limit: lifted" in l]), 1)
+
+    def test_one_repository_forbidden_among_three_is_skipped(self):
+        repos = {**self.REPOS, "RootyRoopsDAW": "Castor-o7/RootyRoopsDAW"}
+        fake = ForbiddingGitHub({"Castor-o7/marshal": 99})
+        slept = []
+        alarm = ci_local.TokenAlarm(self.dir / "alarm.json", inbox=self.inbox)
+        ci_local.serve(repos, ci_local.GitHub("t", opener=fake), self.state(), alarm=alarm,
+                       sleep=slept.append, polls=3)
+        self.assertEqual(slept, [60, 60])
+        self.assertEqual(self.inbox_calls, [])
+        # The others were still polled, every pass.
+        asked = [c[1] for c in fake.calls]
+        self.assertEqual(len([u for u in asked if "/Castor-o7/RootyRoopsDAW/branches/" in u]), 3)
+        self.assertEqual(len([l for l in self.logged if "Castor-o7/marshal: GitHub forbids" in l]), 1)
+
+    def test_every_repository_forbidden_raises_the_alarm(self):
+        fake = ForbiddingGitHub({"Castor-o7/rally": 3, "Castor-o7/marshal": 3})
+        slept, _ = self.serve(fake, polls=4)
+        self.assertEqual(slept, [120, 240, 480])
+        self.assertEqual([c[0] for c in self.inbox_calls], ["add", "done"])
+        self.assertIn("HTTP 403 on every repository", " ".join(self.inbox_calls[0]))
 
     def test_the_alarm_goes_through_rally_under_the_name_ci_local(self):
         # A stand-in `rally`: says its name and arguments, as a write does ({"recorded": N}).

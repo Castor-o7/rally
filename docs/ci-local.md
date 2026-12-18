@@ -150,11 +150,20 @@ and logs when it backs off and when it resumes.
 ## When GitHub refuses the token
 
 From 11-24 to 12-18 the token was dead, and every poll was refused (`401 Bad credentials`): about
-4,960 log lines a day, and nobody was told (RAL-236). Now a refusal (a 401, or a 403 that isn't the
-rate limit) is handled once, not once a poll:
+4,960 log lines a day, and nobody was told (RAL-236). Now what GitHub's answer means decides what
+the poller does, said once, not once a poll:
 
-- **It backs off.** It stops asking the other repositories (the token is the same for all), and
-  tries again after 2 minutes, then twice the last wait each time, up to 30 minutes.
+- **A 401 is the token refused**: dead, revoked or expired, on every call alike. It stops asking the
+  other repositories (the token is the same for all), raises the alarm below, and tries again after
+  2 minutes, then twice the last wait each time, up to 30 minutes.
+- **A 403 that's a rate limit** isn't the token: GitHub's secondary limit answers 403 with the main
+  quota untouched, often with `Retry-After`, and every agent shares one account, so a burst from any
+  of them can cause it. A 403 with `Retry-After`, a body naming a rate or abuse limit, or no
+  requests left, waits `Retry-After` (or five minutes, the crew's rule for a 403), raises nothing,
+  and is logged once until it lifts.
+- **Any other 403 is that repository's**, such as a token that doesn't cover it: it's skipped,
+  logged once until it changes, and the others carry on. Only when every repository answers so is
+  it the token, and the alarm is raised as for a 401.
 - **It raises one alarm.** An urgent action in the operator's Rally inbox, raised with `rally inbox add`
   under the name `ci-local`, asks for a new token. It's raised once per outage: its record number is
   kept in `token-alarm.json` under the runner's root, so a restart mid-outage doesn't raise another.
