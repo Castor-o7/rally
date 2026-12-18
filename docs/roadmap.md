@@ -1808,3 +1808,12 @@ principles named were durable, accurate and reactive. Found in rally 0x7 by plus
   `cargo test`, reads `docs/roadmap.md` with the parser `rally next` uses and fails naming any story that heads
   more than one entry, with no exceptions (none today, of 226 entries); with a test that a story listed twice
   is found; and the roadmap's header says so.
+- [ ] **RAL-238: `rally wait-green` ends on green for a repository with push-only jobs, and on a merged pull
+  request.** From the watchman (12-18), after a leaked watcher: wait-green expected every check on the base's
+  tip, and Marshal's main carries release.yml's jobs there, skipped, which a pull request never gets, so every
+  green wait on Marshal ran to its 3600 s timeout (issue 1.39, 12-17), and a wait on a merged pull request polled
+  for an hour. Done when: a check skipped or neutral on the tip (and its parent) isn't expected, though one that
+  appears on the head is still waited for; a merged or closed pull request ends at once with exit 5,
+  `not_open`; the wait says on standard error when it gives up; with tests for a tip with skipped push-only
+  jobs, a check skipped on the tip but run on its parent, and the give-up line; and, against GitHub, a wait
+  on a green Marshal pull request ends green and one on a merged pull request ends 5.

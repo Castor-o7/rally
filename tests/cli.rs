@@ -1991,6 +1991,23 @@ fn wait_green(dir: &std::path::Path, args: &[&str]) -> (i32, Value) {
     (out.status.code().unwrap_or(-1), printed)
 }
 
+#[test]
+fn wait_green_ends_at_once_on_a_merged_pull_request() {
+    // RAL-238: a merged pull request gets no more checks; this used to poll until the timeout.
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let head = "a".repeat(40);
+    std::fs::write(
+        d.join("pr.json"),
+        format!(r#"{{"headRefOid":"{head}","baseRefName":"main","state":"MERGED"}}"#),
+    )
+    .unwrap();
+    let (code, out) = wait_green(d, &["7"]);
+    assert_eq!(code, 5, "{out}");
+    assert_eq!(out["verdict"], "not_open");
+    assert_eq!(out["state"], "merged");
+}
+
 /// RAL-185: `rally wait-green` waits for every check the base's tip had, the local statuses too,
 /// and ends 0 green, 1 red, 3 when the pull request moved, 4 at its timeout; 2 is a usage error.
 #[test]
