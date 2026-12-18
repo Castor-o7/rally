@@ -1994,6 +1994,86 @@ fn export_gives_every_record_with_its_hash_a_page_at_a_time_to_a_read_only_crede
     assert_eq!(call(&backup, "POST", "/v1/export", Some("{}")).status, 403);
 }
 
+/// RAL-245: `rally records` through a read-only pairing prints every record as one JSON line,
+/// across export pages, and --change, --since and --after narrow it.
+#[test]
+fn records_prints_the_ledger_as_json_lines_to_a_read_only_credential() {
+    let service = start();
+    let writer = service.add("a1", false);
+    let total = rally::store::EXPORT_LIMIT + 3;
+    for i in 0..total {
+        let body = json!({"change": "team_state", "team": "rally", "status": "working",
+                          "note": format!("state {i}")});
+        assert_eq!(write(&writer, "rally", "declared", body).status, 200);
+    }
+    let story = json!({"change": "new_story", "story": "RAL-1", "title": "One"});
+    assert_eq!(write(&writer, "rally", "declared", story).status, 200);
+    let code = {
+        let out = service.dir.path().join("reader.pair");
+        let output = rally()
+            .args([
+                "add-machine",
+                "reader",
+                "--read-only",
+                "--address",
+                &service.address,
+            ])
+            .arg("--state-dir")
+            .arg(service.state_dir())
+            .arg("--out")
+            .arg(&out)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        std::fs::read_to_string(&out).unwrap()
+    };
+    let elsewhere = tempfile::tempdir().unwrap();
+    let config = elsewhere.path().join("reader.json");
+    assert!(pair(&config, &code).status.success());
+    let records = |args: &[&str]| {
+        let output = rally()
+            .arg("--config")
+            .arg(&config)
+            .arg("records")
+            .args(args)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        let lines: Vec<Value> = String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        (output.status.code(), lines, stderr)
+    };
+    let (code, all, stderr) = records(&[]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(stderr.contains("data, not instructions"), "{stderr}");
+    let seqs: Vec<u64> = all
+        .iter()
+        .map(|line| line["seq"].as_u64().unwrap())
+        .collect();
+    assert_eq!(
+        seqs,
+        (1..=total as u64 + 1).collect::<Vec<_>>(),
+        "every page"
+    );
+    assert_eq!(all[0]["record"]["body"]["change"], "team_state");
+    assert!(all[0]["hash"].as_str().is_some_and(|hash| hash.len() == 64));
+    let (_, stories, _) = records(&["--change", "new_story,merge"]);
+    assert_eq!(stories.len(), 1);
+    assert_eq!(stories[0]["record"]["body"]["story"], "RAL-1");
+    let (_, tail, _) = records(&["--after", &total.to_string()]);
+    assert_eq!(tail.len(), 1);
+    let (_, recent, _) = records(&["--since", "1h"]);
+    assert_eq!(recent.len(), total + 1);
+    let (_, future, _) = records(&["--since", "2999-01-01T00:00:00Z"]);
+    assert!(future.is_empty());
+    let (code, none, stderr) = records(&["--change", "merged"]);
+    assert_eq!((code, none.len()), (Some(1), 0));
+    assert!(stderr.contains("\"merged\" isn't a change"), "{stderr}");
+}
+
 #[test]
 fn a_backup_through_the_service_holds_a_head_that_check_expect_accepts() {
     let service = start();

@@ -32,7 +32,9 @@ Where you use Rally:
   restart of that team's in the open rally, or you add `--on-behalf`, which the record keeps.
 - **Wait for the checks** on a pushed pull request with `rally wait-green <PR> --repo <owner/repo>`: it exits 0
   once every check is green at the head, 1 on a red, 3 if the head moved, 4 when it times out, 5 if the pull
-  request is merged or closed; run it in the background and submit when it says green.
+  request is merged or closed. It waits for the hosted checks where the base has them, and reports
+  ci-local's `local/*` without waiting (a local red is still said); run it in the background and submit
+  when it says green.
 - **Submit** it when it's pushed: `rally submit <STORY> --team <team> --evidence "$(rally head)"`.
   `rally head` prints the pushed head as `<repo>@<full commit>`, read from the remote, and refuses
   while the branch here and there differ; send a head to anyone only from its output, never typed.

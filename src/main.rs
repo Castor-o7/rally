@@ -1113,6 +1113,22 @@ enum Command {
         #[arg(long)]
         before: Option<u64>,
     },
+    /// The ledger's records, oldest first, one JSON object per line: `{"seq", "hash", "record"}`
+    /// (RAL-245). For sweeps: the whole ledger is a few dozen reads of the export. Every page from
+    /// --after on is read, and --change and --since are applied to each record. Not `rally record`,
+    /// which is one team's history.
+    Records {
+        /// Start after this record.
+        #[arg(long, default_value_t = 0)]
+        after: u64,
+        /// Only these changes, such as merge or new_story; comma-separated or given again.
+        #[arg(long, value_delimiter = ',')]
+        change: Vec<String>,
+        /// Only records at or after this time: milliseconds since the epoch, an RFC 3339 time such
+        /// as 2026-12-17T06:00:00-05:00, or a span back from now such as 12h or 2d.
+        #[arg(long)]
+        since: Option<String>,
+    },
     /// Everything recorded about a team, oldest first: its declared states, its stories' records
     /// while it held them, and blockers by or on it, each with teams' annotations beside it (RAL-19).
     Record {
@@ -1525,20 +1541,38 @@ fn wait_green(
     } else {
         (named.to_vec(), "--check".to_owned())
     };
+    // RAL-246: the hosted checks gate where the base has them; local/* is then reported only.
+    let (expected, local_reported) = rally::wait_green::gate(expected, !named.is_empty());
     // RAL-238: say up front what it waits for and when it gives up, so a watcher left running
     // says how long it will hold.
     eprintln!(
-        "rally wait-green: waiting on {pinned} for {}; {}",
+        "rally wait-green: waiting on {pinned} for {}{}; {}",
         if expected.is_empty() {
             "the checks on it".to_owned()
         } else {
             expected.join(", ")
         },
+        if local_reported {
+            "; local/* reported, not waited for (the hosted checks gate; name one with --check to wait for it)"
+        } else {
+            ""
+        },
         rally::wait_green::gives_up_at(std::time::SystemTime::now(), timeout_ms)
     );
     let head_now = |number: u64| move || web::pr_now(repo, number);
     let pr_head = pr.map(head_now);
-    let checks = || web::commit_checks(repo, &pinned);
+    // The wait sees only what gates; the reported-only local/* statuses are kept aside, as of the
+    // latest read, for the report.
+    let reported = std::cell::RefCell::new(Vec::<rally::wait_green::Check>::new());
+    let checks = || {
+        web::commit_checks(repo, &pinned).map(|all| {
+            let (aside, gating): (Vec<_>, Vec<_>) = all.into_iter().partition(|check| {
+                rally::wait_green::reported_only(check, &expected, local_reported)
+            });
+            *reported.borrow_mut() = aside;
+            gating
+        })
+    };
     let sleep = std::thread::sleep;
     let reads = rally::wait_green::Reads {
         head_now: pr_head
@@ -1560,6 +1594,30 @@ fn wait_green(
     }
     out["expected"] = json!(expected);
     out["expected_from"] = json!(expected_from);
+    let reported = reported.into_inner();
+    if local_reported {
+        out["reported_only"] = json!(
+            reported
+                .iter()
+                .map(|check| json!({"name": check.name, "state": check.state, "url": check.url}))
+                .collect::<Vec<_>>()
+        );
+        // A finished local red must be impossible to miss, though it isn't the gate.
+        let reds = rally::wait_green::finished_red(&reported);
+        out["local_red"] = json!(reds.iter().map(|check| &check.name).collect::<Vec<_>>());
+        for red in &reds {
+            eprintln!(
+                "rally wait-green: {} {} on Murph; not the gate, but look: {}",
+                red.name,
+                if red.state == "failure" {
+                    "failed".to_owned()
+                } else {
+                    format!("ended {}", red.state)
+                },
+                red.url.as_deref().unwrap_or("(no address given)")
+            );
+        }
+    }
     Ok((ended.code(), out))
 }
 
@@ -4994,6 +5052,45 @@ fn run(cli: Cli) -> Result<String, Box<dyn std::error::Error>> {
             return backend.read(&path, as_of, &page, |ledger, page| {
                 views::teams(ledger, team.as_deref(), page)
             });
+        }
+        Command::Records {
+            after,
+            change,
+            since,
+        } => {
+            for name in &change {
+                rally::records::known_change(name)?;
+            }
+            let since_ms = match since.as_deref() {
+                Some(text) => Some(rally::records::parse_since(text, now_ms()?)?),
+                None => None,
+            };
+            let filter = rally::records::Filter {
+                changes: change,
+                since_ms,
+            };
+            let backend = Backend::choose(location.as_ref(), &config_path(cli.config)?, false)?;
+            let fetch = |after: u64| -> Result<Value, Box<dyn std::error::Error>> {
+                match &backend {
+                    Backend::Service(pairing) => reply_value(&client::request(
+                        pairing,
+                        "GET",
+                        &format!("/v1/export?after={after}"),
+                        None,
+                        &[],
+                    )?),
+                    Backend::File(store) => {
+                        let (records, head) = store.export(after)?;
+                        Ok(json!({"records": records, "head": head}))
+                    }
+                }
+            };
+            let mut lines = Vec::new();
+            rally::records::sweep(after, &filter, fetch, |record| {
+                lines.push(record.to_string());
+            })?;
+            eprintln!("rally records: {}", views::UNTRUSTED_TEXT);
+            return Ok(lines.join("\n"));
         }
         Command::Record { team, as_of, after } => {
             let backend = Backend::choose(location.as_ref(), &config_path(cli.config)?, false)?;

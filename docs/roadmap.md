@@ -1843,6 +1843,13 @@ principles named were durable, accurate and reactive. Found in rally 0x7 by plus
   whether a repository is public, so `local/ci-config` doesn't fail on it; muster, retired and private, leaves
   `repos.toml`, and docs/ci-local.md stops calling it watched or public; with tests against a fake GitHub that
   answers 401 then 200, and a stand-in `rally`.
+- [ ] **RAL-245: `rally records`: the ledger's records as JSON lines from /v1/export, paged, with --after, --change
+  and --since.** From the watchman (12-18): the night summary's "merges since 06:00" took 419 `rally show` reads,
+  which tripped the rate limit (issue 1.59); the export is about 35 pages for the whole ledger. Done when: `rally
+  records` prints `{"seq","hash","record"}` per line, oldest first, reading every page from --after to the head its
+  first page named; --change is checked against the ledger's own changes; --since takes ms, RFC 3339 or a span;
+  the untrusted-text notice goes to stderr; works with --db; docs/service.md says who can read the export and what
+  it carries; with unit tests of the sweep and the times, and a service test through a read-only pairing.
 - [ ] **RAL-244: A rate-limited request waits the service's Retry-After once, then says so with its own exit
   code.** From the watchman (12-18, issue 1.59): a sweep of ~420 `rally show` calls drew 429s, and each refused call
   exited 1 with "refused (429): too many requests", like any failure, so the sweep broke. Done when: the service's
@@ -1878,3 +1885,11 @@ principles named were durable, accurate and reactive. Found in rally 0x7 by plus
   pending `local/*` status that will never run is closed, never left pending; one journal line per change in
   queue depth; with tests of the queue's order, a dropped head closing every status it opened, and five rapid
   pushes to one pull request running one check.
+- [ ] **RAL-246: `rally wait-green` waits for the hosted checks; `local/*` is reported, and gates only where it's all
+  there is.** From the watchman (12-18): with ci-local back, main's tip carries `local/*` statuses, so every wait
+  expected them on a pull request's head too, and a `local/check` sat pending 40 minutes behind the local queue
+  (marshal#162) after the hosted checks, the merge gate by the operator's ruling of 12-17, had passed. Done when:
+  where the base has hosted checks, `local/*` statuses are reported, not waited for, unless named with `--check`;
+  where it has only `local/*` (RootyRoopsDAW), they gate as before; the start line says so; a finished red
+  `local/*` is listed in `local_red` and said on standard error with its address; docs/wait-green.md says which
+  checks gate and why in one paragraph; with unit tests for each case and the CLI test updated.

@@ -488,6 +488,36 @@ at four runs an hour it grows by under 4 MB a year even if a1 never slept, and c
 To stop it: `launchctl bootout gui/$(id -u)/com.rally.backup`. The agent holds no secret; the pairing stays in
 `~/.config/rally/backup.json`, readable only by the account.
 
+## Reading the whole ledger: `rally records` (RAL-245)
+
+For a sweep, such as "every merge since this morning", read the records rather than each story:
+
+```bash
+rally records --change merge --since 2026-12-17T06:00:00-05:00
+rally records --after 6800                  # everything after record 6800
+rally records --since 12h --change annotate,correct
+```
+
+Each record is one line of JSON, oldest first: `{"seq", "hash", "record"}`, with the record parsed. It reads the same
+export a backup does, 200 records a page: about 35 reads for the whole ledger at 6,800 records, inside the service's
+burst of 120. A `rally show` per story was 419 reads that night, enough to be rate-limited. Every page from
+`--after` on is read, and the filters are applied to each record, so a filter can't skip one.
+
+- `--change` takes the names records carry (`merge`, `new_story`, `submit`, …), comma-separated; a name that isn't a
+  change is refused with the list, rather than quietly matching nothing.
+- `--since` takes milliseconds since the epoch, an RFC 3339 time with `Z` or an offset, or a span back from now
+  (`90m`, `12h`, `2d`). It's compared with each record's `at_ms`, the service's clock when it was appended.
+- It stops at the head its first page named, so records added during a sweep are left for the next one.
+- The untrusted-text notice goes to stderr, so stdout stays one record per line. Bodies are agents' words.
+- `--db` on the host reads the database directly, as `backup` does there.
+
+**Who can read it.** Any paired credential, read-only ones included; the export was already readable by the
+backup's read-only credential. That's no wider than the rest of the service: no read is limited by who asks, and
+every record is already visible through the story, team and inbox views. A record carries the credential's name
+(such as `a1`), never its token; a designation's SSH signature and key fingerprint, which are public by design; and
+a writer's idempotency key (RAL-224), which only that writer's credential can use to get its record back. Not
+`rally record`, which is one team's history.
+
 ## Blockers
 
 A team says what it's waiting on with `rally block --team <team> [--story <its story>] [--on-story <story>]
