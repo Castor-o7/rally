@@ -1843,6 +1843,17 @@ principles named were durable, accurate and reactive. Found in rally 0x7 by plus
   whether a repository is public, so `local/ci-config` doesn't fail on it; muster, retired and private, leaves
   `repos.toml`, and docs/ci-local.md stops calling it watched or public; with tests against a fake GitHub that
   answers 401 then 200, and a stand-in `rally`.
+- [ ] **RAL-243: marshal-pin-check fetches into its own mirror, and says "ok" is false while windows are
+  behind.** From the watchman's read of RAL-241 (12-18): the 15-minute check ran `git fetch castor main` in
+  `~/src/marshal`, a checkout teams and the watchman use, where it could hold a ref lock mid-command; and its
+  status file's `ok` is false whenever anything is behind, the normal state between a deploy and a Reconnect
+  round, which a lamp keyed on `ok` would show as broken. Done when: the check fetches only the fork's `main`
+  into its own bare mirror under its state directory (made on first use; a failed fetch is a note and the last
+  fetch is used; a commit the mirror hasn't got is a problem only after a fetch that succeeded, and after a
+  failed one a note, so a rate-limited deploy run doesn't alarm) and never touches a working checkout; the docs say a lamp
+  keys on `problems` and treats `behind` as lesser unless `behind_overdue`; with tests that the mirror is bare
+  and under the state, the source repository's refs are unchanged, a failed fetch falls back, a failed fetch with an empty mirror is a
+  note and no alarm, and a successful fetch without the commit is a problem.
 - [ ] **RAL-242: `rally head` prints the pushed head, so no one types a sha.** From the watchman (12-18): three teams
   each sent a head typed before their push returned, caught only because the watchman's check couldn't resolve it,
   and two submits said "diff not recorded" for a remote named `castor`, not `origin`. Done when: `rally head`, in a

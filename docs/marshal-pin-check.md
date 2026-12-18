@@ -26,10 +26,17 @@ Both sha256 lines are always there: a daemon-only deploy carries the shim's forw
 |---|---|---|
 | problem | the record exists and has `commit` and both sha256s | the record |
 | problem | the running daemon is the recorded one | sha256 of `/proc/<MainPID of marshal-daemon.service>/exe` |
-| problem | the recorded commit is on the fork's line | `git merge-base --is-ancestor <commit> castor/main` in `~/src/marshal`, after a fetch |
+| problem | the recorded commit is on the fork's line | `git merge-base --is-ancestor <commit> main` in the check's own bare mirror, `~/.local/state/marshal-pin-check/marshal.git`, after fetching Castor-o7/marshal's `main` into it |
 | problem | the installed shim is the recorded one | sha256 of `~/.cargo/bin/marshal-shim` |
 | behind | every `marshal-shim` process here is the recorded shim | sha256 of each `/proc/<pid>/exe` (MCP shims and waiters) |
 | behind | every connected session, any machine, declares the recorded shim commit | `marshal-shim roster`'s `declared.shim.commit`; `unknown` (a shim from before MAR-119) is behind; hook-only rows are skipped |
+
+The mirror is the check's own (RAL-243): it's made on first use and only ever fetches the
+fork's `main`, so a timer run never fetches into, or takes a ref lock in, a checkout teams work
+in such as `~/src/marshal`. A failed fetch is a note and the last fetch is used. A commit the
+mirror hasn't got is a problem only when this run's fetch succeeded; after a failed fetch (a rate
+limit, the network) it's a note, "couldn't judge the fork's line", since a deploy's own run checks
+a commit that is new by definition.
 
 A daemon restarted since the record was written, with the same binary, is fine: the exe's
 sha256 is what's checked. An unreadable roster is a note, not an alarm (the daemon checks
@@ -67,8 +74,12 @@ said in the output and tried again on the next run.
 }
 ```
 
-`ok` is true only with no problems and nothing behind. A lamp reading it should count the file
-stale past two timer intervals (30 minutes).
+`ok` is true only with no problems and nothing behind, so it's **false in the normal state
+between a deploy and the round where the windows reconnect**: right after a shim deploy every
+running window is behind until its session restarts. A lamp should key on `problems` (empty is
+healthy) and show `behind` as a lesser state, alarming on it only when `behind_overdue` is true
+(the deploy is a day old and windows are still behind), as the inbox does. It should count the
+file stale past two timer intervals (30 minutes).
 
 ## Running it
 
