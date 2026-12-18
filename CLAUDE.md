@@ -36,6 +36,8 @@ Where you use Rally:
 - **Submit** it when it's pushed: `rally submit <STORY> --team <team> --evidence "$(rally head)"`.
   `rally head` prints the pushed head as `<repo>@<full commit>`, read from the remote, and refuses
   while the branch here and there differ; send a head to anyone only from its output, never typed.
+  The message that carries a head is written after the command that printed it has returned, never
+  alongside it.
   To fix a typo in the evidence while it's in review, `rally amend <STORY> --team <team> --evidence "..."`.
   Run it in a checkout of the repository: it prints the commit's diff against main, and warns when it mostly
   deletes what main added lately, which is a branch reverting someone's merge. Fix that before anyone reads it.
