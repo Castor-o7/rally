@@ -1869,3 +1869,12 @@ principles named were durable, accurate and reactive. Found in rally 0x7 by plus
   `--remote`, else the upstream's, else the one Castor-o7 remote (refused if two), else `origin`; it's read-only and
   needs no pairing; with tests on a temp repository and bare remotes for each case; and CLAUDE.md and init's
   template say to submit with `--evidence "$(rally head)"` and send heads only from its output.
+- [ ] **RAL-247: ci-local bounds its queue: the newest head per pull request only, main first, and no job starves.**
+  From the lamplighter's measurements (12-18, 09:52 to 10:40): 15 heads queued with 8 still waiting; each job name
+  has one target directory, so marshal's `check` runs one at a time; superseded heads weren't dropped; and the
+  order was whoever polled first, so pull/162's check, queued at 09:56, waited behind later heads. Done when: a
+  push to a pull request (or its closing) drops the older head's queued jobs and closes their pending statuses
+  as superseded; main's heads run before pull requests'; within a class it's first-come, so nothing starves; a
+  pending `local/*` status that will never run is closed, never left pending; one journal line per change in
+  queue depth; with tests of the queue's order, a dropped head closing every status it opened, and five rapid
+  pushes to one pull request running one check.

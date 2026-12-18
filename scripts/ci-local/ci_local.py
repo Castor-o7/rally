@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import fcntl
+import itertools
 import json
 import os
 import re
@@ -765,16 +766,123 @@ class TargetLock(RunLock):
         return f"another commit's run of {self.path.stem[7:]} has the target directory"
 
 
-def run_job(name: str, sha: str, job: Job, src: Path, stop: threading.Event) -> tuple[bool, str]:
+class Drop(threading.Event):
+    """Set when a queued head won't be run after all (RAL-247): its pull request moved to a newer
+    head, or closed. `reason` says which, for the statuses it closes."""
+
+    def __init__(self):
+        super().__init__()
+        self.reason = ""
+
+    def drop(self, reason: str) -> bool:
+        """Drops it, once; False if it already was."""
+        if self.is_set():
+            return False
+        self.reason = reason
+        self.set()
+        return True
+
+
+class Superseded(Exception):
+    """A queued job whose head was dropped before it ran (RAL-247)."""
+
+
+class TargetQueue:
+    """Who runs next in each (repository, job) target directory (RAL-247). Each job name has one
+    target directory (`TargetLock`), so a repository's `check` runs one at a time whatever the
+    slots; the order it was taken in used to be whichever waiter's five-second poll came first, so
+    a head queued early could wait behind later ones indefinitely (pull/162's check, 12-18).
+
+    Here the waiters for a directory are served in order: main's heads first, then pull requests,
+    each class first-come by when its head was found, so nothing starves. A waiter whose head is
+    dropped (its pull request moved on, or closed) leaves the queue with `Superseded`. Each change
+    in how many jobs are waiting is logged once. The file lock (`TargetLock`) is still taken after
+    a turn is given, for runs outside this process."""
+
+    def __init__(self):
+        self.cond = threading.Condition()
+        self.waiting: dict[tuple[str, str], list[tuple[int, int, int]]] = {}
+        self.busy: set[tuple[str, str]] = set()
+        self.seq = itertools.count()
+        self.said = 0
+
+    def depth(self) -> int:
+        with self.cond:
+            return sum(len(w) for w in self.waiting.values())
+
+    def _say(self) -> None:
+        depth = sum(len(w) for w in self.waiting.values())
+        if depth != self.said:
+            parts = ", ".join(f"{name}/{job} {len(w)}" for (name, job), w
+                              in sorted(self.waiting.items()) if w)
+            log(f"queue: {depth} job(s) waiting for a target directory" +
+                (f" ({parts})" if parts else ""))
+            self.said = depth
+
+    def turn(self, name: str, job: str, ref: str = "main", drop: Drop | None = None,
+             stop: threading.Event | None = None, order: int | None = None):
+        """A context manager: waits for this job's turn at its target directory, then holds it."""
+        queue = self
+
+        class _Turn:
+            def __enter__(self_inner):
+                key = (name, job)
+                me = (0 if ref == "main" else 1,
+                      next(queue.seq) if order is None else order, next(queue.seq))
+                with queue.cond:
+                    if key not in queue.busy and not queue.waiting.get(key) and not (
+                            drop is not None and drop.is_set()):
+                        # Free, and nobody waiting: it doesn't queue, so nothing is logged.
+                        queue.busy.add(key)
+                        self_inner.key = key
+                        return self_inner
+                    queue.waiting.setdefault(key, []).append(me)
+                    queue._say()
+                    try:
+                        while True:
+                            if drop is not None and drop.is_set():
+                                raise Superseded(drop.reason)
+                            if stop is not None and stop.is_set():
+                                raise InterruptedError("stopping")
+                            if key not in queue.busy and min(queue.waiting[key]) == me:
+                                break
+                            # A drop or a stop doesn't notify: look again each second.
+                            queue.cond.wait(1)
+                    finally:
+                        queue.waiting[key].remove(me)
+                        queue._say()
+                        queue.cond.notify_all()
+                    queue.busy.add(key)
+                self_inner.key = key
+                return self_inner
+
+            def __exit__(self_inner, *exc):
+                with queue.cond:
+                    queue.busy.discard(self_inner.key)
+                    queue.cond.notify_all()
+
+        return _Turn()
+
+
+TARGETS = TargetQueue()
+
+
+def run_job(name: str, sha: str, job: Job, src: Path, stop: threading.Event, ref: str = "main",
+            drop: Drop | None = None, order: int | None = None,
+            started=None) -> tuple[bool, str]:
     """Runs one job in its own checkout. Returns (passed, one-line summary)."""
     logdir = ROOT / name / sha
     logdir.mkdir(parents=True, exist_ok=True)
     logfile = logdir / f"{job.name}.log"
     work = ROOT / "work" / name / f"{sha[:12]}-{job.name}"
     tmp = short_tmp(name, sha, job.name)
-    # The target lock before a slot, so a run waiting for the directory holds no slot meanwhile.
+    # The target lock before a slot, so a run waiting for the directory holds no slot meanwhile;
+    # its turn at the directory first, in order (RAL-247).
     with RunLock(name, sha, job.name, stop) as run_lock, \
+            TARGETS.turn(name, job.name, ref, drop, stop, order), \
             TargetLock(name, job.name, stop) as target_lock, Slot(stop) as slot:
+        if started is not None:     # its turn and a slot: it's running now, not queued
+            started()
         play = playing()
         for d in (work, tmp):
             if d.exists():
@@ -855,7 +963,9 @@ def predates_local_ci(src: Path, sha: str) -> bool:
 
 
 def run_commit(name: str, full: str, sha: str, gh: GitHub | None,
-               stop: threading.Event | None = None, only: list[str] | None = None) -> bool | None:
+               stop: threading.Event | None = None, only: list[str] | None = None,
+               ref: str = "main", drop: Drop | None = None,
+               order: int | None = None) -> bool | None:
     """Runs every job for one commit, posting statuses when `gh` is given. True when all passed;
     None when the commit predates local CI, and nothing was run or posted."""
     stop = stop or threading.Event()
@@ -898,11 +1008,19 @@ def run_commit(name: str, full: str, sha: str, gh: GitHub | None,
     for j in jobs + aggregates:
         post(f"local/{j.name}", "pending", "queued on Murph")
     results: dict[str, bool] = {}
+    dropped: set[str] = set()
 
     def one(job: Job) -> None:
-        post(f"local/{job.name}", "pending", "running on Murph")
         try:
-            ok, summary = run_job(name, sha, job, src, stop)
+            ok, summary = run_job(name, sha, job, src, stop, ref, drop, order,
+                                  started=lambda: post(f"local/{job.name}", "pending",
+                                                       "running on Murph"))
+        except Superseded as e:
+            # Never left pending: a job that won't run says so (RAL-247).
+            post(f"local/{job.name}", "error", f"not run: {e}")
+            results[job.name] = False
+            dropped.add(job.name)
+            return
         except InterruptedError:
             post(f"local/{job.name}", "error", "ci-local stopped before it ran; it reruns on start")
             results[job.name] = False
@@ -921,7 +1039,9 @@ def run_commit(name: str, full: str, sha: str, gh: GitHub | None,
     for a in aggregates:
         failed = [n for n in a.needs if not results.get(n)]
         results[a.name] = not failed
-        if failed:
+        if any(n in dropped for n in a.needs):
+            post(f"local/{a.name}", "error", f"not run: {drop.reason if drop else 'dropped'}")
+        elif failed:
             post(f"local/{a.name}", "failure", f"needs {', '.join(a.needs)}; failed: {', '.join(failed)}")
         else:
             post(f"local/{a.name}", "success", f"{', '.join(a.needs)} all passed")
@@ -964,22 +1084,28 @@ def serve(repos: dict[str, str], gh: GitHub, state: State, once: bool = False,
     forbidden: set[str] = set()     # repositories last answered with a plain 403, said once
     limited = False                 # a 403 rate limit said and not yet lifted
     stop = threading.Event()
-    running: set[str] = set()
-    pool = concurrent.futures.ThreadPoolExecutor(max_workers=8)
+    # Each head being worked on: its ref and its Drop (RAL-247). A head mostly waits its turn in
+    # TARGETS, which decides the order, so the pool is wide enough never to hold one back itself.
+    running: dict[str, tuple[str, str, Drop]] = {}
+    found = itertools.count()       # the order heads were found in: first-come within a class
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=64)
     log(f"ci-local watching {', '.join(repos.values())} every {POLL_SECONDS}s; "
         f"slots from {SLOTS_FILE} (default {DEFAULT_SLOTS}); logs under {ROOT}")
 
-    def work(name: str, full: str, sha: str, key: str) -> None:
+    def work(name: str, full: str, sha: str, key: str, ref: str, drop: Drop, order: int) -> None:
         try:
-            ok = run_commit(name, full, sha, gh, stop)
-            state.mark(key, "predates-local-ci" if ok is None else "passed" if ok else "failed")
+            ok = run_commit(name, full, sha, gh, stop, ref=ref, drop=drop, order=order)
+            if drop.is_set():
+                state.mark(key, f"dropped: {drop.reason}")
+            else:
+                state.mark(key, "predates-local-ci" if ok is None else "passed" if ok else "failed")
         except InterruptedError:
             pass
         except Exception as e:
             log(f"{key}: {e!r}")
             state.mark(key, f"error: {e}")
         finally:
-            running.discard(key)
+            running.pop(key, None)
 
     try:
         while True:
@@ -1028,6 +1154,20 @@ def serve(repos: dict[str, str], gh: GitHub, state: State, once: bool = False,
                     log("rate limit: lifted")
                     limited = False
                 alarm.answered()
+                # RAL-247: a pull request that moved to a newer head, or closed, drops its older
+                # head's queued jobs. Running ones finish. A commit that's still some head here
+                # (main's too, or another pull request's) is kept.
+                now_at = {h["ref"]: h["sha"] for h in heads}
+                current = set(now_at.values())
+                for key, (rname, ref, drop) in list(running.items()):
+                    sha = key.split("@", 1)[1]
+                    if rname != name or not ref.startswith("pull/") or sha in current:
+                        continue
+                    newer = now_at.get(ref)
+                    reason = (f"superseded by {newer[:12]}" if newer
+                              else f"{ref} is no longer open")
+                    if drop.drop(reason):
+                        log(f"{key} ({ref}): dropped, {reason}")
                 for h in heads:
                     key = f"{name}@{h['sha']}"
                     if key in running or state.done(key):
@@ -1044,8 +1184,9 @@ def serve(repos: dict[str, str], gh: GitHub, state: State, once: bool = False,
                         log(f"{key} ({h['ref']}): a fork's, skipped")
                         continue
                     log(f"{key} ({h['ref']}): queued")
-                    running.add(key)
-                    pool.submit(work, name, full, h["sha"], key)
+                    drop = Drop()
+                    running[key] = (name, h["ref"], drop)
+                    pool.submit(work, name, full, h["sha"], key, h["ref"], drop, next(found))
             if repos and len(barred) == len(repos):
                 # Every repository forbidden: that's the token, whatever the code says.
                 pause = alarm.refused("every repository",

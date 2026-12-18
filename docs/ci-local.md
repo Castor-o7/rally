@@ -128,6 +128,25 @@ Murph has 32 GB, no swap, and `/tmp` in RAM, and Josh plays DiscoSim on it.
 - **While Josh's DiscoSim window is open**, jobs don't stop. They run one at a time, at `nice 19`,
   with CPU capped at 200%. Pausing would bring back the bottleneck this replaced.
 
+## The queue
+
+Each job name has one target directory per repository, so a repository's `check` runs one at a time
+whatever the slots. On 12-18, 15 heads queued in under an hour with 8 still waiting, superseded heads
+weren't dropped, and the order was whichever waiter's poll came first, so an early head could wait behind
+later ones (RAL-247). Now:
+
+- **The waiters for a directory are served in order**: main's heads first, then pull requests, each
+  first-come by when the head was found. Nothing starves.
+- **A push to a pull request drops its older head's queued jobs**, as does the pull request closing: each
+  such job's status is closed as `error`, "not run: superseded by <head>" (or "... is no longer open"),
+  never left pending, and so is an aggregate that needed it. A job already running finishes. A commit that
+  is still some head (main's, or another pull request's) is kept.
+- A job's status says "queued on Murph" while it waits and "running on Murph" once it has its turn and a
+  slot.
+- **The journal says each change in how many jobs are waiting**, with how many per directory
+  (`queue: 3 job(s) waiting for a target directory (marshal/check 2, rally/check 1)`), one line per
+  change; a job that starts at once isn't counted.
+
 ## Running one commit by hand
 
 ```bash
