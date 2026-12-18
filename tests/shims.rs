@@ -136,7 +136,7 @@ impl Rig {
         let bin = self.dir.path().join("bin");
         if !bin.exists() {
             std::fs::create_dir(&bin).unwrap();
-            let gh = "#!/bin/sh\ncase \"$*\" in\n  *commits/HEAD*) echo 0123456789abcdef0123456789abcdef01234567 ;;\n  *contents*) printf '%s\\n' '# Roadmap' '' '- [ ] **RAL-1: Something to do.** Done when: done.' ;;\n  *) echo \"unexpected: $*\" >&2; exit 1 ;;\nesac\n";
+            let gh = "#!/bin/sh\ncase \"$*\" in\n  *commits/HEAD*) echo 0123456789abcdef0123456789abcdef01234567 ;;\n  *graphql*) echo '{\"data\":{\"repository\":{\"object\":null}}}' ;;\n  *contents*) printf '%s\\n' '# Roadmap' '' '- [ ] **RAL-1: Something to do.** Done when: done.' ;;\n  *) echo \"unexpected: $*\" >&2; exit 1 ;;\nesac\n";
             rally::script::write(bin.join("gh"), gh).unwrap();
         }
         format!(
