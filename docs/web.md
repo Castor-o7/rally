@@ -172,7 +172,7 @@ runs past the window. Reaching the page from a phone is a separate matter, RAL-3
   default it's `marshal`: the viewer reads Marshal's daemon itself as a Myko client (RAL-199, `src/marshal.rs`),
   at the address `marshal-shim` would use (the first line of `~/.config/marshal/daemon-address`, then
   `MARSHAL_DAEMON_ADDRESS`, then `MYKO_ADDRESS`, then `ws://localhost:6155`; `RALLY_MARSHAL_ADDRESS` overrides
-  them all). It only reads, and puts no row on the roster. Any other entry is a shim command, run as
+  them all; a `wss://` one is reached with the shim's pin and token, as docs/service.md says, RAL-252). It only reads, and puts no row on the roster. Any other entry is a shim command, run as
   `<command> roster`; Muster is retired and upstream `marshal-shim` 0.60.2 has no `roster`, so neither is listed
   by default. Each row says which roster it came from ("via marshal-shim"); a
   session on both is shown once, from the more recently active, saying it's also on the other. The panel says which
