@@ -85,7 +85,7 @@ class ConfigTests(unittest.TestCase):
 
     def test_the_repos_file_lists_the_four_projects(self):
         repos = ci_local.load_repos()
-        self.assertEqual(set(repos), {"rally", "marshal", "muster", "RootyRoopsDAW"})
+        self.assertEqual(set(repos), {"rally", "marshal", "RootyRoopsDAW"})
         self.assertTrue(all(v.startswith("Castor-o7/") for v in repos.values()))
 
 
@@ -448,6 +448,215 @@ class GitHubTests(unittest.TestCase):
         self.assertEqual(body["context"], "local/check")
         self.assertEqual(len(body["description"]), 140)
         self.assertNotIn("target_url", body)
+
+
+class RefusingGitHub(FakeGitHub):
+    """GitHub with a dead token for the first `refusals` calls (401 Bad credentials, as every call
+    answered from 11-24 to 12-18), then a good one."""
+
+    def __init__(self, refusals):
+        super().__init__()
+        self.refusals = refusals
+
+    def __call__(self, req, data=None, timeout=None):
+        if self.refusals > 0:
+            self.refusals -= 1
+            self.calls.append((req.get_method(), req.full_url, None, None))
+            raise urllib.error.HTTPError(req.full_url, 401, "Unauthorized",
+                                         _headers({"X-RateLimit-Remaining": "59"}), None)
+        return super().__call__(req, data, timeout)
+
+
+class ForbiddingGitHub(FakeGitHub):
+    """GitHub answering 403 for some repositories, each for its first N calls: a plain 403 (a token
+    that doesn't cover it), or with `retry_after` or a `body`, a secondary rate limit."""
+
+    def __init__(self, counts, retry_after=None, body=b'{"message": "Resource not accessible"}'):
+        super().__init__()
+        self.counts = dict(counts)
+        self.retry_after = retry_after
+        self.body = body
+
+    def __call__(self, req, data=None, timeout=None):
+        for repo, left in self.counts.items():
+            if f"/repos/{repo}/" in req.full_url and left > 0:
+                self.counts[repo] = left - 1
+                self.calls.append((req.get_method(), req.full_url, None, None))
+                headers = {"X-RateLimit-Remaining": "4000"}
+                if self.retry_after:
+                    headers["Retry-After"] = self.retry_after
+                raise urllib.error.HTTPError(req.full_url, 403, "Forbidden", _headers(headers),
+                                             io.BytesIO(self.body))
+        return super().__call__(req, data, timeout)
+
+
+class TokenAlarmTests(unittest.TestCase):
+    """RAL-236: a refused token backs off, raises one alarm per outage, and clears it."""
+
+    REPOS = {"rally": "Castor-o7/rally", "marshal": "Castor-o7/marshal"}
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        self.inbox_calls = []
+        self.next_item = 9001
+        self.logged = []
+        self.log = ci_local.log
+        ci_local.log = lambda *parts: self.logged.append(" ".join(map(str, parts)))
+        self.addCleanup(setattr, ci_local, "log", self.log)
+        self.addCleanup(self.tmp.cleanup)
+
+    def inbox(self, *args):
+        self.inbox_calls.append(args)
+        if args[0] == "add":
+            self.next_item += 1
+            return {"recorded": self.next_item}
+        return {"recorded": 1}
+
+    def state(self):
+        state = ci_local.State(self.dir / "state.json")
+        for name in self.REPOS:      # every head already run: the test is the polling, not jobs
+            for sha in "abcd":
+                state.mark(f"{name}@{sha * 40}", "passed")
+        return state
+
+    def serve(self, fake, polls, alarm=None):
+        slept = []
+        alarm = alarm or ci_local.TokenAlarm(self.dir / "alarm.json", inbox=self.inbox)
+        ci_local.serve(self.REPOS, ci_local.GitHub("t", opener=fake), self.state(),
+                       alarm=alarm, sleep=slept.append, polls=polls)
+        return slept, alarm
+
+    def test_refused_then_answered(self):
+        fake = RefusingGitHub(refusals=5)
+        slept, _ = self.serve(fake, polls=7)
+        # Five refused polls back off 120, 240, 480, 960, 1800 (the cap); the next answers, and
+        # polling is back to every 60 s.
+        self.assertEqual(slept, [120, 240, 480, 960, 1800, 60])
+        # One call per refused poll, not one per repository: the token is the same for all, so
+        # marshal isn't asked while rally is refused.
+        self.assertTrue(all("/Castor-o7/rally/" in c[1] for c in fake.calls[:5]), fake.calls[:6])
+        self.assertIn("/Castor-o7/marshal/", fake.calls[7][1])
+        adds = [c for c in self.inbox_calls if c[0] == "add"]
+        dones = [c for c in self.inbox_calls if c[0] == "done"]
+        self.assertEqual(len(adds), 1, self.inbox_calls)
+        self.assertIn("--urgent", adds[0])
+        self.assertIn("--action", adds[0])
+        self.assertEqual(dones, [("done", "9002", "--note",
+                                  "closed by ci-local: GitHub accepts its token again")])
+        self.assertEqual(json.loads((self.dir / "alarm.json").read_text()), {"item": None})
+        # A line per change of state, not one per poll.
+        refusing = [line for line in self.logged if "refuses the token" in line]
+        self.assertEqual(len(refusing), 1, self.logged)
+        self.assertEqual(len([line for line in self.logged if "answers again" in line]), 1)
+        self.assertFalse([line for line in self.logged if "couldn't list heads" in line])
+
+    def test_a_restart_mid_outage_keeps_the_one_alarm(self):
+        self.serve(RefusingGitHub(refusals=10), polls=2)
+        self.assertEqual(len(self.inbox_calls), 1)
+        # Restarted, still refused: the alarm is read back, not raised again; then cleared.
+        again = ci_local.TokenAlarm(self.dir / "alarm.json", inbox=self.inbox)
+        self.assertEqual(again.item, 9002)
+        self.serve(RefusingGitHub(refusals=1), polls=2, alarm=again)
+        self.assertEqual([c[0] for c in self.inbox_calls], ["add", "done"])
+
+    def test_an_alarm_rally_cant_take_is_tried_at_the_next_refusal(self):
+        failing = [True]
+
+        def inbox(*args):
+            self.inbox_calls.append(args)
+            if failing[0]:
+                failing[0] = False
+                raise RuntimeError("the service couldn't be reached")
+            return {"recorded": 77}
+        alarm = ci_local.TokenAlarm(self.dir / "alarm.json", inbox=inbox)
+        self.serve(RefusingGitHub(refusals=2), polls=2, alarm=alarm)
+        self.assertEqual([c[0] for c in self.inbox_calls], ["add", "add"])
+        self.assertEqual(alarm.item, 77)
+
+    def test_what_each_refusal_means(self):
+        err = lambda code, headers=None, body=b"": urllib.error.HTTPError(
+            "u", code, "x", _headers(headers or {}), io.BytesIO(body))
+        kind = lambda e: ci_local.github_error(e)
+        self.assertEqual(kind(err(401)), ("refused", 0.0))
+        # The secondary rate limit: 403 with the primary quota untouched.
+        self.assertEqual(kind(err(403, {"Retry-After": "90", "X-RateLimit-Remaining": "4000"})),
+                         ("limited", 90.0))
+        self.assertEqual(kind(err(403, {"X-RateLimit-Remaining": "4000"},
+                                  b'{"message": "You have exceeded a secondary rate limit."}')),
+                         ("limited", 300.0))
+        self.assertEqual(kind(err(403, {}, b'{"message": "abuse detection mechanism"}')),
+                         ("limited", 300.0))
+        self.assertEqual(kind(err(403, {"X-RateLimit-Remaining": "0"})), ("limited", 300.0))
+        # Any other 403: that repository's, such as a token that doesn't cover it.
+        self.assertEqual(kind(err(403, {"X-RateLimit-Remaining": "4000"},
+                                  b'{"message": "Resource not accessible by personal access token"}')),
+                         ("forbidden", 0.0))
+        self.assertEqual(kind(err(404)), ("other", 0.0))
+        self.assertEqual(kind(err(500)), ("other", 0.0))
+        self.assertEqual(kind(urllib.error.URLError("no network")), ("other", 0.0))
+        self.assertTrue(ci_local.refused(err(401)))
+        self.assertFalse(ci_local.refused(err(403, {"Retry-After": "60"})))
+
+    def test_a_secondary_rate_limit_waits_and_raises_nothing(self):
+        fake = ForbiddingGitHub({"Castor-o7/rally": 2}, retry_after="90",
+                                body=b'{"message": "You have exceeded a secondary rate limit"}')
+        slept, _ = self.serve(fake, polls=4)
+        self.assertEqual(slept, [90, 90, 60])
+        self.assertEqual(self.inbox_calls, [])
+        self.assertEqual(len([l for l in self.logged if "rate limit: GitHub answered 403" in l]), 1)
+        self.assertEqual(len([l for l in self.logged if "rate limit: lifted" in l]), 1)
+
+    def test_one_repository_forbidden_among_three_is_skipped(self):
+        repos = {**self.REPOS, "RootyRoopsDAW": "Castor-o7/RootyRoopsDAW"}
+        fake = ForbiddingGitHub({"Castor-o7/marshal": 99})
+        slept = []
+        alarm = ci_local.TokenAlarm(self.dir / "alarm.json", inbox=self.inbox)
+        ci_local.serve(repos, ci_local.GitHub("t", opener=fake), self.state(), alarm=alarm,
+                       sleep=slept.append, polls=3)
+        self.assertEqual(slept, [60, 60])
+        self.assertEqual(self.inbox_calls, [])
+        # The others were still polled, every pass.
+        asked = [c[1] for c in fake.calls]
+        self.assertEqual(len([u for u in asked if "/Castor-o7/RootyRoopsDAW/branches/" in u]), 3)
+        self.assertEqual(len([l for l in self.logged if "Castor-o7/marshal: GitHub forbids" in l]), 1)
+
+    def test_every_repository_forbidden_raises_the_alarm(self):
+        fake = ForbiddingGitHub({"Castor-o7/rally": 3, "Castor-o7/marshal": 3})
+        slept, _ = self.serve(fake, polls=4)
+        self.assertEqual(slept, [120, 240, 480])
+        self.assertEqual([c[0] for c in self.inbox_calls], ["add", "done"])
+        self.assertIn("HTTP 403 on every repository", " ".join(self.inbox_calls[0]))
+
+    def test_the_alarm_goes_through_rally_under_the_name_ci_local(self):
+        # A stand-in `rally`: says its name and arguments, as a write does ({"recorded": N}).
+        fake = self.dir / "rally"
+        fake.write_text("#!/bin/sh\n"
+                        "printf '%s\\n' \"$RALLY_NAME\" \"$@\" > \"$(dirname \"$0\")/args\"\n"
+                        "echo '{\"recorded\": 4321}'\n")
+        fake.chmod(0o755)
+        old = ci_local.RALLY
+        ci_local.RALLY = str(fake)
+        self.addCleanup(setattr, ci_local, "RALLY", old)
+        self.assertEqual(ci_local.rally_inbox("done", "12", "--note", "x"), {"recorded": 4321})
+        self.assertEqual((self.dir / "args").read_text().split("\n")[:5],
+                         ["ci-local", "inbox", "done", "12", "--note"])
+        fake.write_text("#!/bin/sh\necho 'rally: the service refused it' >&2\nexit 1\n")
+        with self.assertRaisesRegex(RuntimeError, "refused it"):
+            ci_local.rally_inbox("add")
+
+    def test_a_dead_token_still_learns_a_public_repository_is_public(self):
+        # Lucid-stag's note on MAR-117: with hosted_runs set, local/ci-config asks GitHub whether
+        # the repository is public; a dead token mustn't make that "couldn't confirm".
+        seen = []
+
+        def opener(req, data=None, timeout=None):
+            seen.append(req.get_header("Authorization"))
+            if req.get_header("Authorization"):
+                raise urllib.error.HTTPError(req.full_url, 401, "Unauthorized", _headers({}), None)
+            return FakeResponse({"private": False, "visibility": "public"}, {})
+        self.assertIs(ci_local.GitHub("dead", opener=opener).is_public("Castor-o7/rally"), True)
+        self.assertEqual(seen, ["Bearer dead", None])
 
 
 class MachineTests(unittest.TestCase):

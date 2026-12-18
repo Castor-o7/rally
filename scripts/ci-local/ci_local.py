@@ -41,6 +41,12 @@ DEFAULT_SLOTS = 2
 POLL_SECONDS = 60
 # Below this many requests left in the hour, the poller sleeps until GitHub's reset time.
 RATE_FLOOR = 300
+# While GitHub refuses the token (RAL-236), the poller tries again after twice the last wait,
+# from two polls up to this, rather than every poll.
+AUTH_BACKOFF_CAP = 30 * 60
+# The Rally CLI the token alarm is raised and closed with, and the name it's declared under.
+RALLY = os.environ.get("CI_LOCAL_RALLY", "rally")
+ALARM_NAME = "ci-local"
 # New jobs wait while the machine has less than this free (Murph has no swap, /tmp is RAM).
 MEM_FLOOR_KB = 6 * 1024 * 1024
 # While Josh's game window is open: one job at a time, at the lowest priority, on less CPU.
@@ -329,6 +335,15 @@ class GitHub:
         couldn't be asked or didn't say (a private repository asked without a token is a 404)."""
         try:
             repo = self._request("GET", f"/repos/{full}", conditional=True)
+        except urllib.error.HTTPError as e:
+            if self.token and refused(e):
+                # A dead token says nothing about the repository (RAL-236): a public one answers
+                # anyone, so ask as anyone rather than fail local/ci-config for want of a token.
+                log(f"{full}: GitHub refused the token reading the repository's visibility; "
+                    f"asking without it")
+                return GitHub(None, opener=self.opener).is_public(full)
+            log(f"{full}: couldn't read the repository's visibility: {e}")
+            return None
         except (urllib.error.URLError, OSError, ValueError) as e:
             log(f"{full}: couldn't read the repository's visibility: {e}")
             return None
@@ -339,6 +354,144 @@ class GitHub:
     def post_status(self, full: str, sha: str, context: str, state: str, description: str):
         body = {"state": state, "context": context, "description": description[:140]}
         return self._request("POST", f"/repos/{full}/statuses/{sha}", body)
+
+
+# How long to wait on a rate limit that doesn't say (GitHub's secondary limit without Retry-After):
+# the crew's standing rule for a 403.
+LIMIT_WAIT = 5 * 60
+RATE_WORDS = re.compile(r"rate limit|abuse", re.I)
+
+
+def github_error(e: Exception) -> tuple[str, float]:
+    """What a refusal from GitHub means for the poller (RAL-236), and for a limit how long to wait:
+
+    - `refused`: a 401, the token itself (dead, revoked, expired), on every call alike;
+    - `limited`: a 403 that's a rate limit, the primary (no requests left) or the secondary, which
+      answers 403 with the primary quota untouched, often with Retry-After, and whose body names a
+      rate or abuse limit. Every agent shares one account, so a burst from any of them can cause it;
+      the token is fine;
+    - `forbidden`: any other 403, such as a token that doesn't cover that one repository;
+    - `other`: anything else (a 404, a 500, the network)."""
+    if not isinstance(e, urllib.error.HTTPError):
+        return "other", 0.0
+    if e.code == 401:
+        return "refused", 0.0
+    if e.code != 403:
+        return "other", 0.0
+    headers = e.headers
+    retry = headers.get("Retry-After") if headers is not None else None
+    try:
+        body = (e.read() or b"").decode(errors="replace")
+    except Exception:
+        body = ""
+    if retry is not None or RATE_WORDS.search(body) or (
+            headers is not None and headers.get("X-RateLimit-Remaining") == "0"):
+        try:
+            wait = float(retry) if retry is not None else float(LIMIT_WAIT)
+        except ValueError:
+            wait = float(LIMIT_WAIT)
+        return "limited", max(wait, 1.0)
+    return "forbidden", 0.0
+
+
+def refused(e: Exception) -> bool:
+    """Whether GitHub refused the token itself: a 401 (RAL-236)."""
+    return github_error(e)[0] == "refused"
+
+
+def rally_inbox(*args: str) -> dict:
+    """Runs `rally inbox ...` under the name ci-local, and gives what it printed, read as JSON."""
+    env = {**os.environ, "RALLY_NAME": ALARM_NAME}
+    out = subprocess.run([RALLY, "inbox", *args], env=env, capture_output=True, text=True,
+                         timeout=60)
+    if out.returncode != 0:
+        raise RuntimeError((out.stderr or out.stdout).strip()[:300] or f"exit {out.returncode}")
+    try:
+        return json.loads(out.stdout)
+    except ValueError:
+        m = re.search(r'"recorded":\s*(\d+)', out.stdout)
+        return {"recorded": int(m.group(1))} if m else {}
+
+
+def describe(e: Exception) -> str:
+    code = getattr(e, "code", None)
+    return f"HTTP {code}" if code else str(e)
+
+
+class TokenAlarm:
+    """What the poller does while GitHub refuses its token (RAL-236). From 11-24 to 12-18 a dead
+    token was refused on every poll, about 4,960 log lines a day, and nobody was told. Now:
+
+    - it backs off: two polls, then twice the last wait, up to AUTH_BACKOFF_CAP;
+    - it raises one urgent action in the operator's Rally inbox per outage, kept in `path`, so a
+      restart mid-outage doesn't raise another, and closes it itself once GitHub answers again;
+    - it logs a line when that changes (refused, the alarm raised or closed, answered again), not
+      one per poll.
+
+    If the alarm can't be raised (Rally unreachable), it's tried again at the next refusal."""
+
+    def __init__(self, path: Path | None = None, inbox=rally_inbox, now=time.time):
+        self.path = path or ROOT / "token-alarm.json"
+        self.inbox = inbox
+        self.now = now
+        self.since: float | None = None
+        self.delay = 0.0
+        try:
+            self.item: int | None = json.loads(self.path.read_text()).get("item")
+        except (OSError, ValueError, AttributeError):
+            self.item = None
+
+    def _keep(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"item": self.item}))
+        tmp.replace(self.path)
+
+    def refused(self, full: str, e: Exception) -> float:
+        """GitHub refused the token: says so once, raises the alarm if it isn't up, and gives how
+        long to wait before polling again."""
+        if self.since is None:
+            self.since = self.now()
+            self.delay = float(POLL_SECONDS)
+            log(f"GitHub refuses the token ({full}: {e}); no commit is listed, run or posted "
+                f"until it's replaced. Backing off, up to {AUTH_BACKOFF_CAP // 60} min between "
+                f"tries; said once, not every poll")
+        self.delay = min(self.delay * 2, float(AUTH_BACKOFF_CAP))
+        if self.item is None:
+            stamp = time.strftime("%Y-%m-%d %H:%M", time.localtime(self.since))
+            try:
+                out = self.inbox(
+                    "add", "--team", ALARM_NAME, "--action", "--urgent",
+                    "--note", f"ci-local: GitHub refuses its token ({describe(e)}) "
+                              f"since {stamp}; no local/* check is run or posted on any repository",
+                    "--ask", f"make a new fine-grained token as docs/ci-local.md says and put it in "
+                             f"{token_file()} (chmod 600); ci-local picks it up on restart and "
+                             f"closes this item itself once GitHub answers")
+                self.item = int(out["recorded"])
+                self._keep()
+                log(f"token alarm: raised in the operator's inbox as item {self.item}")
+            except Exception as err:      # Rally down or refusing: try again at the next refusal
+                log(f"token alarm: couldn't raise it in Rally's inbox ({err}); trying again at "
+                    f"the next refusal")
+        return self.delay
+
+    def answered(self) -> None:
+        """GitHub answered: if it had been refusing, says so, and closes the alarm."""
+        if self.since is not None:
+            log(f"GitHub answers again after {int(self.now() - self.since)} s of refusals; "
+                f"polling every {POLL_SECONDS} s")
+        self.since = None
+        self.delay = 0.0
+        if self.item is not None:
+            try:
+                self.inbox("done", str(self.item), "--note",
+                           "closed by ci-local: GitHub accepts its token again")
+                log(f"token alarm: closed item {self.item}")
+                self.item = None
+                self._keep()
+            except Exception as err:
+                log(f"token alarm: couldn't close item {self.item} ({err}); trying again at the "
+                    f"next poll")
 
 
 TOKEN_FILE_DEFAULT = HOME / ".config" / "ci-local" / "token"
@@ -803,7 +956,13 @@ class State:
             tmp.replace(self.path)
 
 
-def serve(repos: dict[str, str], gh: GitHub, state: State, once: bool = False) -> None:
+def serve(repos: dict[str, str], gh: GitHub, state: State, once: bool = False,
+          alarm: TokenAlarm | None = None, sleep=time.sleep, polls: int | None = None) -> None:
+    """Polls until stopped. `once` is one pass that then waits for its jobs; `polls` (for tests)
+    stops after that many passes."""
+    alarm = alarm or TokenAlarm()
+    forbidden: set[str] = set()     # repositories last answered with a plain 403, said once
+    limited = False                 # a 403 rate limit said and not yet lifted
     stop = threading.Event()
     running: set[str] = set()
     pool = concurrent.futures.ThreadPoolExecutor(max_workers=8)
@@ -828,14 +987,47 @@ def serve(repos: dict[str, str], gh: GitHub, state: State, once: bool = False) -
             if wait:
                 log(f"rate limit: {gh.remaining} requests left; backing off {int(wait)}s "
                     f"until GitHub's reset")
-                time.sleep(wait)
+                sleep(wait)
                 log("rate limit: resuming")
+            pause = float(POLL_SECONDS)
+            barred: list[str] = []      # repositories this pass answered with a plain 403
             for name, full in repos.items():
                 try:
                     heads = gh.heads(full)
+                except urllib.error.HTTPError as e:
+                    kind, wait = github_error(e)
+                    if kind == "refused":
+                        # One token for every repository: the rest would be refused too.
+                        pause = alarm.refused(full, e)
+                        break
+                    if kind == "limited":
+                        # The account's limit, not the token: wait it out, no alarm, said once.
+                        if not limited:
+                            log(f"rate limit: GitHub answered 403 for {full} ({e}); waiting "
+                                f"{int(wait)}s before the next poll; said once until it lifts")
+                        limited = True
+                        pause = max(wait, pause)
+                        break
+                    if kind == "forbidden":
+                        # That repository's problem (a token that doesn't cover it): skip it.
+                        barred.append(full)
+                        if full not in forbidden:
+                            log(f"{full}: GitHub forbids it to this token ({e}); skipping it, "
+                                f"the others carry on; said once until it changes")
+                            forbidden.add(full)
+                        continue
+                    log(f"{full}: couldn't list heads: {e}")
+                    continue
                 except (urllib.error.URLError, KeyError, ValueError) as e:
                     log(f"{full}: couldn't list heads: {e}")
                     continue
+                if full in forbidden:
+                    log(f"{full}: GitHub answers for it again")
+                    forbidden.discard(full)
+                if limited:
+                    log("rate limit: lifted")
+                    limited = False
+                alarm.answered()
                 for h in heads:
                     key = f"{name}@{h['sha']}"
                     if key in running or state.done(key):
@@ -854,9 +1046,17 @@ def serve(repos: dict[str, str], gh: GitHub, state: State, once: bool = False) -
                     log(f"{key} ({h['ref']}): queued")
                     running.add(key)
                     pool.submit(work, name, full, h["sha"], key)
+            if repos and len(barred) == len(repos):
+                # Every repository forbidden: that's the token, whatever the code says.
+                pause = alarm.refused("every repository",
+                                      RuntimeError("HTTP 403 on every repository"))
             if once:
                 break
-            time.sleep(POLL_SECONDS)
+            if polls is not None:
+                polls -= 1
+                if polls <= 0:
+                    break
+            sleep(pause)
     except KeyboardInterrupt:
         pass
     finally:
