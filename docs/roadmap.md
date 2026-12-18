@@ -1701,6 +1701,11 @@ principles named were durable, accurate and reactive. Found in rally 0x7 by plus
   2026-12-17, after which the firewall refused a1 until Josh changed the rules. Done when: `deploy/murph/nftables.conf`
   is again byte-identical to Murph's `/etc/nftables.conf` (the allow lists name .202), `docs/deploy-murph.md` and
   `docs/designation.md` give Murph's current address, and the dated records that name the old ones say so in a note.
+- [ ] **RAL-237: The digest's Waiting line says nothing about CI for a project whose gate is none.** From the
+  watchman (2026-12-18: YGG submissions listed as "CI none" for 20 hours). Done when: a submission waiting for a
+  read whose repository is a projects-list project with `"gate": "none"` has no "CI none" in Rally's check words,
+  while any other CI state is still said and a project with a gate still says "CI none"; with a digest test and
+  docs/digest.md.
 - [ ] **RAL-222: The digest honours corrected merges, and chases CI only where there is some.** From the 0xF
   triage (item 16, digest noise). Done when: an `annotate` or `correct` naming a merge record withdraws that
   merge from the digest, which doesn't list it as merged (it says it was corrected, by whom, with the note) and
