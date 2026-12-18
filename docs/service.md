@@ -192,8 +192,10 @@ How it reaches Marshal: the same way as `rally digest`'s sends (RAL-199). The da
 `RALLY_MARSHAL_ADDRESS` or `marshal-shim`'s own lookup. A `wss://` address is a `marshal-daemon --tls` (RAL-252), reached the way
 the shim reaches it, through Marshal's own `marshal-tls`: its certificate pinned by `MARSHAL_TLS_PIN`, else
 `marshal/tls-pin` in the config directory, else the pairing's; and a token, `MARSHAL_TOKEN`, else the pairing's,
-else the daemon host's `marshal/local-token`. Before connecting, Rally does a pinned handshake, so a wrong pin is
-said as one, naming where it came from, and a missing pin names the file to put it in. There's no fallback to the
+else the daemon host's `marshal/local-token`. A missing pin is said before connecting, naming the file to put it
+in. The first connection is the real one, so the daemon's TLS front logs no probe; only when it fails does Rally
+make a pinned handshake to say why: a wrong pin, naming where it came from, or a daemon that can't be reached. A
+failure is said once the connection's limit is up (10 s for a roster read), not at once as for a plain address. There's no fallback to the
 system's certificates. A plain `ws://` address is dialled as before, with no pin read and no token sent. The service registers its own `rally-rooms@<host>`
 session, kind `service` and project `rally`, for as long as each operation takes, then deletes it. Marshal reserves
 the `rally:` prefix, so no agent's `join_room` can make or join such a room, and takes `SetRoomMembers`

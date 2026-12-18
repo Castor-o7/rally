@@ -132,10 +132,10 @@ pub fn roster_at(address: &str, limit: Duration) -> Result<Value, String> {
             ));
         }
         if Instant::now() >= until {
-            break Err(format!(
+            break Err(dial.explain(format!(
                 "no roster from the daemon at {address} within {}s: it's unreachable or didn't answer",
                 limit.as_secs()
-            ));
+            )));
         }
         std::thread::sleep(Duration::from_millis(20));
     };
@@ -225,10 +225,10 @@ pub fn send_at(address: &str, id: &str, cwd: &str, to: &str, body: &str, limit: 
                 .then_some(Ok(()))
         })
         .unwrap_or_else(|| {
-            Err(Sent::NotHere(format!(
+            Err(Sent::NotHere(dial.explain(format!(
                 "no roster from the daemon at {address} within {}s",
                 limit.as_secs()
-            )))
+            ))))
         })?;
         let to_session_id = match recipient(
             &sessions.items().get(),
@@ -404,11 +404,11 @@ impl DaemonRooms {
                 sessions.ready().get().then_some(Ok(()))
             })
             .unwrap_or_else(|| {
-                Err(format!(
+                Err(dial.explain(format!(
                     "no roster from the daemon at {} within {}s",
                     self.address,
                     self.limit.as_secs()
-                ))
+                )))
             })?;
             let me = register_service(
                 &client, &sessions, &self.id, &self.cwd, doing, until, self.limit,
@@ -525,11 +525,11 @@ impl crate::rally_room::Rooms for DaemonRooms {
             )
         })
         .unwrap_or_else(|| {
-            Err(format!(
+            Err(dial.explain(format!(
                 "no roster from the daemon at {} within {}s",
                 self.address,
                 self.limit.as_secs()
-            ))
+            )))
         });
         client.close();
         rows
@@ -736,6 +736,8 @@ pub fn route(designated: &str, open_rally: &Value, live: &[String]) -> Result<Ro
 struct Dial {
     address: String,
     bearer: Option<String>,
+    /// For `wss://`: the daemon's `host:port` and the pin, to say why a connection failed.
+    tls: Option<(String, marshal_tls::Pin)>,
 }
 
 /// Never prints the bearer itself.
@@ -744,13 +746,16 @@ impl std::fmt::Debug for Dial {
         f.debug_struct("Dial")
             .field("address", &self.address)
             .field("bearer", &self.bearer.as_ref().map(|_| "<set>"))
+            .field("tls", &self.tls)
             .finish()
     }
 }
 
 impl Dial {
-    /// Checks the daemon answers at `address` within `limit` and, for `wss://`, that it presents
-    /// the pinned certificate; `Err` says why not, naming what to fix.
+    /// For a plain address, checks something answers at it within `limit`, as before. For `wss://`,
+    /// reads the pin and the bearer and starts the tunnel, without connecting to the daemon: the
+    /// first connection is the real one, so the daemon's TLS front logs nothing for a probe, and
+    /// [`Self::explain`] says why when it fails. `Err` says what's missing, naming what to fix.
     fn prepare(address: &str, limit: Duration) -> Result<Self, String> {
         Self::prepare_from(address, limit, &marshal_tls::Sources::system())
     }
@@ -765,13 +770,13 @@ impl Dial {
             return Ok(Self {
                 address: address.to_owned(),
                 bearer: None,
+                tls: None,
             });
         };
         marshal_tls::install_provider();
         let pin = marshal_tls::pin(sources)
             .map_err(|error| error.to_string())?
             .ok_or_else(|| marshal_tls::no_pin_message(address, sources))?;
-        handshake(&authority, &pin, limit)?;
         let bearer = marshal_tls::bearer(sources).ok_or_else(|| {
             format!(
                 "no bearer token for {address}: pair this machine (`marshal-shim pair <code>`), \
@@ -782,10 +787,25 @@ impl Dial {
             marshal_tls::Dial::Tunnel(tunnel) => Ok(Self {
                 address: tunnel,
                 bearer: Some(bearer),
+                tls: Some((authority, pin)),
             }),
             marshal_tls::Dial::Plain(_) | marshal_tls::Dial::NoPin(_) => {
                 Err(marshal_tls::no_pin_message(address, sources))
             }
+        }
+    }
+
+    /// Why a connection made through this dial failed: for `wss://`, a pinned handshake with the
+    /// daemon, so a wrong pin is said as one with where it came from, and an unreachable daemon as
+    /// unreachable (through the tunnel, both only look like a refused connection). Otherwise, or
+    /// when the handshake succeeds (the daemon is there but didn't answer), `failed` as it is.
+    fn explain(&self, failed: String) -> String {
+        match &self.tls {
+            Some((authority, pin)) => match handshake(authority, pin, EXPLAIN_LIMIT) {
+                Err(why) => why,
+                Ok(()) => failed,
+            },
+            None => failed,
         }
     }
 
@@ -799,6 +819,9 @@ impl Dial {
         client.set_address(Some(self.address.clone()));
     }
 }
+
+/// How long [`Dial::explain`]'s handshake may take.
+const EXPLAIN_LIMIT: Duration = Duration::from_secs(5);
 
 /// A TLS handshake with the daemon at `authority`, pinned: a wrong pin is said here, with where it
 /// came from, since through the tunnel it would only look like a refused connection.
