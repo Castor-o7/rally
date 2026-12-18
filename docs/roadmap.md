@@ -1921,3 +1921,8 @@ principles named were durable, accurate and reactive. Found in rally 0x7 by plus
   under `unstamped` and writes nothing; in the over-cap order its age is the newest mtime two levels down; and
   docs/ci-local.md tells the lamplighter to stay report-only until every job has stamped its target, and to read
   that report before adding `--prune-targets`; tested with an old top folder and a fresh file inside.
+- [ ] **RAL-255: Hosted CI runs ci-local's own tests, so the code that deletes is tested where it can't.** From the
+  watchman's read of RAL-254: `scripts/ci-local/test_ci_local.py` ran only in the local check job, on Murph beside
+  the live root it guards against. Done when: the hosted `check` job runs `python3 -m unittest discover -s
+  scripts/ci-local`, the same command as `.ci/local.toml`'s (so `ci-config` stays in step), with the systemd e2e
+  skipping itself there; and the tests make their `~/.cache` scratch root on a machine that has no `~/.cache` yet.
