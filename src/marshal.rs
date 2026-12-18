@@ -421,7 +421,7 @@ impl DaemonRooms {
     }
 }
 
-/// The roster's rows as [`crate::rally_room::wanted`] reads them, live by [`recipient`]'s rule.
+/// The roster's rows as [`crate::rally_room::wanted`] reads them, reached by [`recipient`]'s rule.
 pub fn room_rows(
     sessions: &[Arc<Session>],
     nicknames: &[Arc<SessionNickname>],
@@ -438,10 +438,7 @@ pub fn room_rows(
                     .iter()
                     .find(|n| n.id.0.as_ref() == id)
                     .map_or_else(|| marshal_entities::nickname(id), |n| n.nickname.clone()),
-                live: (s.client_id.is_some() && s.pid != 0)
-                    || watchers
-                        .iter()
-                        .any(|w| w.id.0.as_ref() == id && w.until > now_ms),
+                reach: reach_of(s, watchers, now_ms),
                 service: s.kind.as_deref() == Some(SERVICE_KIND),
             }
         })
@@ -604,6 +601,51 @@ fn wait<T>(until: Instant, mut ready: impl FnMut() -> Option<T>) -> Option<T> {
     }
 }
 
+/// How long after its last hook a session that no shim backs and that holds no wait is still
+/// reached (RAL-253): Marshal's own window for a session that's still hooking (MAR-139's
+/// `KEPT_STALE_AFTER`, 10 minutes), measured as it measures it, from the hook stamps
+/// `last_activity_at` and `last_tool_at`. Such a session, with a harness that has no shim, or
+/// whose shim hasn't attached yet, gets a message or a room's broadcast at its next hook
+/// (MAR-134). Marshal's `last_heard_at` would say it more exactly, but Rally decodes the roster
+/// with `marshal-entities` 0.60.2, which doesn't have that field (it's Castor's, since MAR-134),
+/// so it's dropped; it differs from these only at hooks that just wait for mail, and a waiting
+/// session is live by its wait anyway.
+pub const HOOK_ACTIVE_WITHIN_MS: i64 = 10 * 60 * 1000;
+
+/// How a roster row can be reached, weakest first (RAL-202, RAL-253).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Reach {
+    /// Nothing live backs it: a hook-only leftover.
+    Stale,
+    /// No shim and no wait, but a hook reached the daemon within [`HOOK_ACTIVE_WITHIN_MS`].
+    Hooked,
+    /// Bound to a shim's connection with a real pid, or holding a wait the daemon has now.
+    Live,
+}
+
+/// A row's [`Reach`], from what the roster records of it and its latest hook stamp.
+pub fn reach(bound_with_pid: bool, waiting: bool, last_hook_at: Option<i64>, now_ms: i64) -> Reach {
+    if bound_with_pid || waiting {
+        Reach::Live
+    } else if last_hook_at.is_some_and(|at| now_ms.saturating_sub(at) < HOOK_ACTIVE_WITHIN_MS) {
+        Reach::Hooked
+    } else {
+        Reach::Stale
+    }
+}
+
+/// A session's [`Reach`] on a roster read at `now_ms`.
+fn reach_of(session: &Session, watchers: &[Arc<WakeWatcher>], now_ms: i64) -> Reach {
+    reach(
+        session.client_id.is_some() && session.pid != 0,
+        watchers
+            .iter()
+            .any(|w| w.id.0.as_ref() == session.id.0.as_ref() && w.until > now_ms),
+        session.last_activity_at.max(session.last_tool_at),
+        now_ms,
+    )
+}
+
 /// The session `to` names: an exact session id, or the one non-service session whose nickname it
 /// is. A name two sessions hold is refused rather than guessed.
 pub fn recipient(
@@ -633,20 +675,23 @@ pub fn recipient(
         })
         .collect();
     // A nickname reaches a live session only (RAL-202): bound to a shim's connection, or with a
-    // wait the daemon holds now. A leftover holding the same name is never the one meant.
-    // As `shims::stale` has it: bound with a real pid, or waiting now.
-    let live = |s: &Arc<Session>| {
-        (s.client_id.is_some() && s.pid != 0)
-            || watchers
-                .iter()
-                .any(|w| w.id.0.as_ref() == s.id.0.as_ref() && w.until > now_ms)
-    };
-    let stale_only = !named.is_empty() && !named.iter().any(|s| live(s));
-    let named: Vec<&&Arc<Session>> = named.into_iter().filter(|s| live(s)).collect();
+    // wait the daemon holds now; or, failing one, a session a hook reached lately (RAL-253). A
+    // leftover holding the same name is never the one meant, and a live session holding it wins
+    // over one only hooked lately. As `shims::stale` has it.
+    let best = named
+        .iter()
+        .map(|s| reach_of(s, watchers, now_ms))
+        .max()
+        .unwrap_or(Reach::Stale);
+    let stale_only = !named.is_empty() && best == Reach::Stale;
+    let named: Vec<&&Arc<Session>> = named
+        .into_iter()
+        .filter(|s| best > Reach::Stale && reach_of(s, watchers, now_ms) == best)
+        .collect();
     match named.as_slice() {
         [one] => Ok(one.id.clone()),
         [] if stale_only => Err(format!(
-            "{to} isn't on Marshal's roster as a live session: only a stale row (no shim bound, no wait) holds the name"
+            "{to} isn't on Marshal's roster as a live session: only a stale row (no shim bound, no wait, no hook in 10 minutes) holds the name"
         )),
         [] => Err(format!("{to} isn't on Marshal's roster")),
         _ => Err(format!(
@@ -991,6 +1036,59 @@ mod tests {
         let shaped = shape(&sessions, &names, &[], &[], 0);
         assert_eq!(shaped["sessions"].as_array().unwrap().len(), 6);
         assert_eq!(shaped["service_sessions"], 1);
+    }
+
+    /// RAL-253: a session only its hooks registered (no shim, pid 0, no wait) is reached by name
+    /// for 10 minutes after its last hook: at 9 minutes, not at 11. A live session holding the same
+    /// name wins over it, and two such sessions are ambiguous.
+    #[test]
+    fn a_session_a_hook_reached_lately_is_a_recipient() {
+        let now = 100 * 60_000;
+        let nick = |id: &str, name: &str| -> Arc<SessionNickname> {
+            Arc::new(serde_json::from_value(json!({"id": id, "nickname": name})).unwrap())
+        };
+        let hooked = |id: &str, ago_min: i64| {
+            let mut s = session(id);
+            s.pid = 0;
+            s.last_activity_at = Some(now - ago_min * 60_000);
+            Arc::new(s)
+        };
+        let mut bound_new = session("s-new");
+        bound_new.client_id = Some(myko::entities::client::ClientId(Arc::from("c")));
+        let sessions = [
+            hooked("h-9", 9),
+            hooked("h-11", 11),
+            hooked("h-old", 2),
+            Arc::new(bound_new),
+            hooked("h-a", 1),
+            hooked("h-b", 3),
+        ];
+        let names = [
+            nick("h-9", "nine-minutes"),
+            nick("h-11", "eleven-minutes"),
+            nick("h-old", "restarted"),
+            nick("s-new", "restarted"),
+            nick("h-a", "two-hooked"),
+            nick("h-b", "two-hooked"),
+        ];
+        let to = |name: &str| recipient(&sessions, &names, &[], now, name);
+        assert_eq!(to("nine-minutes").unwrap().0.as_ref(), "h-9");
+        assert!(
+            to("eleven-minutes")
+                .unwrap_err()
+                .contains("no hook in 10 minutes")
+        );
+        assert_eq!(to("restarted").unwrap().0.as_ref(), "s-new");
+        assert!(to("two-hooked").unwrap_err().contains("ambiguous"));
+        // The room reads the same rule.
+        let rows = room_rows(&sessions, &names, &[], now);
+        let reach_of_row = |id: &str| rows.iter().find(|r| r.session_id == id).unwrap().reach;
+        assert_eq!(reach_of_row("h-9"), Reach::Hooked);
+        assert_eq!(reach_of_row("h-11"), Reach::Stale);
+        assert_eq!(reach_of_row("s-new"), Reach::Live);
+        // A tool stamp counts as a hook too.
+        assert_eq!(reach(false, false, Some(now - 60_000), now), Reach::Hooked);
+        assert_eq!(reach(false, true, None, now), Reach::Live);
     }
 
     #[test]
