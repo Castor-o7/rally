@@ -119,7 +119,7 @@ class Rig:
 		e = {k: v for k, v in os.environ.items() if not k.startswith(("MARSHAL_", "PIN_", "ROSTER", "RALLY", "PROC", "BEHIND", "CLOSE"))}
 		e.update({
 			"MARSHAL_RECORD": self.record_path, "PIN_STATE": self.state, "MARSHAL_DAEMON_PID": str(self.daemon_pid),
-			"MARSHAL_SHIM": self.shim, "MARSHAL_REPO": self.repo, "MARSHAL_UPSTREAM": "main", "MARSHAL_FETCH": "0",
+			"MARSHAL_SHIM": self.shim, "MARSHAL_UPSTREAM_URL": self.repo, "MARSHAL_BRANCH": "main",
 			"ROSTER": os.path.join(self.bin, "roster"), "RALLY": os.path.join(self.bin, "rally"), "PROC": self.proc,
 		})
 		e.update(env)
@@ -189,10 +189,34 @@ class PinCheck(unittest.TestCase):
 	def test_the_commit_must_be_on_the_forks_line(self):
 		self.rig.write_record(commit=self.rig.off_main)
 		out, status = self.rig.run()
-		self.assertTrue(any("isn't on main, the fork's line" in p for p in status["problems"]), status)
+		self.assertTrue(any("isn't on the fork's main" in p for p in status["problems"]), status)
 		self.rig.write_record(commit="1234567" * 5 + "12345")
 		out, status = self.rig.run()
-		self.assertTrue(any("isn't in" in p for p in status["problems"]), status)
+		self.assertTrue(any("isn't on the fork's main" in p for p in status["problems"]), status)
+
+	def test_it_fetches_into_its_own_mirror_never_a_checkout(self):
+		# RAL-243: the fork's line is read from a bare mirror under the check's state, so a
+		# working checkout (~/src/marshal, which teams use) is never fetched into or locked.
+		refs_before = git(self.rig.repo, "for-each-ref")
+		out, status = self.rig.run()
+		self.assertEqual(out.returncode, 0, out.stdout)
+		mirror = os.path.join(self.rig.state, "marshal.git")
+		self.assertEqual(git(mirror, "rev-parse", "--is-bare-repository"), "true")
+		self.assertEqual(git(mirror, "rev-parse", "refs/heads/main"), self.rig.on_main)
+		self.assertEqual(git(self.rig.repo, "for-each-ref"), refs_before)
+		self.assertFalse(os.path.exists(os.path.join(self.rig.repo, ".git", "FETCH_HEAD")))
+
+	def test_a_failed_fetch_is_noted_and_the_last_fetch_used(self):
+		self.rig.run()
+		out, status = self.rig.run(MARSHAL_UPSTREAM_URL=os.path.join(self.rig.root, "nowhere"))
+		self.assertEqual(out.returncode, 0, out.stdout)
+		self.assertTrue(status["ok"], status)
+		self.assertIn("couldn't fetch", status["notes"][0])
+		# Never fetched at all, the commit can't be vouched for.
+		out, status = self.rig.run(MARSHAL_UPSTREAM_URL=os.path.join(self.rig.root, "nowhere"),
+			MIRROR=os.path.join(self.rig.root, "fresh.git"))
+		self.assertEqual(out.returncode, 1)
+		self.assertIn("never fetched", status["problems"][0])
 
 	def test_no_record_or_a_short_one_is_a_problem(self):
 		os.remove(self.rig.record_path)

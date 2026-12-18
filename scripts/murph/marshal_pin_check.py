@@ -14,7 +14,8 @@ successful deploy:
 Problems (they raise one urgent inbox item):
   - no record, or one it can't read;
   - the running daemon (its /proc/<pid>/exe) isn't the recorded daemon;
-  - the recorded commit isn't an ancestor of castor/main (the fork's line);
+  - the recorded commit isn't on the fork's main (Castor-o7/marshal), read from the check's
+    own bare mirror under STATE, never from a working checkout;
   - the installed shim isn't the recorded shim.
 
 Behind (in the status file from the start; one separate, not urgent, inbox item once the
@@ -37,9 +38,12 @@ Settings (environment), each with its default on Murph:
   MARSHAL_UNIT         marshal-daemon.service (a user unit; its MainPID is the daemon)
   MARSHAL_DAEMON_PID   the daemon's pid, instead of asking systemd
   MARSHAL_SHIM         ~/.cargo/bin/marshal-shim
-  MARSHAL_REPO         ~/src/marshal, with the fork as a remote
-  MARSHAL_UPSTREAM     castor/main
-  MARSHAL_FETCH        1: fetch the upstream's remote first (a failure is noted, not fatal)
+  MARSHAL_UPSTREAM_URL https://github.com/Castor-o7/marshal.git, the fork
+  MARSHAL_BRANCH       main
+  MIRROR               STATE/marshal.git, the check's own bare mirror of that branch, made on
+                       first use; teams' checkouts are never fetched into or locked
+  MARSHAL_FETCH        1: fetch the branch into the mirror first (a failure is noted, not
+                       fatal: the last fetch is used)
   ROSTER               "$MARSHAL_SHIM roster"
   RALLY                rally
   PROC                 /proc
@@ -145,22 +149,25 @@ def running_shims(proc, uid):
 	return sorted(out)
 
 
-def check_ancestry(rec, problems, notes):
-	repo = setting("MARSHAL_REPO", os.path.join(HOME, "src/marshal"))
-	upstream = setting("MARSHAL_UPSTREAM", "castor/main")
-	git = ["git", "-C", repo]
+def check_ancestry(rec, problems, notes, state):
+	url = setting("MARSHAL_UPSTREAM_URL", "https://github.com/Castor-o7/marshal.git")
+	branch = setting("MARSHAL_BRANCH", "main")
+	mirror = setting("MIRROR", os.path.join(state, "marshal.git"))
+	git = ["git", "-C", mirror]
+	if not os.path.isdir(mirror):
+		subprocess.run(["git", "init", "-q", "--bare", mirror], capture_output=True, check=True)
 	if setting("MARSHAL_FETCH", "1") == "1":
-		remote, _, branch = upstream.partition("/")
-		f = subprocess.run(git + ["fetch", "-q", remote, branch], capture_output=True, text=True, timeout=120)
+		f = subprocess.run(git + ["fetch", "-q", "--no-tags", url, "+refs/heads/%s:refs/heads/%s" % (branch, branch)],
+			capture_output=True, text=True, timeout=120)
 		if f.returncode != 0:
-			notes.append("couldn't fetch %s; judged against the last fetch" % upstream)
+			notes.append("couldn't fetch %s %s; judged against the last fetch" % (url, branch))
 	known = subprocess.run(git + ["cat-file", "-e", rec["commit"] + "^{commit}"], capture_output=True)
 	if known.returncode != 0:
-		problems.append("the recorded commit %s isn't in %s" % (short(rec["commit"]), repo))
+		problems.append("the recorded commit %s isn't on the fork's %s (or was never fetched)" % (short(rec["commit"]), branch))
 		return
-	anc = subprocess.run(git + ["merge-base", "--is-ancestor", rec["commit"], upstream], capture_output=True)
+	anc = subprocess.run(git + ["merge-base", "--is-ancestor", rec["commit"], "refs/heads/" + branch], capture_output=True)
 	if anc.returncode != 0:
-		problems.append("the recorded commit %s isn't on %s, the fork's line" % (short(rec["commit"]), upstream))
+		problems.append("the recorded commit %s isn't on the fork's %s" % (short(rec["commit"]), branch))
 
 
 def roster_behind(rec, notes):
@@ -189,7 +196,7 @@ def roster_behind(rec, notes):
 	return behind
 
 
-def check(now):
+def check(state):
 	problems, behind, notes = [], [], []
 	record_path = setting("MARSHAL_RECORD", os.path.join(HOME, ".local/state/marshal-deployed"))
 	proc = setting("PROC", "/proc")
@@ -205,7 +212,7 @@ def check(now):
 				% (pid, short(running), short(rec["daemon"])))
 	except (ValueError, OSError, subprocess.TimeoutExpired) as e:
 		problems.append("couldn't read the running daemon: %s" % e)
-	check_ancestry(rec, problems, notes)
+	check_ancestry(rec, problems, notes, state)
 	shim = setting("MARSHAL_SHIM", os.path.join(HOME, ".cargo/bin/marshal-shim"))
 	try:
 		installed = sha256_of(shim)
@@ -280,7 +287,7 @@ def main():
 	now = time.time()
 	state = setting("PIN_STATE", os.path.join(HOME, ".local/state/marshal-pin-check"))
 	os.makedirs(state, exist_ok=True)
-	problems, behind, notes, rec = check(now)
+	problems, behind, notes, rec = check(state)
 	behind_after = float(setting("BEHIND_ALARM_AFTER", "86400"))
 	overdue = bool(behind) and rec is not None and now - rec["written"] > behind_after
 	items, said = {}, []
