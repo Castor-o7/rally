@@ -918,6 +918,64 @@ class PruneTargetsTests(unittest.TestCase):
         self.assertIn(f"would remove {t['muster']} (0.0 G, not in repos.toml); report only", would[0])
         self.assertIn("report only, would have dropped retired muster/check", self.logged[-1])
 
+    def unstamped(self, name, job, kb, top_days_ago, inside_days_ago):
+        """A target from before RAL-248's stamp: its top folder old, a file two levels down newer,
+        as marshal/conformance was on 12-18 (folder 11-11, debug/deps 17:19)."""
+        d = self.root / "target" / name / job
+        (d / "debug" / "deps").mkdir(parents=True)
+        blob = d / "debug" / "deps" / "blob"
+        blob.write_bytes(os.urandom(kb * 1024))
+        inside = self.now - inside_days_ago * 86400
+        for p in (blob, d / "debug" / "deps", d / "debug"):
+            os.utime(p, (inside, inside))
+        top = self.now - top_days_ago * 86400
+        os.utime(d, (top, top))
+        return d
+
+    def test_an_unstamped_target_is_never_idle_on_sight_and_is_named(self):
+        """RAL-254: no stamp is unknown age, even with a top folder 37 days old and nothing newer:
+        a report names it and stamps nothing; a removing prune stamps it, so its days count from
+        then, and removes nothing as idle."""
+        conformance = self.unstamped("marshal", "conformance", 8, 37, 0)
+        stale = self.unstamped("rally", "check", 8, 40, 30)
+        done = ci_local.prune_targets(self.root, self.REPOS, now=self.now)
+        self.assertEqual(done["idle"], [])
+        self.assertEqual(done["unstamped"], ["marshal/conformance", "rally/check"])
+        self.assertFalse((conformance / ci_local.USED_STAMP).exists(), "a report writes nothing")
+        self.assertIn("no stamp, age unknown, so not idle marshal/conformance, rally/check",
+                      self.logged[-1])
+        self.assertNotIn("stamped now", self.logged[-1])
+        done = ci_local.prune_targets(self.root, self.REPOS, remove=True, now=self.now)
+        self.assertEqual(done["idle"], [])
+        self.assertTrue(conformance.exists() and stale.exists())
+        self.assertTrue((conformance / ci_local.USED_STAMP).exists())
+        self.assertIn("(stamped now)", self.logged[-1])
+        # Stamped now, so 15 days on it is idle by its stamp.
+        later = self.now + 15 * 86400
+        done = ci_local.prune_targets(self.root, self.REPOS, remove=True, now=later)
+        self.assertEqual(done["idle"], ["marshal/conformance", "rally/check"])
+        self.assertEqual(done["unstamped"], [])
+
+    def test_over_the_cap_an_unstamped_target_is_aged_by_its_newest_file(self):
+        """RAL-254: in the over-cap order an unstamped target's age is the newest mtime two levels
+        down, not its top folder's: here the one built today outlives one stamped 2 days ago."""
+        built_today = self.unstamped("marshal", "conformance", 40, 37, 0)
+        stamped = self.target("marshal", "check", 40, 2)
+        ci_local.TARGET_CAP_FILE.write_text("0.00006\n")              # 60 KB: one must go
+        done = ci_local.prune_targets(self.root, self.REPOS, remove=True, now=self.now)
+        self.assertEqual(done["over_cap"], ["marshal/check"])
+        self.assertTrue(built_today.exists())
+        self.assertFalse(stamped.exists())
+
+    def test_newest_mtime_reaches_two_levels_and_no_further(self):
+        d = self.unstamped("rally", "check", 1, 30, 1)
+        deep = d / "debug" / "deps" / "x"
+        deep.mkdir()
+        os.utime(deep, (self.now, self.now))                         # three levels: not read
+        day = self.now - 86400
+        os.utime(d / "debug" / "deps", (day, day))                    # the mkdir moved it
+        self.assertAlmostEqual(ci_local.newest_mtime(d), self.now - 86400, delta=1)
+
     def test_retired_idle_and_over_the_cap_go_in_that_order(self):
         t = self.five()
         ci_local.TARGET_CAP_FILE.write_text("0.0001\n")              # 100 KB

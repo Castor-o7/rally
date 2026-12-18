@@ -1913,3 +1913,11 @@ principles named were durable, accurate and reactive. Found in rally 0x7 by plus
   several are; with no repository named, `rally head`'s rule; the default branch is `<remote>/HEAD`, and a missing
   one names `git remote set-head <remote> --auto`; with a test on a checkout whose remotes are `castor` and an
   unrelated `upstream`.
+- [ ] **RAL-254: An unstamped ci-local target is of unknown age: never pruned as idle on sight, stamped, and named
+  in the report.** From the read-only report on the live root (12-18): with no `.ci-local-used` stamp yet, RAL-248
+  dated a target by its top folder's mtime, which a cargo target keeps from its creation, so it would have removed
+  marshal/conformance (folder 11-11, built 17:19 that day) as unused 14 days. Done when: an unstamped target is
+  never removed as idle; a removing prune stamps it as used now, so its days count from then; the report names it
+  under `unstamped` and writes nothing; in the over-cap order its age is the newest mtime two levels down; and
+  docs/ci-local.md tells the lamplighter to stay report-only until every job has stamped its target, and to read
+  that report before adding `--prune-targets`; tested with an old top folder and a fresh file inside.
