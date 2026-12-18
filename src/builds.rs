@@ -113,6 +113,7 @@ pub const CLIENT_MODULES: &[&str] = &[
     "digest_loop",
     "gate",
     "gate_check",
+    "head",
     "in_flight",
     "init",
     "levi",
