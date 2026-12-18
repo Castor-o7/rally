@@ -39,6 +39,14 @@ HOME = Path.home()
 ROOT = Path(os.environ.get("CI_LOCAL_ROOT", HOME / ".cache" / "ci"))
 SLOTS_FILE = Path(os.environ.get("CI_LOCAL_SLOTS_FILE", HOME / ".config" / "ci-local.slots"))
 DEFAULT_SLOTS = 2
+# RAL-248: the most the cargo target directories under ROOT/target may hold together, in GB, read
+# from this file before each prune (like the slots); and how long one may go unused.
+TARGET_CAP_FILE = Path(os.environ.get("CI_LOCAL_TARGET_CAP_FILE",
+                                      HOME / ".config" / "ci-local.target-cap"))
+DEFAULT_TARGET_CAP_GB = 60
+TARGET_IDLE_DAYS = 14
+PRUNE_EVERY = 3600              # seconds between prunes while serving
+USED_STAMP = ".ci-local-used"   # touched in a target directory each time a job takes it
 POLL_SECONDS = 60
 # Below this many requests left in the hour, the poller sleeps until GitHub's reset time.
 RATE_FLOOR = 300
@@ -766,6 +774,156 @@ class TargetLock(RunLock):
         return f"another commit's run of {self.path.stem[7:]} has the target directory"
 
 
+def mark_target_used(name: str, job: str) -> None:
+    """Records that a job took its target directory now (RAL-248), for the prune's last-used order.
+    """
+    target = ROOT / "target" / name / job
+    try:
+        target.mkdir(parents=True, exist_ok=True)
+        (target / USED_STAMP).touch()
+    except OSError as e:
+        log(f"targets: couldn't mark {name}/{job} used: {e}")
+
+
+def target_cap_gb() -> float:
+    try:
+        cap = float(TARGET_CAP_FILE.read_text().strip())
+        if cap > 0:
+            return cap
+    except (OSError, ValueError):
+        pass
+    return float(DEFAULT_TARGET_CAP_GB)
+
+
+def dir_size(path: Path) -> int:
+    """Bytes under `path`, as allocated on disk, not following links."""
+    total = 0
+    for root, dirs, files in os.walk(path, followlinks=False):
+        for f in files:
+            try:
+                total += os.lstat(os.path.join(root, f)).st_blocks * 512
+            except OSError:
+                pass
+    return total
+
+
+def last_used(path: Path) -> float:
+    """When a job last took this target directory: its stamp, else the directory's own mtime (a
+    directory from before RAL-248)."""
+    for candidate in (path / USED_STAMP, path):
+        try:
+            return candidate.stat().st_mtime
+        except OSError:
+            pass
+    return 0.0
+
+
+def target_free(root: Path, name: str, job: str):
+    """The target lock of `root`'s `name`/`job`, taken without waiting, as an open fd to close when
+    done; None if a run holds it. Held, a run that starts meanwhile waits."""
+    locks = root / "locks"
+    locks.mkdir(parents=True, exist_ok=True)
+    fd = os.open(locks / f"target-{name}-{job}.lock", os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        return None
+    return fd
+
+
+def remove_target(root: Path, name: str, job: str, size: int, why: str, remove: bool) -> bool:
+    """Removes one target directory of `root` if no run holds it, and logs its path and size; with
+    `remove` false only says it would. A run that has it is never pulled out from under. False if
+    it's held."""
+    fd = target_free(root, name, job)
+    if fd is None:
+        return False
+    try:
+        path = root / "target" / name / job
+        if remove:
+            shutil.rmtree(path, ignore_errors=True)
+            log(f"targets: removed {path} ({size / 1e9:.1f} G, {why})")
+        else:
+            log(f"targets: would remove {path} ({size / 1e9:.1f} G, {why}); report only")
+        return True
+    finally:
+        os.close(fd)
+
+
+def prune_targets(root: Path, repos: dict[str, str], remove: bool = False,
+                  now: float | None = None) -> dict:
+    """Keeps the cargo target directories bounded (RAL-248). They're kept between runs so builds
+    are incremental, and nothing removed them: on 12-18 ROOT/target held 119 G (marshal 71, rally
+    29, muster 14 though muster had left repos.toml, RootyRoopsDAW 5.9) with the disk at 77%.
+
+    In this order, each skipping a directory a run holds:
+    1. a repository no longer in repos.toml: all its targets;
+    2. a target no job has taken in TARGET_IDLE_DAYS;
+    3. while the rest are over the cap (TARGET_CAP_FILE, in GB), the least recently used.
+    `root` is passed in, never read from a module global a caller could forget to change (RAL-248:
+    a test that didn't pruned the live root). Without `remove` it only reports what it would
+    remove: the runner removes only with --prune-targets. A script's delete isn't seen by Claude
+    Code's safety check, so this guard is the only one.
+
+    A removed target costs its job one build from scratch. Says what it did, and what it had to
+    keep because a run held it, in one log line; nothing when there was nothing to do. Returns what
+    it did, for tests."""
+    if not repos:
+        # With no repositories every target would read as retired: never prune on that.
+        log("targets: no repositories configured; not pruning")
+        return {"retired": [], "idle": [], "over_cap": [], "held": []}
+    now = time.time() if now is None else now
+    base = root / "target"
+    targets: list[tuple[str, str, Path]] = []
+    if base.is_dir():
+        for repo_dir in sorted(base.iterdir()):
+            if repo_dir.is_dir():
+                targets += [(repo_dir.name, j.name, j) for j in sorted(repo_dir.iterdir())
+                            if j.is_dir()]
+    sizes = {(n, j): dir_size(p) for n, j, p in targets}
+    cap = int(target_cap_gb() * 1e9)
+    done: dict[str, list[str]] = {"retired": [], "idle": [], "over_cap": [], "held": []}
+
+    reasons = {"retired": "not in repos.toml", "idle": f"unused {TARGET_IDLE_DAYS} days",
+               "over_cap": "least recently used, over the cap"}
+
+    def drop(n: str, j: str, why: str) -> bool:
+        if remove_target(root, n, j, sizes[(n, j)], reasons[why], remove):
+            done[why].append(f"{n}/{j}")
+            sizes.pop((n, j), None)
+            return True
+        done["held"].append(f"{n}/{j}")
+        return False
+
+    for n, j, p in targets:
+        if n not in repos:
+            drop(n, j, "retired")
+    for n, j, p in targets:
+        if (n, j) in sizes and now - last_used(p) > TARGET_IDLE_DAYS * 86400:
+            drop(n, j, "idle")
+    for n, j, p in sorted((t for t in targets if (t[0], t[1]) in sizes),
+                          key=lambda t: last_used(t[2])):
+        if sum(sizes.values()) <= cap:
+            break
+        drop(n, j, "over_cap")
+    # A retired repository's directory, once its jobs' are gone.
+    for repo_dir in (base.iterdir() if remove and base.is_dir() else []):
+        if repo_dir.is_dir() and repo_dir.name not in repos and not any(repo_dir.iterdir()):
+            repo_dir.rmdir()
+    done["removed"] = remove
+    done["total_gb"] = round(sum(sizes.values()) / 1e9, 1)
+    done["cap_gb"] = round(cap / 1e9, 1)
+    removed = done["retired"] + done["idle"] + done["over_cap"]
+    if removed or done["held"]:
+        parts = [f"{label} {', '.join(done[key])}" for key, label in
+                 (("retired", "dropped retired"), ("idle", f"dropped unused {TARGET_IDLE_DAYS}d"),
+                  ("over_cap", "dropped over the cap"), ("held", "kept, in use")) if done[key]]
+        log(f"targets: {'' if remove else 'report only, would have '}{'; '.join(parts)}; "
+            f"{'now' if remove else 'would leave'} {done['total_gb']} G of a {done['cap_gb']} G cap")
+    return done
+
+
 class Drop(threading.Event):
     """Set when a queued head won't be run after all (RAL-247): its pull request moved to a newer
     head, or closed. `reason` says which, for the statuses it closes."""
@@ -883,6 +1041,7 @@ def run_job(name: str, sha: str, job: Job, src: Path, stop: threading.Event, ref
             TargetLock(name, job.name, stop) as target_lock, Slot(stop) as slot:
         if started is not None:     # its turn and a slot: it's running now, not queued
             started()
+        mark_target_used(name, job.name)
         play = playing()
         for d in (work, tmp):
             if d.exists():
@@ -1077,6 +1236,7 @@ class State:
 
 
 def serve(repos: dict[str, str], gh: GitHub, state: State, once: bool = False,
+          prune_root: Path | None = None, prune_remove: bool = False,
           alarm: TokenAlarm | None = None, sleep=time.sleep, polls: int | None = None) -> None:
     """Polls until stopped. `once` is one pass that then waits for its jobs; `polls` (for tests)
     stops after that many passes."""
@@ -1091,6 +1251,16 @@ def serve(repos: dict[str, str], gh: GitHub, state: State, once: bool = False,
     pool = concurrent.futures.ThreadPoolExecutor(max_workers=64)
     log(f"ci-local watching {', '.join(repos.values())} every {POLL_SECONDS}s; "
         f"slots from {SLOTS_FILE} (default {DEFAULT_SLOTS}); logs under {ROOT}")
+
+    pruned_at = 0.0
+
+    def prune() -> None:
+        if prune_root is None:
+            return
+        try:
+            prune_targets(prune_root, repos, remove=prune_remove)
+        except Exception as e:
+            log(f"targets: prune failed: {e!r}")
 
     def work(name: str, full: str, sha: str, key: str, ref: str, drop: Drop, order: int) -> None:
         try:
@@ -1115,6 +1285,10 @@ def serve(repos: dict[str, str], gh: GitHub, state: State, once: bool = False,
                     f"until GitHub's reset")
                 sleep(wait)
                 log("rate limit: resuming")
+            if time.time() - pruned_at >= PRUNE_EVERY:
+                # RAL-248: at start and hourly; on the pool, so a slow walk never holds a poll.
+                pruned_at = time.time()
+                pool.submit(prune)
             pause = float(POLL_SECONDS)
             barred: list[str] = []      # repositories this pass answered with a plain 403
             for name, full in repos.items():
@@ -1213,6 +1387,11 @@ def main(argv: list[str] | None = None) -> int:
     sub = ap.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("serve", help="watch the repositories and run what's new")
     s.add_argument("--once", action="store_true", help="one pass, then wait for its jobs and exit")
+    s.add_argument("--prune-targets", action="store_true",
+                   help="remove target directories past the bound (RAL-248); without it, the "
+                        "hourly prune only reports what it would remove")
+    t = sub.add_parser("targets", help="report what the target prune would remove, now")
+    t.add_argument("--remove", action="store_true", help="and remove it")
     r = sub.add_parser("run", help="run one commit's jobs by hand")
     r.add_argument("repo")
     r.add_argument("sha")
@@ -1232,6 +1411,10 @@ def main(argv: list[str] | None = None) -> int:
             print("ci-local: config in step with the workflows")
         return 1 if problems else 0
     repos = load_repos()
+    if args.cmd == "targets":
+        done = prune_targets(ROOT, repos, remove=args.remove)
+        print(json.dumps(done, indent=2))
+        return 0
     if args.cmd == "run":
         if args.repo not in repos:
             ap.error(f"unknown repo {args.repo}; known: {', '.join(repos)}")
@@ -1246,7 +1429,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"ci-local: {args.repo}@{args.sha}: {'passed' if ok else 'FAILED'}; "
               f"logs in {ROOT / args.repo / args.sha}")
         return 0 if ok else 1
-    serve(repos, GitHub(token(posting=True)), State(), once=args.once)
+    serve(repos, GitHub(token(posting=True)), State(), once=args.once, prune_root=ROOT,
+          prune_remove=args.prune_targets)
     return 0
 
 
