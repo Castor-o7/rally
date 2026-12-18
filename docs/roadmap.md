@@ -1901,3 +1901,8 @@ principles named were durable, accurate and reactive. Found in rally 0x7 by plus
   --prune-targets`, each removal one line with path and size; `prune_targets` takes its root as an argument; and the
   tests can't reach the live root (a scratch root set before import, and a guard failing the run on any removal
   outside a temp dir). The watchman's conditions after 1.64, when a test run of this pruned the live root.
+- [ ] **RAL-249: ci-local's target cap fits the repositories it builds; the report comes first.** From the watchman's
+  read of RAL-248: its 60 G default was under marshal's four targets alone (71 G), so with removal on and no cap file the
+  runner would evict and rebuild a marshal target every hour. Done when: the default is 120 G, sized from 12-18's
+  targets (about 106 G for marshal, rally and RootyRoopsDAW), and docs/ci-local.md says what the cap must hold and that
+  the lamplighter reads one report-only pass before adding `--prune-targets` to the unit.
