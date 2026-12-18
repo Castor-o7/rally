@@ -1906,3 +1906,10 @@ principles named were durable, accurate and reactive. Found in rally 0x7 by plus
   runner would evict and rebuild a marshal target every hour. Done when: the default is 120 G, sized from 12-18's
   targets (about 106 G for marshal, rally and RootyRoopsDAW), and docs/ci-local.md says what the cap must hold and that
   the lamplighter reads one report-only pass before adding `--prune-targets` to the unit.
+- [ ] **RAL-250: A submit's diff, and merge's local check, read the remote whatever it's named.** From soaring-oasis's
+  MAR-152 submit (record 6942, 12-18): `rally head` found the worktree's `castor` remote, but the diff said "this
+  folder isn't a git checkout with an origin", because `merge_check` read only `origin`. Done when: the submit's
+  diff and `rally merge`'s local check read the remote whose URL is the evidence's repository, `origin` first if
+  several are; with no repository named, `rally head`'s rule; the default branch is `<remote>/HEAD`, and a missing
+  one names `git remote set-head <remote> --auto`; with a test on a checkout whose remotes are `castor` and an
+  unrelated `upstream`.

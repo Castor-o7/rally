@@ -118,8 +118,8 @@ header is ignored, and each write is its own record, as before.
 
 ### A submission's diff against main (RAL-226)
 
-`rally submit` and `rally amend`, run in a checkout whose `origin` is the evidence's repository and that has
-the evidence commit, fetch the default branch and read the commit's diff against its merge base with it: files,
+`rally submit` and `rally amend`, run in a checkout with a remote for the evidence's repository (whatever it's
+named, `origin` first if several are; RAL-250) and with the evidence commit, fetch the default branch and read the commit's diff against its merge base with it: files,
 lines added and deleted, and, for each file whose change is mostly deletions, whether most of those deleted
 lines were added by the default branch's own commits (first parent) in the last 14 days. That is how a branch
 squashed onto a newer main by a soft reset looks: it quietly reverts what landed meanwhile (0xF W11, issue 1.26).
