@@ -84,6 +84,9 @@ jobs:
       # Murph's database backup and restore check (RAL-217), on a scratch cluster of their own.
       - name: Backup scripts
         run: PATH="$RALLY_TEST_PG_BIN:$PATH" scripts/murph/test_db_backup.sh
+      # MAR-121: the check that the running Marshal is the deployed build, on scratch copies.
+      - name: Marshal pin check
+        run: python3 -W error::ResourceWarning -m unittest scripts/murph/test_marshal_pin_check.py
       - name: Builds without the window
         run: cargo check --no-default-features
 
