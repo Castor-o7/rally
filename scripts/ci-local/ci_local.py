@@ -968,10 +968,12 @@ def prune_targets(root: Path, repos: dict[str, str], remove: bool = False,
     if removed or done["held"] or done["unstamped"]:
         parts = [f"{label} {', '.join(done[key])}" for key, label in
                  (("retired", "dropped retired"), ("idle", f"dropped unused {TARGET_IDLE_DAYS}d"),
-                  ("over_cap", "dropped over the cap"), ("held", "kept, in use"),
-                  ("unstamped", "no stamp, age unknown, so not idle"
-                   + (" (stamped now)" if remove else ""))) if done[key]]
-        log(f"targets: {'' if remove else 'report only, would have '}{'; '.join(parts)}; "
+                  ("over_cap", "dropped over the cap"), ("held", "kept, in use")) if done[key]]
+        acted = f"{'' if remove else 'report only, would have '}{'; '.join(parts)}; " if parts \
+            else ("" if remove else "report only; ")
+        unknown = (f"no stamp, age unknown, so not idle: {', '.join(done['unstamped'])}"
+                   f"{' (stamped now)' if remove else ''}; " if done["unstamped"] else "")
+        log(f"targets: {acted}{unknown}"
             f"{'now' if remove else 'would leave'} {done['total_gb']} G of a {done['cap_gb']} G cap")
     return done
 

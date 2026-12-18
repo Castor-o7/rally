@@ -942,8 +942,8 @@ class PruneTargetsTests(unittest.TestCase):
         self.assertEqual(done["idle"], [])
         self.assertEqual(done["unstamped"], ["marshal/conformance", "rally/check"])
         self.assertFalse((conformance / ci_local.USED_STAMP).exists(), "a report writes nothing")
-        self.assertIn("no stamp, age unknown, so not idle marshal/conformance, rally/check",
-                      self.logged[-1])
+        self.assertIn("targets: report only; no stamp, age unknown, so not idle: "
+                      "marshal/conformance, rally/check; would leave", self.logged[-1])
         self.assertNotIn("stamped now", self.logged[-1])
         done = ci_local.prune_targets(self.root, self.REPOS, remove=True, now=self.now)
         self.assertEqual(done["idle"], [])
