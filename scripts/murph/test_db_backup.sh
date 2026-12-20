@@ -101,9 +101,9 @@ ok "a tampered dump fails the check and keeps the last success"
 # Its scratch: its own folder restore-check under TMPDIR, else under ~/.cache, made 0700 and left
 # empty; a TMPDIR it's given keeps its mode; an unsafe existing room is refused; and it refuses,
 # before restoring, when the room has too little space.
-(unset TMPDIR; HOME="$t/home" check >/dev/null 2>"$t/err") || fail "the check passes with its default room: $(cat "$t/err")"
-[ "$(stat -c %a "$t/home/.cache/restore-check")" = 700 ] || fail "the default room is ~/.cache/restore-check, 0700"
-[ -z "$(ls -A "$t/home/.cache/restore-check")" ] || fail "the trap empties the room: $(ls -A "$t/home/.cache/restore-check")"
+(unset TMPDIR; HOME="$t/h" check >/dev/null 2>"$t/err") || fail "the check passes with its default room: $(cat "$t/err")"
+[ "$(stat -c %a "$t/h/.cache/restore-check")" = 700 ] || fail "the default room is ~/.cache/restore-check, 0700"
+[ -z "$(ls -A "$t/h/.cache/restore-check")" ] || fail "the trap empties the room: $(ls -A "$t/h/.cache/restore-check")"
 mkdir -m 755 "$t/shared"
 TMPDIR="$t/shared" check >/dev/null 2>"$t/err" || fail "the check passes in a 0755 TMPDIR: $(cat "$t/err")"
 [ "$(stat -c %a "$t/shared")" = 755 ] || fail "the TMPDIR it was given keeps its mode, $(stat -c %a "$t/shared")"
@@ -128,6 +128,15 @@ grep -q 'not enough room' <<< "$(status 's["failed"]')" || fail "the status says
 check >/dev/null || fail "the check passes again"
 ok "too little room is refused before restoring"
 
+# A room too deep for Postgres's socket is refused plainly, not left to pg_ctl's "could not start".
+deep="$t/$(printf 'd%.0s' $(seq 1 90))"
+mkdir "$deep"
+if TMPDIR="$deep" check >/dev/null 2>"$t/err"; then fail "a room too deep for the socket is refused"; fi
+grep -q "its room $deep/restore-check is too deep for Postgres's socket (.* bytes of a Unix socket's 107); set TMPDIR to a shorter path" "$t/err" ||
+	fail "it says so plainly: $(cat "$t/err")"
+grep -q 'too deep' <<< "$(status 's["failed"]')" || fail "the status says why"
+ok "a room too deep for Postgres's socket is refused with a plain message"
+
 # Marshal's database: the daemon is started on the restore, isolated, and its roster read once.
 # Stand-ins here; with MARSHAL_TEST_BIN_DIR, the real binaries below.
 mkdir -p "$t/fake"
@@ -151,11 +160,11 @@ marshal_check() {
 }
 marshal_check >/dev/null || fail "the check passes with Marshal's daemon"
 [ "$(status 's["marshal"]["roster_sessions"]')" = 2 ] || fail "the status has the roster's sessions"
-grep -q '^MYKO_POSTGRES_URL=host=.*/sock dbname=beta user=checker$' "$t/fake/daemon.env" || fail "the daemon reads the restore"
+grep -q '^MYKO_POSTGRES_URL=host=.*/rc\.[^/]*/s dbname=beta user=checker$' "$t/fake/daemon.env" || fail "the daemon reads the restore"
 grep -q '^MARSHAL_BIND=127.0.0.1:[0-9]*$' "$t/fake/daemon.env" && grep -q '^MARSHAL_HOOK_BIND=127.0.0.1:[0-9]*$' "$t/fake/daemon.env" ||
 	fail "the daemon listens on loopback only"
 ! grep -q "^MARSHAL_BIND=127.0.0.1:6155$\|^MARSHAL_HOOK_BIND=127.0.0.1:6156$" "$t/fake/daemon.env" || fail "never the live ports"
-grep -q "^HOME=$t/tmp/restore-check/restore-check\.[^/]*/marshal/home$" "$t/fake/daemon.env" && grep -q "^MARSHAL_STATE_DIR=$t/tmp/restore-check/restore-check\.[^/]*/marshal/state$" "$t/fake/daemon.env" ||
+grep -q "^HOME=$t/tmp/restore-check/rc\.[^/]*/marshal/home$" "$t/fake/daemon.env" && grep -q "^MARSHAL_STATE_DIR=$t/tmp/restore-check/rc\.[^/]*/marshal/state$" "$t/fake/daemon.env" ||
 	fail "the daemon has its own home and state"
 pgrep -f "$t/fake/marshal-daemon" >/dev/null && fail "the daemon is stopped afterwards"
 touch "$t/fake/fails"

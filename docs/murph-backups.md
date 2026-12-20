@@ -39,7 +39,9 @@ the restore against what the dump held (RAL-257):
 Its scratch goes in its own folder, `restore-check`, under `TMPDIR`, else under `~/.cache`. That's a disk
 path, since `/tmp` on Murph is a 16 G RAM-backed tmpfs that other work fills (93% on 12-20). It makes that
 folder 0700 when absent and empties it when done. It never changes the mode of a folder it didn't make, and
-it refuses an existing one that isn't a plain folder of this user's or that group or others can write. Before
+it refuses an existing one that isn't a plain folder of this user's or that group or others can write. It also
+refuses a room so deep that Postgres's socket inside it would pass a Unix socket's 107 bytes (the room's path
+plus 26). Before
 restoring, it refuses with a plain message when there's too little room there: 64 MiB plus `ROOM_FACTOR`
 (40) times the dumps' size. A restore measured on 12-20 grew the cluster by 25 times its dumps' size.
 

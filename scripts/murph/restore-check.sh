@@ -154,10 +154,14 @@ need=$((64 * 1024 * 1024 + ROOM_FACTOR * dumps))
 free=$(df -P -B1 "$ROOM" | awk 'NR == 2 {print $4}')
 [ "$free" -ge "$need" ] ||
 	die "not enough room in $ROOM to restore $run: $((free / 1048576)) MB free, a restore of $((dumps / 1048576)) MB of dumps needs about $((need / 1048576)) MB; set TMPDIR to a disk path with room"
+# Postgres's socket, ROOM/rc.XXXXXX/s/.s.PGSQL.5432, must fit a Unix socket's 107 bytes.
+socket_len=$((${#ROOM} + 26))
+[ "$socket_len" -le 107 ] ||
+	die "its room $ROOM is too deep for Postgres's socket ($socket_len bytes of a Unix socket's 107); set TMPDIR to a shorter path"
 
 stage="starting a scratch Postgres"
-scratch=$(mktemp -d "$ROOM/restore-check.XXXXXX")
-sock="$scratch/sock"
+scratch=$(mktemp -d "$ROOM/rc.XXXXXX")
+sock="$scratch/s"
 mkdir "$sock"
 initdb -D "$scratch/data" -U checker -A trust >/dev/null
 pg_ctl -D "$scratch/data" -l "$scratch/log" -w \
