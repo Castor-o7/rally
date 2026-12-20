@@ -13,19 +13,38 @@ Rally dump was a month old.
 | `restore-check.timer` → `restore-check.service` | Sundays 04:17 | `scripts/murph/restore-check.sh` |
 
 **db-backup** writes one directory per run, `~/.local/state/db-backups/<UTC stamp>/`, holding
-`rally.dump` and `marshal_060.dump` (`pg_dump -Fc`), `SHA256SUMS` and `meta.json`. A run is
-renamed into place only after every dump is written and reads back with `pg_restore --list`, so a
-half-written run never looks finished. It keeps 14 days, but never fewer than the newest 3. It also
+`rally.dump` and `marshal_060.dump` (`pg_dump -Fc`), `meta.json` and `SHA256SUMS` (over the dumps
+and `meta.json`). A run is renamed into place only after every dump is written and read back, so
+a half-written run never looks finished. Reading a dump back counts each table's rows in it and,
+for Rally's ledger, finds its last record's number and hash; `meta.json` keeps both, as what the
+dump held (RAL-257). It keeps 14 days, but never fewer than the newest 3. It also
 pulls Rally's own chain-checked backup (`rally backup --to ~/.local/state/rally-backup`, RAL-15),
 which `rally replay-check --from` reads before a deploy (RAL-218). Last, it writes
 `~/.local/state/db-backups/status.json` with the run and the `SEQ:HASH` Rally's backup reached.
 
 **restore-check** checks the newest run's sums, restores every dump into a throwaway Postgres
-(`initdb` in a private temp dir, its own socket, no TCP, never the live cluster), checks that every
-dumped table came back, counts its rows, and writes `restore-status.json`.
+(`initdb` in a private temp dir, its own socket, no TCP, never the live cluster), and then proves
+the restore against what the dump held (RAL-257):
 
-Either one exits non-zero on any failure and leaves the last good status in place, so a stale
-status is the alarm: the lamplighter's health report reads its age.
+- **Counts:** every dumped table came back, with the row count `meta.json` recorded from the dump,
+  and none is empty.
+- **Rally's ledger:** the installed `rally` checks the restored database read-only (`rally --db …
+  check --expect SEQ:HASH`): every record chains and replays under this build, up to the record and
+  hash the dump held. Rally's own backup (`~/.local/state/rally-backup`, pulled through the service
+  the same night) must hold the same hash for that record: two copies, made different ways, agree.
+- **Marshal's data:** the installed `marshal-daemon` starts on the restored `marshal_060`, plain,
+  on free loopback ports with its own home, config and state (so no hook or client on Murph reaches
+  it), and `marshal-shim roster` reads its roster once; the daemon must still be up after.
+
+It writes `restore-status.json` either way: `"ok":true` with what was proven (the counts, the
+record and hash the ledger replayed to and with which `rally`, the second copy's agreement, the
+roster's session count and which daemon), or `"ok":false` with `failed` (what failed), what was
+proven before it, and `last_ok`, the last success.
+
+db-backup exits non-zero on any failure and leaves the last good `status.json` in place, so its
+alarm is a stale status. Nothing reads either file yet but a deploy's prepare step; the
+lamplighter's health report is to (YGG-83). A run made before RAL-257 has no counts in its
+`meta.json` and fails the restore check rather than passing unproven.
 
 ## Install (Josh), from a merged main, never a working tree
 
@@ -50,5 +69,8 @@ current state before overwriting it.
 ## Tests
 
 `scripts/murph/test_db_backup.sh` runs both scripts against a scratch Postgres of its own: a good
-run, a restore, a tampered dump, a missing database, pruning, and two runs in one second. CI runs it
-in the `check` job, on GitHub and on Murph.
+run, a restore, a count that differs from the dump's, an empty table, a run from before RAL-257, a
+tampered dump, Marshal's daemon (stand-ins, and the real binaries with `MARSHAL_TEST_BIN_DIR`), a
+real ledger replayed with `RALLY_TEST_BIN` and compared with a second copy that agrees, differs or
+stops short, a missing database, pruning, and two runs in one second. CI runs it in the `check`
+job, on GitHub and on Murph, with the rally it built as `RALLY_TEST_BIN`.

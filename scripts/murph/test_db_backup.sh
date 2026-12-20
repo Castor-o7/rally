@@ -1,8 +1,12 @@
 #!/usr/bin/env bash
-# Tests for db-backup.sh and restore-check.sh (RAL-217), on a scratch Postgres of their own:
-# never the live cluster. Skips (exit 0) when Postgres's tools aren't installed.
+# Tests for db-backup.sh and restore-check.sh (RAL-217, RAL-257), on a scratch Postgres of their
+# own: never the live cluster. Skips (exit 0) when Postgres's tools aren't installed.
 #
-#   scripts/murph/test_db_backup.sh
+#   [RALLY_TEST_BIN=target/debug/rally] [MARSHAL_TEST_BIN_DIR=DIR] scripts/murph/test_db_backup.sh
+#
+# RALLY_TEST_BIN, a built rally, makes the ledger cases run (CI sets it); without it they're
+# skipped and say so. MARSHAL_TEST_BIN_DIR, a directory holding a built marshal-daemon and
+# marshal-shim, adds a case with the real daemon; the Marshal cases otherwise use stand-ins.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 for tool in initdb pg_ctl pg_dump pg_restore psql createdb; do
@@ -25,6 +29,15 @@ pass=0
 ok() { pass=$((pass + 1)); echo "ok $pass - $1"; }
 fail() { echo "not ok - $1" >&2; exit 1; }
 run_backup() { PGHOST="$src" PGUSER=tester DBS="alpha beta" DEST="$t/dest" RALLY_BACKUP_CONFIG= "$here/db-backup.sh" >/dev/null; }
+# The restore check with no ledger to replay and no Marshal database, unless a case says so.
+check() { DEST="$t/dest" RALLY_BACKUP_DIR= MARSHAL_DB=none "$here/restore-check.sh" "$@"; }
+status() { python3 -c 'import json,sys; v=json.load(open(sys.argv[1])); print(eval(sys.argv[2], {}, {"s": v}))' "$t/dest/restore-status.json" "$1"; }
+# Rewrites a run's meta.json with python expression EDIT on `m`, and its sums to match, as a dump
+# that held something else would have been written.
+edit_meta() {
+	python3 -c 'import json,sys; m=json.load(open(sys.argv[1])); exec(sys.argv[2]); json.dump(m, open(sys.argv[1], "w"))' "$1/meta.json" "$2"
+	(cd "$1" && sha256sum -- *.dump meta.json > SHA256SUMS)
+}
 
 # A run writes both dumps, sums and meta, then status.json; no partial dir is left.
 run_backup || fail "backup runs"
@@ -32,21 +45,151 @@ run=$(ls "$t/dest" | grep '^20.*Z$')
 [ -f "$t/dest/$run/alpha.dump" ] && [ -f "$t/dest/$run/beta.dump" ] || fail "both dumps written"
 (cd "$t/dest/$run" && sha256sum --quiet -c SHA256SUMS) || fail "sums match"
 grep -q "\"last_ok\":\"$run\"" "$t/dest/status.json" || fail "status names the run"
+grep -q ' meta.json$' "$t/dest/$run/SHA256SUMS" || fail "the sums cover meta.json"
+python3 -c 'import json,sys; m=json.load(open(sys.argv[1]))["dbs"]; assert m["alpha"]["rows"] == {"events": 42} and "ledger" not in m["alpha"], m' \
+	"$t/dest/$run/meta.json" || fail "meta.json has the rows the dump holds, read from the dump"
 [ -z "$(find "$t/dest" -name '.*.partial')" ] || fail "no partial dir left"
 ok "a run writes dumps, sums, meta and status"
 
-# The restore check restores into its own scratch cluster and counts every table.
-DEST="$t/dest" "$here/restore-check.sh" >/dev/null || fail "restore check passes"
-grep -q '"alpha.events":42' "$t/dest/restore-status.json" || fail "alpha restored with 42 rows"
-grep -q '"beta.events":42' "$t/dest/restore-status.json" || fail "beta restored with 42 rows"
-ok "the newest run restores with every row"
+# The restore check restores into its own scratch cluster and counts every table, each matching
+# what the dump held.
+check >/dev/null || fail "restore check passes"
+[ "$(status 's["ok"]')" = True ] || fail "the status says ok"
+[ "$(status 's["rows"]')" = "{'alpha.events': 42, 'beta.events': 42}" ] || fail "both restored with 42 rows"
+[ "$(status 's["rows_match_the_dump"]')" = True ] || fail "the status says the counts match the dump"
+ok "the newest run restores with every row the dump held"
+
+# A restore that comes back with other counts than the dump held fails, as does an empty table.
+cp -a "$t/dest/$run" "$t/run-good"
+edit_meta "$t/dest/$run" 'm["dbs"]["alpha"]["rows"]["events"] = 43'
+if check >/dev/null 2>"$t/err"; then fail "a count that differs from the dump's is refused"; fi
+grep -q 'alpha.events: 42 rows restored, but the dump held 43' "$t/err" || fail "it says which count: $(cat "$t/err")"
+[ "$(status 's["ok"]')" = False ] || fail "a failed check writes ok false"
+[ "$(status 's["last_ok"]["run"]')" = "$run" ] || fail "a failed check keeps the last success"
+grep -q 'dump held 43' <<< "$(status 's["failed"]')" || fail "a failed check says what failed"
+rm -rf "$t/dest/$run" && cp -a "$t/run-good" "$t/dest/$run"
+ok "a count that differs from the dump's fails, and the status keeps the last success"
+
+psql -q -h "$src" -U tester -d alpha -c "create table empty (x int)"
+sleep 1.1  # a run's name is its second
+run_backup || fail "a run with an empty table backs up"
+if check >/dev/null 2>"$t/err"; then fail "an empty table is refused"; fi
+grep -q 'alpha.empty: restored empty' "$t/err" || fail "it names the empty table: $(cat "$t/err")"
+psql -q -h "$src" -U tester -d alpha -c "drop table empty"
+rm -rf "$t/dest/$(ls "$t/dest" | grep '^20.*Z$' | sort | tail -1)"
+ok "a table that comes back empty fails the check"
+
+# A run from before RAL-257, whose sums don't cover meta.json, has no counts to trust.
+(cd "$t/dest/$run" && sha256sum -- *.dump > SHA256SUMS)
+if check >/dev/null 2>"$t/err"; then fail "a run without counted meta is refused"; fi
+grep -q 'before RAL-257' "$t/err" || fail "it says the run is too old: $(cat "$t/err")"
+rm -rf "$t/dest/$run" && cp -a "$t/run-good" "$t/dest/$run"
+ok "a run from before RAL-257 fails the check rather than passing unproven"
 
 # A dump that no longer matches its sum fails the restore check.
-cp "$t/dest/restore-status.json" "$t/before.json"
+check >/dev/null || fail "the good run passes again"
 printf 'x' >> "$t/dest/$run/alpha.dump"
-if DEST="$t/dest" "$here/restore-check.sh" >/dev/null 2>&1; then fail "a tampered dump is refused"; fi
-cmp -s "$t/before.json" "$t/dest/restore-status.json" || fail "a failed check leaves the old status"
-ok "a tampered dump fails the check and keeps the last good status"
+if check >/dev/null 2>&1; then fail "a tampered dump is refused"; fi
+[ "$(status 's["ok"]')" = False ] || fail "a tampered dump writes ok false"
+[ "$(status 's["last_ok"]["ok"]')" = True ] || fail "and keeps the last success"
+rm -rf "$t/dest/$run" && cp -a "$t/run-good" "$t/dest/$run"
+ok "a tampered dump fails the check and keeps the last success"
+
+# Marshal's database: the daemon is started on the restore, isolated, and its roster read once.
+# Stand-ins here; with MARSHAL_TEST_BIN_DIR, the real binaries below.
+mkdir -p "$t/fake"
+cat > "$t/fake/marshal-daemon" <<'EOF'
+#!/usr/bin/env bash
+# The check starts it with a cleared environment, so it keeps what it saw beside itself.
+here=$(dirname "$0")
+env > "$here/daemon.env"
+[ ! -e "$here/fails" ] || { echo "fake daemon: refusing" >&2; exit 3; }
+exec sleep 300
+EOF
+cat > "$t/fake/marshal-shim" <<'EOF'
+#!/usr/bin/env bash
+sleep 0.5
+[ "$1" = roster ] && echo '{"sessions":[{"session_id":"a"},{"session_id":"b"}],"refused_last_hour":[]}'
+EOF
+chmod +x "$t/fake/marshal-daemon" "$t/fake/marshal-shim"
+marshal_check() {
+	DEST="$t/dest" RALLY_BACKUP_DIR= MARSHAL_DB=beta MARSHAL_DAEMON="$t/fake/marshal-daemon" \
+		MARSHAL_SHIM="$t/fake/marshal-shim" MARSHAL_WAIT_SECS=10 "$here/restore-check.sh" "$@"
+}
+marshal_check >/dev/null || fail "the check passes with Marshal's daemon"
+[ "$(status 's["marshal"]["roster_sessions"]')" = 2 ] || fail "the status has the roster's sessions"
+grep -q '^MYKO_POSTGRES_URL=host=.*/sock dbname=beta user=checker$' "$t/fake/daemon.env" || fail "the daemon reads the restore"
+grep -q '^MARSHAL_BIND=127.0.0.1:[0-9]*$' "$t/fake/daemon.env" && grep -q '^MARSHAL_HOOK_BIND=127.0.0.1:[0-9]*$' "$t/fake/daemon.env" ||
+	fail "the daemon listens on loopback only"
+! grep -q "^MARSHAL_BIND=127.0.0.1:6155$\|^MARSHAL_HOOK_BIND=127.0.0.1:6156$" "$t/fake/daemon.env" || fail "never the live ports"
+grep -q "^HOME=$t\|^HOME=${TMPDIR:-/tmp}/restore-check" "$t/fake/daemon.env" && grep -q '^MARSHAL_STATE_DIR=.*restore-check.*/marshal/state$' "$t/fake/daemon.env" ||
+	fail "the daemon has its own home and state"
+pgrep -f "$t/fake/marshal-daemon" >/dev/null && fail "the daemon is stopped afterwards"
+touch "$t/fake/fails"
+if marshal_check >/dev/null 2>"$t/err"; then fail "a daemon that exits fails the check"; fi
+rm "$t/fake/fails"
+grep -q 'marshal-daemon exited on the restored beta' "$t/err" || fail "it says the daemon exited: $(cat "$t/err")"
+[ "$(status 's["ok"]')" = False ] || fail "a daemon that exits writes ok false"
+ok "Marshal's daemon starts on the restore, isolated on loopback, and its roster is read"
+
+if [ -n "${MARSHAL_TEST_BIN_DIR:-}" ]; then
+	# The real daemon on the restored beta: myko makes its own table there, and the roster is empty.
+	DEST="$t/dest" RALLY_BACKUP_DIR= MARSHAL_DB=beta MARSHAL_DAEMON="$MARSHAL_TEST_BIN_DIR/marshal-daemon" \
+		MARSHAL_SHIM="$MARSHAL_TEST_BIN_DIR/marshal-shim" "$here/restore-check.sh" >/dev/null 2>"$t/err" ||
+		fail "the real marshal-daemon starts on the restore: $(cat "$t/err")"
+	[ "$(status 's["marshal"]["daemon_started"]')" = True ] || fail "the status says the real daemon started"
+	ok "the real marshal-daemon starts on the restore and its roster is read"
+else
+	echo "skip: the real marshal-daemon (set MARSHAL_TEST_BIN_DIR)"
+fi
+
+# Rally's ledger: the real rally replays the restored ledger to the head the dump held, and Rally's
+# own backup must agree where it has that record.
+if [ -n "${RALLY_TEST_BIN:-}" ]; then
+	[ -x "$RALLY_TEST_BIN" ] || fail "RALLY_TEST_BIN=$RALLY_TEST_BIN isn't a binary"
+	createdb -h "$src" -U tester ledger
+	for story in RAL-1 RAL-2 RAL-3; do
+		env -u RALLY_CONFIG -u RALLY_NAME -u RALLY_CREDENTIAL HOME="$t/home" "$RALLY_TEST_BIN" --db "host=$src user=tester dbname=ledger" \
+			--head-file "$t/ledger.head" --credential a1 --as x ready "$story" >/dev/null || fail "rally writes $story"
+	done
+	sleep 1.1
+	PGHOST="$src" PGUSER=tester DBS="ledger" DEST="$t/dest" RALLY_BACKUP_CONFIG= "$here/db-backup.sh" >/dev/null || fail "the ledger backs up"
+	lrun=$(ls "$t/dest" | grep '^20.*Z$' | sort | tail -1)
+	head=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])))' "$t/ledger.head")
+	python3 -c '
+import json, sys
+m = json.load(open(sys.argv[1]))["dbs"]["ledger"]["ledger"]
+h = json.load(open(sys.argv[2]))
+assert m == {"records": 3, "seq": 3, "hash": h["hash"]}, (m, h)' "$t/dest/$lrun/meta.json" "$t/ledger.head" ||
+		fail "meta.json has the ledger's last record and hash, as rally's head file says ($head)"
+	rcheck() { DEST="$t/dest" RALLY="$RALLY_TEST_BIN" MARSHAL_DB=none "$here/restore-check.sh" "$@"; }
+	RALLY_BACKUP_DIR= rcheck >/dev/null 2>"$t/err" || fail "the restored ledger replays: $(cat "$t/err")"
+	[ "$(status 's["rally"]["replayed_to"]["seq"]')" = 3 ] || fail "the status says it replayed to record 3"
+	ok "the real rally replays the restored ledger to the record and hash the dump held"
+
+	# Rally's own backup, as `rally backup` writes it: the same hash passes, another or a short one fails.
+	mkdir -p "$t/rb"
+	hash=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["hash"])' "$t/ledger.head")
+	for seq in 1 2 3; do printf '{"seq":%s,"hash":"%s","record":"x"}\n' "$seq" "$([ $seq = 3 ] && echo "$hash" || printf '%064d' "$seq")"; done > "$t/rb/records.jsonl"
+	RALLY_BACKUP_DIR="$t/rb" rcheck >/dev/null 2>"$t/err" || fail "a second copy with the same hash passes: $(cat "$t/err")"
+	grep -q 'same hash' <<< "$(status 's["rally"]["second_copy"]')" || fail "the status says the copies agree"
+	sed -i '3s/"hash":"[0-9a-f]*"/"hash":"'"$(printf 'f%.0s' $(seq 64))"'"/' "$t/rb/records.jsonl"
+	if RALLY_BACKUP_DIR="$t/rb" rcheck >/dev/null 2>"$t/err"; then fail "a second copy with another hash is refused"; fi
+	grep -q "record 3's hash is $hash in the dump, but Rally's own backup" "$t/err" || fail "it says the copies differ: $(cat "$t/err")"
+	head -2 "$t/rb/records.jsonl" > "$t/rb/short" && mv "$t/rb/short" "$t/rb/records.jsonl"
+	if RALLY_BACKUP_DIR="$t/rb" rcheck >/dev/null 2>"$t/err"; then fail "a second copy that stops short is refused"; fi
+	grep -q 'stops at record 2' "$t/err" || fail "it says where the second copy stops: $(cat "$t/err")"
+	ok "Rally's own backup must hold the same hash for the dump's last record"
+
+	# A dump whose recorded head isn't where the restored ledger ends: rally check refuses it.
+	edit_meta "$t/dest/$lrun" 'm["dbs"]["ledger"]["ledger"]["hash"] = "0" * 64'
+	if RALLY_BACKUP_DIR= rcheck >/dev/null 2>"$t/err"; then fail "a ledger that doesn't reach the dump's hash is refused"; fi
+	grep -q 'rally check failed on the restored ledger' "$t/err" || fail "rally check refuses it: $(cat "$t/err")"
+	rm -rf "${t:?}/dest/$lrun"
+	ok "a restored ledger that doesn't reach the dump's head fails the check"
+else
+	echo "skip: the ledger cases (set RALLY_TEST_BIN to a built rally; CI does)"
+fi
 
 # A database that can't be dumped fails the run and keeps the last good status.
 cp "$t/dest/status.json" "$t/status-before.json"

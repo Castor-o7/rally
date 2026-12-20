@@ -1,36 +1,134 @@
 #!/usr/bin/env bash
-# restore-check (RAL-217): prove the newest db-backup restores. See docs/murph-backups.md.
+# restore-check (RAL-217, RAL-257): prove the newest db-backup restores, and that what comes
+# back is what the dump held. See docs/murph-backups.md.
 #
 #   restore-check.sh
 #
-# It checks the newest run's SHA256SUMS, then restores every dump into a throwaway
-# Postgres (initdb in a private temp dir, its own socket, no TCP), never the live
-# cluster. Every table that was dumped must come back, with a row count. It writes
-# DEST/restore-status.json (when, which run, the counts) and removes the scratch
-# cluster either way. It exits non-zero on any failure.
+# It checks the newest run's SHA256SUMS (the dumps and meta.json), then restores every dump into
+# a throwaway Postgres (initdb in a private temp dir, its own socket, no TCP), never the live
+# cluster. Then, against the restore:
+#   - every table that was dumped is back, with the row count db-backup read from the dump
+#     (meta.json), and none is empty;
+#   - Rally's ledger: the installed `rally` checks the restored database read-only (`check
+#     --expect`): every record chains and replays under this build, up to the record and hash the
+#     dump held. When Rally's own backup (RALLY_BACKUP_DIR, pulled through the service the same
+#     night) has that record, its hash must be the same: two copies made different ways agree;
+#   - Marshal's data: the installed `marshal-daemon` starts on the restored database, on free
+#     loopback ports with its own state, config and home, and `marshal-shim roster` reads its
+#     roster once.
+# It writes DEST/restore-status.json either way: `"ok":true` with what was proven, or
+# `"ok":false` with what failed and the last success under `last_ok`. It removes the scratch
+# cluster and stops the daemon it started either way, and exits non-zero on any failure.
 #
-# Settings (environment): DEST.
+# Settings (environment): DEST, RALLY, RALLY_BACKUP_DIR (empty: no second copy to compare),
+# MARSHAL_DB, MARSHAL_DAEMON, MARSHAL_SHIM, MARSHAL_WAIT_SECS.
 set -euo pipefail
 umask 077
 
 DEST=${DEST:-$HOME/.local/state/db-backups}
-run=$(find "$DEST" -mindepth 1 -maxdepth 1 -type d -name '20*Z' -printf '%f\n' | sort -r | head -1)
-if [ -z "$run" ]; then
-	echo "restore-check: no backup in $DEST" >&2
-	exit 1
-fi
-dir="$DEST/$run"
-(cd "$dir" && sha256sum --quiet -c SHA256SUMS)
+RALLY=${RALLY:-$HOME/.local/bin/rally}
+RALLY_BACKUP_DIR=${RALLY_BACKUP_DIR-$HOME/.local/state/rally-backup}
+MARSHAL_DB=${MARSHAL_DB:-marshal_060}
+MARSHAL_DAEMON=${MARSHAL_DAEMON:-$HOME/.cargo/bin/marshal-daemon}
+MARSHAL_SHIM=${MARSHAL_SHIM:-$HOME/.cargo/bin/marshal-shim}
+MARSHAL_WAIT_SECS=${MARSHAL_WAIT_SECS:-120}
 
+run=""
+stage="finding the newest run"
+reason=""
+scratch=""
+daemon_pid=""
+proven=$(mktemp "${TMPDIR:-/tmp}/restore-check-proven.XXXXXX")
+
+die() {
+	reason="$*"
+	echo "restore-check: $reason" >&2
+	exit 1
+}
+
+# One proven fact: a name and a JSON value.
+prove() { printf '%s\t%s\n' "$1" "$2" >> "$proven"; }
+
+# A JSON string of its argument.
+quote() { python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$1"; }
+
+# The status, written atomically, on success and on failure alike.
+write_status() {
+	STATUS_OK=$1 STATUS_RUN=$run STATUS_REASON=${reason:-"$stage failed"} STATUS_PROVEN=$proven \
+		STATUS_FILE="$DEST/restore-status.json" python3 -c '
+import json, os, time
+path, ok = os.environ["STATUS_FILE"], os.environ["STATUS_OK"] == "1"
+status = {"ok": ok, "run": os.environ["STATUS_RUN"] or None, "checked_at_ms": int(time.time() * 1000)}
+proven = {}
+with open(os.environ["STATUS_PROVEN"]) as lines:
+    for line in lines:
+        if line.strip():
+            key, value = line.rstrip("\n").split("\t", 1)
+            proven[key] = json.loads(value)
+if ok:
+    status.update(proven)
+else:
+    status["failed"] = os.environ["STATUS_REASON"]
+    status["proven_before_it"] = proven
+    try:
+        with open(path) as f:
+            before = json.load(f)
+        # The last success: the old status if it was one (one from before RAL-257 has no "ok"),
+        # else the success it kept.
+        status["last_ok"] = before if before.get("ok", True) else before.get("last_ok")
+    except (OSError, ValueError):
+        status["last_ok"] = None
+tmp = path + ".tmp"
+with open(tmp, "w") as f:
+    json.dump(status, f, separators=(",", ":"))
+    f.write("\n")
+os.replace(tmp, path)
+'
+}
+
+finish() {
+	local code=$?
+	trap - EXIT
+	if [ -n "$daemon_pid" ]; then
+		kill "$daemon_pid" 2>/dev/null || true
+		wait "$daemon_pid" 2>/dev/null || true
+	fi
+	if [ -n "$scratch" ]; then
+		pg_ctl -D "$scratch/data" -m immediate -w stop >/dev/null 2>&1 || true
+		rm -rf "$scratch"
+	fi
+	if [ -d "$DEST" ]; then
+		if [ "$code" = 0 ]; then write_status 1; else write_status 0 || true; fi
+	fi
+	rm -f "$proven"
+	exit "$code"
+}
+trap finish EXIT
+
+[ -d "$DEST" ] || die "no backup directory $DEST"
+run=$(find "$DEST" -mindepth 1 -maxdepth 1 -type d -name '20*Z' -printf '%f\n' | sort -r | head -1)
+[ -n "$run" ] || die "no backup in $DEST"
+dir="$DEST/$run"
+
+stage="checking the sums"
+(cd "$dir" && sha256sum --quiet -c SHA256SUMS) || die "$run: the files don't match SHA256SUMS"
+grep -q ' meta.json$' "$dir/SHA256SUMS" ||
+	die "$run: its sums don't cover meta.json (a run from before RAL-257), so there are no counts to trust"
+
+# What the dump held, as db-backup read it back from the dump (RAL-257): a JSON value, or nothing.
+held() {
+	python3 -c '
+import json, sys
+v = json.load(open(sys.argv[1]))["dbs"][sys.argv[2]].get(sys.argv[3])
+print("" if v is None else json.dumps(v))' "$dir/meta.json" "$1" "$2"
+}
+# A field of a JSON object.
+get() { python3 -c 'import json,sys; v=json.loads(sys.argv[1]).get(sys.argv[2], ""); print(v)' "$1" "$2"; }
+
+stage="starting a scratch Postgres"
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/restore-check.XXXXXX")
 sock="$scratch/sock"
 mkdir "$sock"
-cleanup() {
-	pg_ctl -D "$scratch/data" -m immediate -w stop >/dev/null 2>&1 || true
-	rm -rf "$scratch"
-}
-trap cleanup EXIT
-
 initdb -D "$scratch/data" -U checker -A trust >/dev/null
 pg_ctl -D "$scratch/data" -l "$scratch/log" -w \
 	-o "-c listen_addresses= -c unix_socket_directories=$sock -c fsync=off" start >/dev/null
@@ -39,23 +137,112 @@ counts="{"
 first=1
 for dump in "$dir"/*.dump; do
 	db=$(basename "$dump" .dump)
+	stage="restoring $db"
 	createdb -h "$sock" -U checker "$db"
-	pg_restore -h "$sock" -U checker -d "$db" --no-owner --no-acl --exit-on-error "$dump"
+	pg_restore -h "$sock" -U checker -d "$db" --no-owner --no-acl --exit-on-error "$dump" ||
+		die "$db: pg_restore failed"
 	want=$(pg_restore --list "$dump" | grep ' TABLE DATA ' | awk '{print $(NF-1)}' | sort)
 	got=$(psql -h "$sock" -U checker -d "$db" -Atc "select relname from pg_stat_user_tables" | sort)
-	if [ "$want" != "$got" ]; then
-		echo "restore-check: $db restored tables differ: want [$want] got [$got]" >&2
-		exit 1
-	fi
+	[ "$want" = "$got" ] || die "$db restored tables differ: want [$want] got [$got]"
+
+	stage="counting $db"
+	rows=$(held "$db" rows)
+	[ -n "$rows" ] || die "$db: meta.json has no row counts for it"
 	for t in $got; do
 		n=$(psql -h "$sock" -U checker -d "$db" -Atc "select count(*) from \"$t\"")
+		expected=$(get "$rows" "$t")
+		[ -n "$expected" ] || die "$db.$t: the dump's counts don't name it"
+		[ "$n" = "$expected" ] || die "$db.$t: $n rows restored, but the dump held $expected"
+		[ "$n" -gt 0 ] || die "$db.$t: restored empty"
 		[ $first = 1 ] || counts="$counts,"
 		first=0
 		counts="$counts\"$db.$t\":$n"
 	done
+
+	ledger=$(held "$db" ledger)
+	if [ -n "$ledger" ]; then
+		stage="checking Rally's ledger in $db"
+		seq=$(get "$ledger" seq)
+		hash=$(get "$ledger" hash)
+		[ -x "$RALLY" ] || die "no rally binary at $RALLY to check the ledger with"
+		printf '{"seq":%s,"hash":"%s"}\n' "$seq" "$hash" > "$scratch/$db.head"
+		# Read-only: with --db, `check` opens the store without the writer and replays in memory.
+		"$RALLY" --db "host=$sock user=checker dbname=$db" --head-file "$scratch/$db.head" \
+			check --expect "$seq:$hash" > "$scratch/$db.check" 2>&1 ||
+			die "$db: rally check failed on the restored ledger: $(tail -c 600 "$scratch/$db.check" | tr '\n' ' ')"
+		python3 -c '
+import json, sys
+text = open(sys.argv[1]).read()
+v = json.loads(text[text.index("{"):])
+sys.exit(0 if v.get("ok") is True and v["head"] == {"seq": int(sys.argv[2]), "hash": sys.argv[3]} else 1)' \
+			"$scratch/$db.check" "$seq" "$hash" ||
+			die "$db: rally check didn't say ok at $seq:$hash: $(tail -c 600 "$scratch/$db.check" | tr '\n' ' ')"
+		second=$(quote "not compared: RALLY_BACKUP_DIR is empty")
+		if [ -n "$RALLY_BACKUP_DIR" ]; then
+			# The second copy: Rally's own backup, pulled through the service, holds the same hash.
+			stage="comparing $db with Rally's own backup"
+			found=$(python3 -c '
+import json, sys
+seq, last = int(sys.argv[2]), 0
+with open(sys.argv[1] + "/records.jsonl") as lines:
+    for line in lines:
+        r = json.loads(line)
+        last = r["seq"]
+        if last == seq:
+            print(r["hash"])
+            sys.exit(0)
+print("stops at record %d" % last)' "$RALLY_BACKUP_DIR" "$seq") ||
+				die "$db: Rally's own backup in $RALLY_BACKUP_DIR can't be read"
+			[ "$found" = "$hash" ] ||
+				die "$db: record $seq's hash is $hash in the dump, but Rally's own backup in $RALLY_BACKUP_DIR $( [ ${#found} = 64 ] && echo "has $found" || echo "$found")"
+			second=$(quote "record $seq has the same hash in $RALLY_BACKUP_DIR")
+		fi
+		prove rally "{\"db\":\"$db\",\"replayed_to\":{\"seq\":$seq,\"hash\":\"$hash\"},\"rally_sha256\":\"$(sha256sum "$RALLY" | cut -c1-64)\",\"second_copy\":$second}"
+	fi
+
+	if [ "$db" = "$MARSHAL_DB" ]; then
+		stage="starting Marshal's daemon on $db"
+		[ -x "$MARSHAL_DAEMON" ] && [ -x "$MARSHAL_SHIM" ] ||
+			die "no marshal-daemon or marshal-shim at $MARSHAL_DAEMON / $MARSHAL_SHIM"
+		read -r ws hook myko <<< "$(python3 -c '
+import socket
+held = [socket.socket() for _ in range(3)]
+for s in held:
+    s.bind(("127.0.0.1", 0))
+print(" ".join(str(s.getsockname()[1]) for s in held))')"
+		mkdir -p "$scratch/marshal/home" "$scratch/marshal/config" "$scratch/marshal/state"
+		# Its own home, config and state, plain mode, loopback ports nothing else on this machine
+		# uses (so no hook or client reaches it), and the restored database on the scratch socket.
+		env -i PATH="$PATH" HOME="$scratch/marshal/home" XDG_CONFIG_HOME="$scratch/marshal/config" \
+			MARSHAL_STATE_DIR="$scratch/marshal/state" MARSHAL_TLS=0 \
+			MARSHAL_BIND="127.0.0.1:$ws" MARSHAL_HOOK_BIND="127.0.0.1:$hook" MARSHAL_MYKO_BIND="127.0.0.1:$myko" \
+			MYKO_POSTGRES_URL="host=$sock dbname=$db user=checker" RUST_LOG=warn \
+			"$MARSHAL_DAEMON" > "$scratch/marshal.log" 2>&1 &
+		daemon_pid=$!
+		stage="reading the roster of Marshal's daemon on $db"
+		sessions=""
+		deadline=$((SECONDS + MARSHAL_WAIT_SECS))
+		while [ -z "$sessions" ] && [ $SECONDS -lt "$deadline" ]; do
+			kill -0 "$daemon_pid" 2>/dev/null ||
+				die "marshal-daemon exited on the restored $db: $(tail -c 600 "$scratch/marshal.log" | tr '\n' ' ')"
+			sessions=$(env -i PATH="$PATH" HOME="$scratch/marshal/home" XDG_CONFIG_HOME="$scratch/marshal/config" \
+				MARSHAL_DAEMON_ADDRESS="ws://127.0.0.1:$ws" "$MARSHAL_SHIM" roster 2>/dev/null |
+				python3 -c 'import json,sys; print(len(json.load(sys.stdin)["sessions"]))' 2>/dev/null) || sessions=""
+			[ -n "$sessions" ] || sleep 1
+		done
+		[ -n "$sessions" ] || die "marshal-daemon on the restored $db gave no roster within ${MARSHAL_WAIT_SECS}s"
+		# Still up once its roster is read: a daemon that answers and then dies hasn't proven it runs.
+		sleep 1
+		kill -0 "$daemon_pid" 2>/dev/null ||
+			die "marshal-daemon exited on the restored $db after its roster: $(tail -c 600 "$scratch/marshal.log" | tr '\n' ' ')"
+		kill "$daemon_pid" 2>/dev/null || true
+		wait "$daemon_pid" 2>/dev/null || true
+		daemon_pid=""
+		prove marshal "{\"db\":\"$db\",\"daemon_started\":true,\"roster_sessions\":$sessions,\"daemon_sha256\":\"$(sha256sum "$MARSHAL_DAEMON" | cut -c1-64)\"}"
+	fi
 done
 counts="$counts}"
-
-printf '{"run":"%s","checked_at_ms":%s,"rows":%s}\n' "$run" "$(date +%s%3N)" "$counts" > "$DEST/restore-status.json.tmp"
-mv "$DEST/restore-status.json.tmp" "$DEST/restore-status.json"
-echo "restore-check: $run restores: $counts"
+prove rows "$counts"
+prove rows_match_the_dump true
+stage="done"
+echo "restore-check: $run restores, every count matching the dump: $counts"
