@@ -99,7 +99,18 @@ pub fn limited_words(until_ms: Option<i64>, now_ms: i64) -> String {
                 format!("at its usage limit: it resets {day} {time} UTC")
             }
         }
-        Some(_) => "at its usage limit: its reset has passed, and it hasn't run since".to_owned(),
+        Some(until) => {
+            let (day, time) = (utc_day(until), utc_time(until));
+            let at = if day == utc_day(now_ms) {
+                format!("{time} UTC")
+            } else {
+                format!("{day} {time} UTC")
+            };
+            format!(
+                "at its usage limit: past its reset at {at}; it runs again only when its operator \
+                 prompts it"
+            )
+        }
         None => "at its usage limit: when it resets isn't known".to_owned(),
     }
 }
