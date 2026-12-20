@@ -153,8 +153,22 @@ pub fn flags(team: &Facts, quiet_after_ms: Option<u64>, now_ms: i64) -> Vec<Valu
         .iter()
         .map(|(story, _)| story.as_str())
         .collect();
+    // Parked on its usage limit (MAR-165, RAL-258): every session of it ended a turn on the limit
+    // and hasn't run since. Not stuck and not gone, and no message wakes it before the reset, so
+    // it says so in place of "can't be woken".
+    let limited = crate::wake::all_limited(&team.sessions);
+    if let Some(until) = limited {
+        out.push(prompt(
+            team,
+            "usage_limited",
+            "At its usage limit",
+            "Nothing to do before the reset: it runs again then, or when its operator prompts it",
+            json!({"claims": claims, "until_ms": until,
+                   "why": crate::wake::limited_words(until, now_ms), "kind": "observed"}),
+        ));
+    }
     // Can't be woken, with an open claim.
-    if !team.claims.is_empty() && !team.wakeable() {
+    if !team.claims.is_empty() && !team.wakeable() && limited.is_none() {
         out.push(prompt(
             team,
             "cant_be_woken_with_claim",
@@ -369,6 +383,7 @@ mod tests {
             activity: Some(activity.into()),
             wake: Some(wake.into()),
             source: None,
+            limited_until_ms: None,
         }
     }
 
@@ -469,6 +484,35 @@ mod tests {
         assert_eq!(row["rally_says"]["landed"][0]["batch"], 52);
         // Without a check-in length, nothing is owed yet.
         assert!(flags(&owing, None, NOW).is_empty());
+    }
+
+    /// RAL-258: a team whose every session is at its usage limit gets `usage_limited`, with its
+    /// reset, in place of `cant_be_woken_with_claim`, and isn't out of work; a team with one limited
+    /// session and one live is neither.
+    #[test]
+    fn a_team_at_its_usage_limit_is_limited_not_unwakeable() {
+        let limited = |until: Option<i64>| Session {
+            limited_until_ms: until,
+            ..session("idle", "limited")
+        };
+        let mut parked = team("rally");
+        parked.sessions = vec![limited(Some(NOW + 65 * MIN)), limited(None)];
+        parked.claims = vec![("RAL-1".into(), NOW - MIN)];
+        assert_eq!(rows(&parked), ["usage_limited"]);
+        let row = &flags(&parked, Some(QUIET), NOW)[0];
+        assert_eq!(row["rally_says"]["until_ms"], NOW + 65 * MIN);
+        assert_eq!(
+            row["rally_says"]["why"],
+            "at its usage limit: it resets in 1h 05m"
+        );
+        parked.claims.clear();
+        parked.ready = Some("RAL-2".into());
+        assert_eq!(rows(&parked), ["usage_limited"], "not out of work");
+
+        let mut mixed = team("rally");
+        mixed.sessions = vec![limited(None), session("idle", "waiting")];
+        mixed.claims = vec![("RAL-1".into(), NOW - MIN)];
+        assert!(rows(&mixed).is_empty(), "{:?}", rows(&mixed));
     }
 
     #[test]

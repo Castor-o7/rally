@@ -135,6 +135,7 @@ A stall is worked out from both systems. Rally reads Marshal's roster (Muster's 
 
 | The roster says | Rally says | Likely meaning | What the watchman does |
 |---|---|---|---|
+| At its usage limit | Anything | Parked until the reset | Nothing before the reset |
 | Can't be woken | Has an open claim | Agent is gone | Reassign the work |
 | Idle, can be woken | Open claim, missed check-in | Possibly stuck | Ask the team |
 | Any | Declared blocked | Real blocker | Help or escalate |
