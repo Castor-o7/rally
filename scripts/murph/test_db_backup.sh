@@ -98,19 +98,35 @@ if check >/dev/null 2>&1; then fail "a tampered dump is refused"; fi
 rm -rf "$t/dest/$run" && cp -a "$t/run-good" "$t/dest/$run"
 ok "a tampered dump fails the check and keeps the last success"
 
-# Its scratch: TMPDIR, else ~/.cache/restore-check, made 0700 and left empty; and it refuses, before
-# restoring, when that has too little room.
+# Its scratch: its own folder restore-check under TMPDIR, else under ~/.cache, made 0700 and left
+# empty; a TMPDIR it's given keeps its mode; an unsafe existing room is refused; and it refuses,
+# before restoring, when the room has too little space.
 (unset TMPDIR; HOME="$t/home" check >/dev/null 2>"$t/err") || fail "the check passes with its default room: $(cat "$t/err")"
 [ "$(stat -c %a "$t/home/.cache/restore-check")" = 700 ] || fail "the default room is ~/.cache/restore-check, 0700"
 [ -z "$(ls -A "$t/home/.cache/restore-check")" ] || fail "the trap empties the room: $(ls -A "$t/home/.cache/restore-check")"
-mkdir -p "$t/room"
-if TMPDIR="$t/room" ROOM_FACTOR=999999999999 check >/dev/null 2>"$t/err"; then fail "too little room is refused"; fi
-grep -q "not enough room in $t/room to restore $run: .* MB free, a restore of .* needs about .* MB; set TMPDIR to a disk path with room" "$t/err" ||
+mkdir -m 755 "$t/shared"
+TMPDIR="$t/shared" check >/dev/null 2>"$t/err" || fail "the check passes in a 0755 TMPDIR: $(cat "$t/err")"
+[ "$(stat -c %a "$t/shared")" = 755 ] || fail "the TMPDIR it was given keeps its mode, $(stat -c %a "$t/shared")"
+[ "$(stat -c %a "$t/shared/restore-check")" = 700 ] && [ -z "$(ls -A "$t/shared/restore-check")" ] ||
+	fail "its room is its own 0700 folder in it, left empty"
+chmod 777 "$t/shared/restore-check"
+if TMPDIR="$t/shared" check >/dev/null 2>"$t/err"; then fail "a room others can write is refused"; fi
+grep -q "its room $t/shared/restore-check can be written by group or others (mode 777)" "$t/err" || fail "it says why: $(cat "$t/err")"
+[ "$(stat -c %a "$t/shared/restore-check")" = 777 ] || fail "and never chmods it"
+grep -q 'can be written by group or others' <<< "$(status 's["failed"]')" || fail "the status says why"
+rmdir "$t/shared/restore-check" && ln -s "$t/shared" "$t/shared/restore-check"
+if TMPDIR="$t/shared" check >/dev/null 2>"$t/err"; then fail "a room that's a symlink is refused"; fi
+grep -q "isn't a plain folder" "$t/err" || fail "it says why: $(cat "$t/err")"
+rm "$t/shared/restore-check"
+ok "its room is its own 0700 folder, a TMPDIR keeps its mode, and an unsafe room is refused unchanged"
+
+if ROOM_FACTOR=999999999999 check >/dev/null 2>"$t/err"; then fail "too little room is refused"; fi
+grep -q "not enough room in $TMPDIR/restore-check to restore $run: .* MB free, a restore of .* needs about .* MB; set TMPDIR to a disk path with room" "$t/err" ||
 	fail "it says so plainly: $(cat "$t/err")"
 grep -q 'not enough room' <<< "$(status 's["failed"]')" || fail "the status says why"
-[ -z "$(ls -A "$t/room")" ] || fail "a refusal leaves nothing in the room"
+[ -z "$(ls -A "$TMPDIR/restore-check")" ] || fail "a refusal leaves nothing in the room"
 check >/dev/null || fail "the check passes again"
-ok "the scratch goes under TMPDIR or ~/.cache/restore-check, and too little room is refused before restoring"
+ok "too little room is refused before restoring"
 
 # Marshal's database: the daemon is started on the restore, isolated, and its roster read once.
 # Stand-ins here; with MARSHAL_TEST_BIN_DIR, the real binaries below.
@@ -139,7 +155,7 @@ grep -q '^MYKO_POSTGRES_URL=host=.*/sock dbname=beta user=checker$' "$t/fake/dae
 grep -q '^MARSHAL_BIND=127.0.0.1:[0-9]*$' "$t/fake/daemon.env" && grep -q '^MARSHAL_HOOK_BIND=127.0.0.1:[0-9]*$' "$t/fake/daemon.env" ||
 	fail "the daemon listens on loopback only"
 ! grep -q "^MARSHAL_BIND=127.0.0.1:6155$\|^MARSHAL_HOOK_BIND=127.0.0.1:6156$" "$t/fake/daemon.env" || fail "never the live ports"
-grep -q "^HOME=$t/tmp/restore-check\.[^/]*/marshal/home$" "$t/fake/daemon.env" && grep -q "^MARSHAL_STATE_DIR=$t/tmp/restore-check\.[^/]*/marshal/state$" "$t/fake/daemon.env" ||
+grep -q "^HOME=$t/tmp/restore-check/restore-check\.[^/]*/marshal/home$" "$t/fake/daemon.env" && grep -q "^MARSHAL_STATE_DIR=$t/tmp/restore-check/restore-check\.[^/]*/marshal/state$" "$t/fake/daemon.env" ||
 	fail "the daemon has its own home and state"
 pgrep -f "$t/fake/marshal-daemon" >/dev/null && fail "the daemon is stopped afterwards"
 touch "$t/fake/fails"

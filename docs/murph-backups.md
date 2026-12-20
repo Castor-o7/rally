@@ -36,8 +36,10 @@ the restore against what the dump held (RAL-257):
   on free loopback ports with its own home, config and state (so no hook or client on Murph reaches
   it), and `marshal-shim roster` reads its roster once; the daemon must still be up after.
 
-Its scratch goes under `TMPDIR`, else `~/.cache/restore-check` (made 0700, emptied when it's done): a
-disk path, since `/tmp` on Murph is a 16 G RAM-backed tmpfs that other work fills (93% on 12-20). Before
+Its scratch goes in its own folder, `restore-check`, under `TMPDIR`, else under `~/.cache`. That's a disk
+path, since `/tmp` on Murph is a 16 G RAM-backed tmpfs that other work fills (93% on 12-20). It makes that
+folder 0700 when absent and empties it when done. It never changes the mode of a folder it didn't make, and
+it refuses an existing one that isn't a plain folder of this user's or that group or others can write. Before
 restoring, it refuses with a plain message when there's too little room there: 64 MiB plus `ROOM_FACTOR`
 (40) times the dumps' size. A restore measured on 12-20 grew the cluster by 25 times its dumps' size.
 

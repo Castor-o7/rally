@@ -16,8 +16,10 @@
 #   - Marshal's data: the installed `marshal-daemon` starts on the restored database, on free
 #     loopback ports with its own state, config and home, and `marshal-shim roster` reads its
 #     roster once.
-# Its scratch goes under ROOM (TMPDIR, else ~/.cache/restore-check: a disk path, since /tmp is a
-# RAM-backed tmpfs on Murph that other work fills), made 0700, and the trap empties it. Before
+# Its scratch goes in ROOM, its own folder `restore-check` under TMPDIR, else under ~/.cache (a disk
+# path, since /tmp is a RAM-backed tmpfs on Murph that other work fills). It makes ROOM 0700 when
+# it's absent and never changes the mode of a folder it didn't make: an existing ROOM that isn't a
+# plain folder of this user's, or that group or others can write, is refused. The trap empties it. Before
 # restoring it refuses, with a plain message, when ROOM has less free space than a restore needs:
 # 64 MiB for the cluster plus ROOM_FACTOR (40) times the dumps' size. A restore measured 12-20 grew
 # the cluster by 25 times its dumps' compressed size, on a 41 MB empty cluster.
@@ -37,18 +39,15 @@ MARSHAL_DB=${MARSHAL_DB:-marshal_060}
 MARSHAL_DAEMON=${MARSHAL_DAEMON:-$HOME/.cargo/bin/marshal-daemon}
 MARSHAL_SHIM=${MARSHAL_SHIM:-$HOME/.cargo/bin/marshal-shim}
 MARSHAL_WAIT_SECS=${MARSHAL_WAIT_SECS:-120}
-ROOM=${TMPDIR:-$HOME/.cache/restore-check}
+ROOM=${TMPDIR:-$HOME/.cache}/restore-check
 ROOM_FACTOR=${ROOM_FACTOR:-40}
-mkdir -p "$ROOM"
-chmod 700 "$ROOM"
-export TMPDIR=$ROOM
 
 run=""
-stage="finding the newest run"
+stage="making its room"
 reason=""
 scratch=""
 daemon_pid=""
-proven=$(mktemp "$ROOM/proven.XXXXXX")
+proven=""
 
 die() {
 	reason="$*"
@@ -70,11 +69,12 @@ import json, os, time
 path, ok = os.environ["STATUS_FILE"], os.environ["STATUS_OK"] == "1"
 status = {"ok": ok, "run": os.environ["STATUS_RUN"] or None, "checked_at_ms": int(time.time() * 1000)}
 proven = {}
-with open(os.environ["STATUS_PROVEN"]) as lines:
-    for line in lines:
-        if line.strip():
-            key, value = line.rstrip("\n").split("\t", 1)
-            proven[key] = json.loads(value)
+if os.environ["STATUS_PROVEN"]:
+    with open(os.environ["STATUS_PROVEN"]) as lines:
+        for line in lines:
+            if line.strip():
+                key, value = line.rstrip("\n").split("\t", 1)
+                proven[key] = json.loads(value)
 if ok:
     status.update(proven)
 else:
@@ -110,10 +110,23 @@ finish() {
 	if [ -d "$DEST" ]; then
 		if [ "$code" = 0 ]; then write_status 1; else write_status 0 || true; fi
 	fi
-	rm -f "$proven"
+	[ -z "$proven" ] || rm -f "$proven"
 	exit "$code"
 }
 trap finish EXIT
+
+# Its own room: made 0700 when absent; an existing one is checked, never chmod'ed.
+if [ ! -e "$ROOM" ] && [ ! -L "$ROOM" ]; then
+	mkdir -p "$(dirname "$ROOM")"
+	mkdir -m 700 "$ROOM" 2>/dev/null || [ -d "$ROOM" ] || die "can't make its room $ROOM"
+fi
+[ -d "$ROOM" ] && [ ! -L "$ROOM" ] || die "its room $ROOM isn't a plain folder"
+read -r room_uid room_mode <<< "$(stat -c '%u %a' "$ROOM")"
+[ "$room_uid" = "$(id -u)" ] || die "its room $ROOM isn't this user's (owner uid $room_uid)"
+(( (8#$room_mode & 8#022) == 0 )) ||
+	die "its room $ROOM can be written by group or others (mode $room_mode); make it 0700, or set TMPDIR elsewhere"
+export TMPDIR=$ROOM
+proven=$(mktemp "$ROOM/proven.XXXXXX")
 
 [ -d "$DEST" ] || die "no backup directory $DEST"
 run=$(find "$DEST" -mindepth 1 -maxdepth 1 -type d -name '20*Z' -printf '%f\n' | sort -r | head -1)
