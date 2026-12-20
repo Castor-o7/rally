@@ -1920,3 +1920,16 @@ principles named were durable, accurate and reactive. Found in rally 0x7 by plus
   a digest pass work against a scratch `--tls` daemon (an ignored e2e test in tests/marshal.rs, run in a netns);
   plain mode works as before, its token sent only to this host (`marshal-tls`'s `carries_bearer`); and a wrong or
   missing pin fails with a message naming the file to fix.
+- [ ] **RAL-254: An unstamped ci-local target is of unknown age: never pruned as idle on sight, stamped, and named
+  in the report.** From the read-only report on the live root (12-18): with no `.ci-local-used` stamp yet, RAL-248
+  dated a target by its top folder's mtime, which a cargo target keeps from its creation, so it would have removed
+  marshal/conformance (folder 11-11, built 17:19 that day) as unused 14 days. Done when: an unstamped target is
+  never removed as idle; a removing prune stamps it as used now, so its days count from then; the report names it
+  under `unstamped` and writes nothing; in the over-cap order its age is the newest mtime two levels down; and
+  docs/ci-local.md tells the lamplighter to stay report-only until every job has stamped its target, and to read
+  that report before adding `--prune-targets`; tested with an old top folder and a fresh file inside.
+- [ ] **RAL-255: Hosted CI runs ci-local's own tests, so the code that deletes is tested where it can't.** From the
+  watchman's read of RAL-254: `scripts/ci-local/test_ci_local.py` ran only in the local check job, on Murph beside
+  the live root it guards against. Done when: the hosted `check` job runs `python3 -m unittest discover -s
+  scripts/ci-local`, the same command as `.ci/local.toml`'s (so `ci-config` stays in step), with the systemd e2e
+  skipping itself there; and the tests make their `~/.cache` scratch root on a machine that has no `~/.cache` yet.

@@ -137,6 +137,7 @@ and hourly, in this order:
 
 1. every target of a repository no longer in `repos.toml`;
 2. a target no job has taken in 14 days (each job stamps `.ci-local-used` when it takes its directory);
+   a target without a stamp is of unknown age and never removed as idle (below);
 3. while the rest are over the cap, the least recently used. The cap is the number of GB in
    `~/.config/ci-local.target-cap` (default 120), read before each prune. The cap must hold what the
    current repositories build, or each prune evicts a target the next run rebuilds: on 12-18 marshal's
@@ -147,11 +148,21 @@ A target a run holds is never removed: the prune takes its target lock without w
 can't, so a run that starts meanwhile waits for the removal instead. A removed target costs its job one
 build from scratch.
 
+**A target without a stamp** (RAL-254) dates from before the stamp, and its age is unknown. Its top folder's
+date can't stand in for it: a cargo target's top folder keeps its creation time while builds write beneath
+it, so on 12-18 the report called marshal/conformance (folder dated 11-11) unused for 14 days, though it had
+built at 17:19 that day. So an unstamped target is never removed as idle. A prune that removes stamps it as
+used now, so its 14 days count from there. A report names it, under `unstamped` and "no stamp, age unknown,
+so not idle", and writes nothing. In the over-cap order its age is the newest mtime two levels down
+(`debug/deps`, `.fingerprint`), which each build touches.
+
 **Report only until it's turned on.** Without `serve --prune-targets` the prune only says what it would
 remove: `targets: would remove <path> (<size> G, <why>); report only`, and a summary line. The lamplighter
 reads one such report-only pass (or `ci_local.py targets`) before adding `--prune-targets` to the unit,
 checking that it would remove only what should go and that the cap leaves every current repository's
-targets in place. With it, each removal is one journal line,
+targets in place. **Run report-only until every job has stamped its target**: each job of each repository
+has run once under RAL-248, and the report lists nothing under `unstamped`. Then read that report, and only
+then add `--prune-targets`. With it, each removal is one journal line,
 `targets: removed <path> (<size> G, <why>)`. `ci_local.py targets` prints a report now; `targets --remove`
 acts on it.
 
