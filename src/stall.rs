@@ -503,7 +503,7 @@ mod tests {
         assert_eq!(row["rally_says"]["until_ms"], NOW + 65 * MIN);
         assert_eq!(
             row["rally_says"]["why"],
-            "at its usage limit: it resets in 1h 05m"
+            "at its usage limit: it resets 17:45 UTC"
         );
         parked.claims.clear();
         parked.ready = Some("RAL-2".into());

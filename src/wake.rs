@@ -86,21 +86,45 @@ pub fn all_limited(sessions: &[Session]) -> Option<Option<i64>> {
         .then(|| sessions.iter().filter_map(|s| s.limited_until_ms).min())
 }
 
-/// A report's words for a team at its usage limit, with how long until the reset as of `now_ms`
-/// when it's known (RAL-258).
+/// A report's words for a team at its usage limit (RAL-258): when the limit resets, as a time of
+/// day and never a countdown, as the cockpit shows it; with the date when it isn't `now_ms`'s day.
+/// In UTC, said so, since Rally has no time zone to go by; `until_ms` carries the moment itself.
 pub fn limited_words(until_ms: Option<i64>, now_ms: i64) -> String {
     match until_ms {
         Some(until) if until > now_ms => {
-            let minutes = (until - now_ms + 59_999) / 60_000;
-            format!(
-                "at its usage limit: it resets in {}h {:02}m",
-                minutes / 60,
-                minutes % 60
-            )
+            let (day, time) = (utc_day(until), utc_time(until));
+            if day == utc_day(now_ms) {
+                format!("at its usage limit: it resets {time} UTC")
+            } else {
+                format!("at its usage limit: it resets {day} {time} UTC")
+            }
         }
         Some(_) => "at its usage limit: its reset has passed, and it hasn't run since".to_owned(),
         None => "at its usage limit: when it resets isn't known".to_owned(),
     }
+}
+
+/// `ms`'s date in UTC, as "Dec 21".
+fn utc_day(ms: i64) -> String {
+    // Days since 1970-01-01 to a civil date (Howard Hinnant's algorithm).
+    let z = ms.div_euclid(86_400_000) + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    format!("{} {day}", MONTHS[(month - 1) as usize])
+}
+
+/// `ms`'s time of day in UTC, as "08:00".
+fn utc_time(ms: i64) -> String {
+    let minutes = ms.rem_euclid(86_400_000) / 60_000;
+    format!("{:02}:{:02}", minutes / 60, minutes % 60)
 }
 
 /// What to do for one team.
@@ -329,7 +353,12 @@ mod tests {
         assert_eq!(report["teams"][0]["limited"], true);
         assert_eq!(
             report["teams"][0]["why"],
-            "at its usage limit: it resets in 2h 05m"
+            "at its usage limit: it resets 18:45 UTC"
+        );
+        // Another day gives the date; never a countdown.
+        assert_eq!(
+            limited_words(Some(1_797_840_000_000), 1_797_789_373_431),
+            "at its usage limit: it resets Dec 21 08:00 UTC"
         );
         assert!(!limited("a", None).wakeable());
 
