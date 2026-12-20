@@ -16,12 +16,17 @@
 #   - Marshal's data: the installed `marshal-daemon` starts on the restored database, on free
 #     loopback ports with its own state, config and home, and `marshal-shim roster` reads its
 #     roster once.
+# Its scratch goes under ROOM (TMPDIR, else ~/.cache/restore-check: a disk path, since /tmp is a
+# RAM-backed tmpfs on Murph that other work fills), made 0700, and the trap empties it. Before
+# restoring it refuses, with a plain message, when ROOM has less free space than a restore needs:
+# 64 MiB for the cluster plus ROOM_FACTOR (40) times the dumps' size. A restore measured 12-20 grew
+# the cluster by 25 times its dumps' compressed size, on a 41 MB empty cluster.
 # It writes DEST/restore-status.json either way: `"ok":true` with what was proven, or
 # `"ok":false` with what failed and the last success under `last_ok`. It removes the scratch
 # cluster and stops the daemon it started either way, and exits non-zero on any failure.
 #
-# Settings (environment): DEST, RALLY, RALLY_BACKUP_DIR (empty: no second copy to compare),
-# MARSHAL_DB, MARSHAL_DAEMON, MARSHAL_SHIM, MARSHAL_WAIT_SECS.
+# Settings (environment): DEST, TMPDIR, ROOM_FACTOR, RALLY, RALLY_BACKUP_DIR (empty: no second copy
+# to compare), MARSHAL_DB, MARSHAL_DAEMON, MARSHAL_SHIM, MARSHAL_WAIT_SECS.
 set -euo pipefail
 umask 077
 
@@ -32,13 +37,18 @@ MARSHAL_DB=${MARSHAL_DB:-marshal_060}
 MARSHAL_DAEMON=${MARSHAL_DAEMON:-$HOME/.cargo/bin/marshal-daemon}
 MARSHAL_SHIM=${MARSHAL_SHIM:-$HOME/.cargo/bin/marshal-shim}
 MARSHAL_WAIT_SECS=${MARSHAL_WAIT_SECS:-120}
+ROOM=${TMPDIR:-$HOME/.cache/restore-check}
+ROOM_FACTOR=${ROOM_FACTOR:-40}
+mkdir -p "$ROOM"
+chmod 700 "$ROOM"
+export TMPDIR=$ROOM
 
 run=""
 stage="finding the newest run"
 reason=""
 scratch=""
 daemon_pid=""
-proven=$(mktemp "${TMPDIR:-/tmp}/restore-check-proven.XXXXXX")
+proven=$(mktemp "$ROOM/proven.XXXXXX")
 
 die() {
 	reason="$*"
@@ -125,8 +135,15 @@ print("" if v is None else json.dumps(v))' "$dir/meta.json" "$1" "$2"
 # A field of a JSON object.
 get() { python3 -c 'import json,sys; v=json.loads(sys.argv[1]).get(sys.argv[2], ""); print(v)' "$1" "$2"; }
 
+stage="checking for room"
+dumps=$(cat "$dir"/*.dump | wc -c)
+need=$((64 * 1024 * 1024 + ROOM_FACTOR * dumps))
+free=$(df -P -B1 "$ROOM" | awk 'NR == 2 {print $4}')
+[ "$free" -ge "$need" ] ||
+	die "not enough room in $ROOM to restore $run: $((free / 1048576)) MB free, a restore of $((dumps / 1048576)) MB of dumps needs about $((need / 1048576)) MB; set TMPDIR to a disk path with room"
+
 stage="starting a scratch Postgres"
-scratch=$(mktemp -d "${TMPDIR:-/tmp}/restore-check.XXXXXX")
+scratch=$(mktemp -d "$ROOM/restore-check.XXXXXX")
 sock="$scratch/sock"
 mkdir "$sock"
 initdb -D "$scratch/data" -U checker -A trust >/dev/null

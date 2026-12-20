@@ -18,6 +18,9 @@ src="$t/src-sock"
 mkdir "$src"
 stop() { pg_ctl -D "$t/src" -m immediate -w stop >/dev/null 2>&1 || true; rm -rf "$t"; }
 trap stop EXIT
+# The restore check's scratch room: the test's own, never ~/.cache.
+mkdir "$t/tmp"
+export TMPDIR="$t/tmp"
 initdb -D "$t/src" -U tester -A trust >/dev/null
 pg_ctl -D "$t/src" -l "$t/src.log" -w -o "-c listen_addresses= -c unix_socket_directories=$src -c fsync=off" start >/dev/null
 for db in alpha beta; do
@@ -95,6 +98,20 @@ if check >/dev/null 2>&1; then fail "a tampered dump is refused"; fi
 rm -rf "$t/dest/$run" && cp -a "$t/run-good" "$t/dest/$run"
 ok "a tampered dump fails the check and keeps the last success"
 
+# Its scratch: TMPDIR, else ~/.cache/restore-check, made 0700 and left empty; and it refuses, before
+# restoring, when that has too little room.
+(unset TMPDIR; HOME="$t/home" check >/dev/null 2>"$t/err") || fail "the check passes with its default room: $(cat "$t/err")"
+[ "$(stat -c %a "$t/home/.cache/restore-check")" = 700 ] || fail "the default room is ~/.cache/restore-check, 0700"
+[ -z "$(ls -A "$t/home/.cache/restore-check")" ] || fail "the trap empties the room: $(ls -A "$t/home/.cache/restore-check")"
+mkdir -p "$t/room"
+if TMPDIR="$t/room" ROOM_FACTOR=999999999999 check >/dev/null 2>"$t/err"; then fail "too little room is refused"; fi
+grep -q "not enough room in $t/room to restore $run: .* MB free, a restore of .* needs about .* MB; set TMPDIR to a disk path with room" "$t/err" ||
+	fail "it says so plainly: $(cat "$t/err")"
+grep -q 'not enough room' <<< "$(status 's["failed"]')" || fail "the status says why"
+[ -z "$(ls -A "$t/room")" ] || fail "a refusal leaves nothing in the room"
+check >/dev/null || fail "the check passes again"
+ok "the scratch goes under TMPDIR or ~/.cache/restore-check, and too little room is refused before restoring"
+
 # Marshal's database: the daemon is started on the restore, isolated, and its roster read once.
 # Stand-ins here; with MARSHAL_TEST_BIN_DIR, the real binaries below.
 mkdir -p "$t/fake"
@@ -122,7 +139,7 @@ grep -q '^MYKO_POSTGRES_URL=host=.*/sock dbname=beta user=checker$' "$t/fake/dae
 grep -q '^MARSHAL_BIND=127.0.0.1:[0-9]*$' "$t/fake/daemon.env" && grep -q '^MARSHAL_HOOK_BIND=127.0.0.1:[0-9]*$' "$t/fake/daemon.env" ||
 	fail "the daemon listens on loopback only"
 ! grep -q "^MARSHAL_BIND=127.0.0.1:6155$\|^MARSHAL_HOOK_BIND=127.0.0.1:6156$" "$t/fake/daemon.env" || fail "never the live ports"
-grep -q "^HOME=$t\|^HOME=${TMPDIR:-/tmp}/restore-check" "$t/fake/daemon.env" && grep -q '^MARSHAL_STATE_DIR=.*restore-check.*/marshal/state$' "$t/fake/daemon.env" ||
+grep -q "^HOME=$t/tmp/restore-check\.[^/]*/marshal/home$" "$t/fake/daemon.env" && grep -q "^MARSHAL_STATE_DIR=$t/tmp/restore-check\.[^/]*/marshal/state$" "$t/fake/daemon.env" ||
 	fail "the daemon has its own home and state"
 pgrep -f "$t/fake/marshal-daemon" >/dev/null && fail "the daemon is stopped afterwards"
 touch "$t/fake/fails"

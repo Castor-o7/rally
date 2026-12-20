@@ -36,6 +36,11 @@ the restore against what the dump held (RAL-257):
   on free loopback ports with its own home, config and state (so no hook or client on Murph reaches
   it), and `marshal-shim roster` reads its roster once; the daemon must still be up after.
 
+Its scratch goes under `TMPDIR`, else `~/.cache/restore-check` (made 0700, emptied when it's done): a
+disk path, since `/tmp` on Murph is a 16 G RAM-backed tmpfs that other work fills (93% on 12-20). Before
+restoring, it refuses with a plain message when there's too little room there: 64 MiB plus `ROOM_FACTOR`
+(40) times the dumps' size. A restore measured on 12-20 grew the cluster by 25 times its dumps' size.
+
 It writes `restore-status.json` either way: `"ok":true` with what was proven (the counts, the
 record and hash the ledger replayed to and with which `rally`, the second copy's agreement, the
 roster's session count and which daemon), or `"ok":false` with `failed` (what failed), what was
