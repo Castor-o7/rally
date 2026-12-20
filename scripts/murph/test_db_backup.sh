@@ -33,7 +33,7 @@ ok() { pass=$((pass + 1)); echo "ok $pass - $1"; }
 fail() { echo "not ok - $1" >&2; exit 1; }
 run_backup() { PGHOST="$src" PGUSER=tester DBS="alpha beta" DEST="$t/dest" RALLY_BACKUP_CONFIG= "$here/db-backup.sh" >/dev/null; }
 # The restore check with no ledger to replay and no Marshal database, unless a case says so.
-check() { DEST="$t/dest" RALLY_BACKUP_DIR= MARSHAL_DB=none "$here/restore-check.sh" "$@"; }
+check() { DEST="$t/dest" RALLY_BACKUP_DIR= EXPECT_LEDGER=none MARSHAL_DB=none "$here/restore-check.sh" "$@"; }
 status() { python3 -c 'import json,sys; v=json.load(open(sys.argv[1])); print(eval(sys.argv[2], {}, {"s": v}))' "$t/dest/restore-status.json" "$1"; }
 # Rewrites a run's meta.json with python expression EDIT on `m`, and its sums to match, as a dump
 # that held something else would have been written.
@@ -60,9 +60,29 @@ check >/dev/null || fail "restore check passes"
 [ "$(status 's["ok"]')" = True ] || fail "the status says ok"
 [ "$(status 's["rows"]')" = "{'alpha.events': 42, 'beta.events': 42}" ] || fail "both restored with 42 rows"
 [ "$(status 's["rows_match_the_dump"]')" = True ] || fail "the status says the counts match the dump"
+[ "$(status 's["proven"]')" = "['rows']" ] || fail "the status lists what it proved: $(status 's["proven"]')"
+[ "$(status '[x["what"] + ": " + x["why"] for x in s["skipped"]]')" = "['rally: EXPECT_LEDGER=none', 'marshal: MARSHAL_DB=none']" ] ||
+	fail "and what it left out on purpose, and why: $(status 's["skipped"]')"
 ok "the newest run restores with every row the dump held"
 
-# A restore that comes back with other counts than the dump held fails, as does an empty table.
+# A proof left out by no one's choice fails: no dump named MARSHAL_DB (a database renamed on an
+# upgrade), or no dump holding Rally's ledger.
+if DEST="$t/dest" RALLY_BACKUP_DIR= EXPECT_LEDGER=none "$here/restore-check.sh" >/dev/null 2>"$t/err"; then
+	fail "a run with no dump named the default MARSHAL_DB is refused"
+fi
+grep -q "no dump is named marshal_060 (dumps: alpha beta), so Marshal's proof didn't run; set MARSHAL_DB to its database, or none to leave it out on purpose" "$t/err" ||
+	fail "it says Marshal's proof didn't run: $(cat "$t/err")"
+[ "$(status 's["ok"]')" = False ] || fail "a missed Marshal proof writes ok false"
+if DEST="$t/dest" RALLY_BACKUP_DIR= MARSHAL_DB=none "$here/restore-check.sh" >/dev/null 2>"$t/err"; then
+	fail "a run with no dump holding Rally's ledger is refused"
+fi
+grep -q "no dump held Rally's ledger (dumps: alpha beta), so the ledger proof didn't run; set EXPECT_LEDGER=none to leave it out on purpose" "$t/err" ||
+	fail "it says the ledger proof didn't run: $(cat "$t/err")"
+[ "$(status 's["ok"]')" = False ] || fail "a missed ledger proof writes ok false"
+check >/dev/null || fail "with both left out on purpose it passes again"
+ok "a proof that didn't run fails the check unless it was left out on purpose"
+
+# A restore that comes back with other counts than the dump held fails.
 cp -a "$t/dest/$run" "$t/run-good"
 edit_meta "$t/dest/$run" 'm["dbs"]["alpha"]["rows"]["events"] = 43'
 if check >/dev/null 2>"$t/err"; then fail "a count that differs from the dump's is refused"; fi
@@ -76,11 +96,15 @@ ok "a count that differs from the dump's fails, and the status keeps the last su
 psql -q -h "$src" -U tester -d alpha -c "create table empty (x int)"
 sleep 1.1  # a run's name is its second
 run_backup || fail "a run with an empty table backs up"
-if check >/dev/null 2>"$t/err"; then fail "an empty table is refused"; fi
-grep -q 'alpha.empty: restored empty' "$t/err" || fail "it names the empty table: $(cat "$t/err")"
+check >/dev/null 2>"$t/err" || fail "a table the dump held empty passes, 0 = 0: $(cat "$t/err")"
+[ "$(status 's["rows"]["alpha.empty"]')" = 0 ] || fail "the status counts it as 0"
+erun=$(ls "$t/dest" | grep '^20.*Z$' | sort | tail -1)
+edit_meta "$t/dest/$erun" 'm["dbs"]["alpha"]["rows"]["empty"] = 5'
+if check >/dev/null 2>"$t/err"; then fail "a table restored empty that the dump held rows for is refused"; fi
+grep -q 'alpha.empty: 0 rows restored, but the dump held 5' "$t/err" || fail "it names the table: $(cat "$t/err")"
 psql -q -h "$src" -U tester -d alpha -c "drop table empty"
-rm -rf "$t/dest/$(ls "$t/dest" | grep '^20.*Z$' | sort | tail -1)"
-ok "a table that comes back empty fails the check"
+rm -rf "${t:?}/dest/$erun"
+ok "a table empty in the dump passes as 0 = 0, and one restored empty against the dump's rows fails"
 
 # A run from before RAL-257, whose sums don't cover meta.json, has no counts to trust.
 (cd "$t/dest/$run" && sha256sum -- *.dump > SHA256SUMS)
@@ -155,11 +179,12 @@ sleep 0.5
 EOF
 chmod +x "$t/fake/marshal-daemon" "$t/fake/marshal-shim"
 marshal_check() {
-	DEST="$t/dest" RALLY_BACKUP_DIR= MARSHAL_DB=beta MARSHAL_DAEMON="$t/fake/marshal-daemon" \
+	DEST="$t/dest" RALLY_BACKUP_DIR= EXPECT_LEDGER=none MARSHAL_DB=beta MARSHAL_DAEMON="$t/fake/marshal-daemon" \
 		MARSHAL_SHIM="$t/fake/marshal-shim" MARSHAL_WAIT_SECS=10 "$here/restore-check.sh" "$@"
 }
 marshal_check >/dev/null || fail "the check passes with Marshal's daemon"
 [ "$(status 's["marshal"]["roster_sessions"]')" = 2 ] || fail "the status has the roster's sessions"
+[ "$(status 's["proven"]')" = "['rows', 'marshal']" ] || fail "the status lists Marshal as proven: $(status 's["proven"]')"
 grep -q '^MYKO_POSTGRES_URL=host=.*/rc\.[^/]*/s dbname=beta user=checker$' "$t/fake/daemon.env" || fail "the daemon reads the restore"
 grep -q '^MARSHAL_BIND=127.0.0.1:[0-9]*$' "$t/fake/daemon.env" && grep -q '^MARSHAL_HOOK_BIND=127.0.0.1:[0-9]*$' "$t/fake/daemon.env" ||
 	fail "the daemon listens on loopback only"
@@ -176,7 +201,7 @@ ok "Marshal's daemon starts on the restore, isolated on loopback, and its roster
 
 if [ -n "${MARSHAL_TEST_BIN_DIR:-}" ]; then
 	# The real daemon on the restored beta: myko makes its own table there, and the roster is empty.
-	DEST="$t/dest" RALLY_BACKUP_DIR= MARSHAL_DB=beta MARSHAL_DAEMON="$MARSHAL_TEST_BIN_DIR/marshal-daemon" \
+	DEST="$t/dest" RALLY_BACKUP_DIR= EXPECT_LEDGER=none MARSHAL_DB=beta MARSHAL_DAEMON="$MARSHAL_TEST_BIN_DIR/marshal-daemon" \
 		MARSHAL_SHIM="$MARSHAL_TEST_BIN_DIR/marshal-shim" "$here/restore-check.sh" >/dev/null 2>"$t/err" ||
 		fail "the real marshal-daemon starts on the restore: $(cat "$t/err")"
 	[ "$(status 's["marshal"]["daemon_started"]')" = True ] || fail "the status says the real daemon started"
@@ -207,6 +232,9 @@ assert m == {"records": 3, "seq": 3, "hash": h["hash"]}, (m, h)' "$t/dest/$lrun/
 	rcheck() { DEST="$t/dest" RALLY="$RALLY_TEST_BIN" MARSHAL_DB=none "$here/restore-check.sh" "$@"; }
 	RALLY_BACKUP_DIR= rcheck >/dev/null 2>"$t/err" || fail "the restored ledger replays: $(cat "$t/err")"
 	[ "$(status 's["rally"]["replayed_to"]["seq"]')" = 3 ] || fail "the status says it replayed to record 3"
+	[ "$(status 's["proven"]')" = "['rows', 'rally']" ] || fail "the status lists the ledger as proven: $(status 's["proven"]')"
+	grep -q "rally.second_copy: RALLY_BACKUP_DIR is empty: .*nothing ties the dump to the live ledger" <<< "$(status '"; ".join(x["what"] + ": " + x["why"] for x in s["skipped"])')" ||
+		fail "an empty RALLY_BACKUP_DIR is listed as skipped: $(status 's["skipped"]')"
 	ok "the real rally replays the restored ledger to the record and hash the dump held"
 
 	# Rally's own backup, as `rally backup` writes it: the same hash passes, another or a short one fails.
@@ -215,6 +243,7 @@ assert m == {"records": 3, "seq": 3, "hash": h["hash"]}, (m, h)' "$t/dest/$lrun/
 	for seq in 1 2 3; do printf '{"seq":%s,"hash":"%s","record":"x"}\n' "$seq" "$([ $seq = 3 ] && echo "$hash" || printf '%064d' "$seq")"; done > "$t/rb/records.jsonl"
 	RALLY_BACKUP_DIR="$t/rb" rcheck >/dev/null 2>"$t/err" || fail "a second copy with the same hash passes: $(cat "$t/err")"
 	grep -q 'same hash' <<< "$(status 's["rally"]["second_copy"]')" || fail "the status says the copies agree"
+	[ "$(status '[x["what"] for x in s["skipped"]]')" = "['marshal']" ] || fail "with a second copy nothing of the ledger is skipped: $(status 's["skipped"]')"
 	sed -i '3s/"hash":"[0-9a-f]*"/"hash":"'"$(printf 'f%.0s' $(seq 64))"'"/' "$t/rb/records.jsonl"
 	if RALLY_BACKUP_DIR="$t/rb" rcheck >/dev/null 2>"$t/err"; then fail "a second copy with another hash is refused"; fi
 	grep -q "record 3's hash is $hash in the dump, but Rally's own backup" "$t/err" || fail "it says the copies differ: $(cat "$t/err")"

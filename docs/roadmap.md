@@ -1932,12 +1932,18 @@ principles named were durable, accurate and reactive. Found in rally 0x7 by plus
   nothing. Done when db-backup reads each dump back and records what it held in `meta.json` (each
   table's rows, and for Rally's ledger its last record and hash), with `meta.json` under the sums;
   and restore-check, on the restore in its scratch cluster:
-  - fails on a count that differs from the dump's or an empty table;
+  - fails on a count that differs from the dump's (a table the dump held empty passes, 0 = 0);
   - has the installed `rally` check the restored database read-only, chaining and replaying every
     record to that record and hash, and compares the hash with Rally's own backup's copy of it;
   - starts the installed `marshal-daemon` on the restored Marshal database (loopback, free ports,
     its own home and state) and reads its roster once;
-  - writes its status on failure too: `ok`, what was proven, what failed and the last success.
+  - writes its status on failure too: `ok`, what was proven, what failed and the last success;
+  - fails unless each proof ran or was left out on purpose (`EXPECT_LEDGER=none`, `MARSHAL_DB=none`),
+    and lists on success what it proved (`proven`) and what it left out and why (`skipped`, with an
+    empty `RALLY_BACKUP_DIR` among them). From soaring-oasis's second read: a renamed Marshal
+    database, or the ledger's dropped from `DBS`, had passed `ok` over a proof that never ran.
 
-  A run from before this fails rather than passing unproven. Tested on scratch clusters only, with
+  The docs say the replay proves the restore is the dump, and only the second copy ties it to the
+  live ledger; the real restore gains a version check before the services start. A run from before
+  this fails rather than passing unproven. Tested on scratch clusters only, with
   a real rally ledger, stand-ins for Marshal's binaries, and the real ones on Murph.

@@ -8,14 +8,21 @@
 # a throwaway Postgres (initdb in a private temp dir, its own socket, no TCP), never the live
 # cluster. Then, against the restore:
 #   - every table that was dumped is back, with the row count db-backup read from the dump
-#     (meta.json), and none is empty;
+#     (meta.json): a table the dump held empty comes back empty, 0 = 0;
 #   - Rally's ledger: the installed `rally` checks the restored database read-only (`check
 #     --expect`): every record chains and replays under this build, up to the record and hash the
-#     dump held. When Rally's own backup (RALLY_BACKUP_DIR, pulled through the service the same
-#     night) has that record, its hash must be the same: two copies made different ways agree;
+#     dump held. That proves the restore is the dump, not that the dump is the live ledger: the
+#     head it's checked against was read from the same dump. Only the second copy ties it to the
+#     live ledger: when Rally's own backup (RALLY_BACKUP_DIR, pulled through the service the same
+#     night) has that record, its hash must be the same, two copies made different ways agreeing;
 #   - Marshal's data: the installed `marshal-daemon` starts on the restored database, on free
 #     loopback ports with its own state, config and home, and `marshal-shim roster` reads its
 #     roster once.
+# Each proof is required unless it's turned off on purpose: a run in which no dump held Rally's
+# ledger fails unless EXPECT_LEDGER=none, and one with no dump named MARSHAL_DB fails unless
+# MARSHAL_DB=none (a renamed database after an upgrade must not pass unproven). A success lists
+# what it proved under `proven` and what was left out on purpose, and why, under `skipped`; an
+# empty RALLY_BACKUP_DIR is listed there too, since then nothing ties the dump to the live ledger.
 # Its scratch goes in ROOM, its own folder `restore-check` under TMPDIR, else under ~/.cache (a disk
 # path, since /tmp is a RAM-backed tmpfs on Murph that other work fills). It makes ROOM 0700 when
 # it's absent and never changes the mode of a folder it didn't make: an existing ROOM that isn't a
@@ -27,13 +34,15 @@
 # `"ok":false` with what failed and the last success under `last_ok`. It removes the scratch
 # cluster and stops the daemon it started either way, and exits non-zero on any failure.
 #
-# Settings (environment): DEST, TMPDIR, ROOM_FACTOR, RALLY, RALLY_BACKUP_DIR (empty: no second copy
-# to compare), MARSHAL_DB, MARSHAL_DAEMON, MARSHAL_SHIM, MARSHAL_WAIT_SECS.
+# Settings (environment): DEST, TMPDIR, ROOM_FACTOR, RALLY, EXPECT_LEDGER (none: no ledger
+# proof), RALLY_BACKUP_DIR (empty: no second copy to compare), MARSHAL_DB (none: no Marshal proof),
+# MARSHAL_DAEMON, MARSHAL_SHIM, MARSHAL_WAIT_SECS.
 set -euo pipefail
 umask 077
 
 DEST=${DEST:-$HOME/.local/state/db-backups}
 RALLY=${RALLY:-$HOME/.local/bin/rally}
+EXPECT_LEDGER=${EXPECT_LEDGER:-yes}
 RALLY_BACKUP_DIR=${RALLY_BACKUP_DIR-$HOME/.local/state/rally-backup}
 MARSHAL_DB=${MARSHAL_DB:-marshal_060}
 MARSHAL_DAEMON=${MARSHAL_DAEMON:-$HOME/.cargo/bin/marshal-daemon}
@@ -48,6 +57,9 @@ reason=""
 scratch=""
 daemon_pid=""
 proven=""
+ledger_proven=""
+marshal_proven=""
+skipped=""
 
 die() {
 	reason="$*"
@@ -57,6 +69,8 @@ die() {
 
 # One proven fact: a name and a JSON value.
 prove() { printf '%s\t%s\n' "$1" "$2" >> "$proven"; }
+# One proof left out on purpose: what, and why, for the status's `skipped`.
+skip() { skipped="$skipped${skipped:+,}{\"what\":$(quote "$1"),\"why\":$(quote "$2")}"; }
 
 # A JSON string of its argument.
 quote() { python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$1"; }
@@ -187,7 +201,6 @@ for dump in "$dir"/*.dump; do
 		expected=$(get "$rows" "$t")
 		[ -n "$expected" ] || die "$db.$t: the dump's counts don't name it"
 		[ "$n" = "$expected" ] || die "$db.$t: $n rows restored, but the dump held $expected"
-		[ "$n" -gt 0 ] || die "$db.$t: restored empty"
 		[ $first = 1 ] || counts="$counts,"
 		first=0
 		counts="$counts\"$db.$t\":$n"
@@ -212,6 +225,8 @@ sys.exit(0 if v.get("ok") is True and v["head"] == {"seq": int(sys.argv[2]), "ha
 			"$scratch/$db.check" "$seq" "$hash" ||
 			die "$db: rally check didn't say ok at $seq:$hash: $(tail -c 600 "$scratch/$db.check" | tr '\n' ' ')"
 		second=$(quote "not compared: RALLY_BACKUP_DIR is empty")
+		[ -n "$RALLY_BACKUP_DIR" ] || skip "rally.second_copy" \
+			"RALLY_BACKUP_DIR is empty: the restore is proven to be the dump, and nothing ties the dump to the live ledger"
 		if [ -n "$RALLY_BACKUP_DIR" ]; then
 			# The second copy: Rally's own backup, pulled through the service, holds the same hash.
 			stage="comparing $db with Rally's own backup"
@@ -231,6 +246,7 @@ print("stops at record %d" % last)' "$RALLY_BACKUP_DIR" "$seq") ||
 				die "$db: record $seq's hash is $hash in the dump, but Rally's own backup in $RALLY_BACKUP_DIR $( [ ${#found} = 64 ] && echo "has $found" || echo "$found")"
 			second=$(quote "record $seq has the same hash in $RALLY_BACKUP_DIR")
 		fi
+		ledger_proven=$db
 		prove rally "{\"db\":\"$db\",\"replayed_to\":{\"seq\":$seq,\"hash\":\"$hash\"},\"rally_sha256\":\"$(sha256sum "$RALLY" | cut -c1-64)\",\"second_copy\":$second}"
 	fi
 
@@ -272,11 +288,28 @@ print(" ".join(str(s.getsockname()[1]) for s in held))')"
 		kill "$daemon_pid" 2>/dev/null || true
 		wait "$daemon_pid" 2>/dev/null || true
 		daemon_pid=""
+		marshal_proven=$db
 		prove marshal "{\"db\":\"$db\",\"daemon_started\":true,\"roster_sessions\":$sessions,\"daemon_sha256\":\"$(sha256sum "$MARSHAL_DAEMON" | cut -c1-64)\"}"
 	fi
 done
 counts="$counts}"
 prove rows "$counts"
 prove rows_match_the_dump true
+
+# Every proof ran, or was turned off on purpose: a skip nobody asked for is a failure.
+stage="checking every proof ran"
+dbs=$(cd "$dir" && ls -- *.dump | sed 's/\.dump$//' | tr '\n' ' ')
+if [ -z "$ledger_proven" ]; then
+	[ "$EXPECT_LEDGER" = none ] ||
+		die "$run: no dump held Rally's ledger (dumps: ${dbs% }), so the ledger proof didn't run; set EXPECT_LEDGER=none to leave it out on purpose"
+	skip rally "EXPECT_LEDGER=none"
+fi
+if [ -z "$marshal_proven" ]; then
+	[ "$MARSHAL_DB" = none ] ||
+		die "$run: no dump is named $MARSHAL_DB (dumps: ${dbs% }), so Marshal's proof didn't run; set MARSHAL_DB to its database, or none to leave it out on purpose"
+	skip marshal "MARSHAL_DB=none"
+fi
+prove proven "$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1:]))' rows ${ledger_proven:+rally} ${marshal_proven:+marshal})"
+prove skipped "[$skipped]"
 stage="done"
 echo "restore-check: $run restores, every count matching the dump: $counts"
