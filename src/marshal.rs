@@ -12,6 +12,7 @@
 //! send takes, and deletes it after. It never sends as an agent's session. A `service` row is
 //! never shown as a team or counted as one: [`shape`] leaves it out and counts it.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -93,14 +94,15 @@ pub fn roster() -> Result<Value, String> {
 /// couldn't be reached, refused a query, or didn't answer every query in time.
 pub fn roster_at(address: &str, limit: Duration) -> Result<Value, String> {
     // A refused connection is said at once: the Myko client would retry until the limit.
-    reachable(address, limit)?;
+    let dial = Dial::prepare(address, limit)?;
     marshal_entities::link();
     let client = MykoClient::new_with_auto_reconnect(false);
-    let sessions = client.watch_query_state::<GetAllSessions>(GetAllSessions {});
+    // Raw, so the fields `marshal-entities` 0.60.2 doesn't have are read too (RAL-258).
+    let sessions = client.watch_query_raw_state(all_sessions_raw());
     let nicknames = client.watch_query_state::<GetAllSessionNicknames>(GetAllSessionNicknames {});
     let members = client.watch_query_state::<GetAllRoomMembers>(GetAllRoomMembers {});
     let watchers = client.watch_query_state::<GetAllWakeWatchers>(GetAllWakeWatchers {});
-    client.set_address(Some(address.to_owned()));
+    dial.apply(&client);
     let until = Instant::now() + limit;
     let result = loop {
         let errors: Vec<String> = [
@@ -123,8 +125,10 @@ pub fn roster_at(address: &str, limit: Duration) -> Result<Value, String> {
             && members.ready().get()
             && watchers.ready().get();
         if ready {
-            break Ok(shape(
-                &sessions.items().get(),
+            let (rows, limits) = decode_sessions(&sessions.items().get());
+            break Ok(shape_with(
+                &rows,
+                &limits,
                 &nicknames.items().get(),
                 &members.items().get(),
                 &watchers.items().get(),
@@ -132,15 +136,64 @@ pub fn roster_at(address: &str, limit: Duration) -> Result<Value, String> {
             ));
         }
         if Instant::now() >= until {
-            break Err(format!(
+            break Err(dial.explain(format!(
                 "no roster from the daemon at {address} within {}s: it's unreachable or didn't answer",
                 limit.as_secs()
-            ));
+            )));
         }
         std::thread::sleep(Duration::from_millis(20));
     };
     client.close();
     result
+}
+
+/// A session parked on its usage limit (Marshal's MAR-165): when its last turn ended on the limit,
+/// and when the limit resets, if Marshal could tell. Read from the session row's own JSON, since
+/// `marshal-entities` 0.60.2, which Rally decodes the roster with, doesn't have these fields; a
+/// daemon from before MAR-165 has none, and nothing reads limited (RAL-258).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UsageLimit {
+    pub since_ms: i64,
+    pub until_ms: Option<i64>,
+}
+
+impl UsageLimit {
+    /// The limit on one raw session row: its `usageLimitedAt`, and `usageLimitedUntil` beside it.
+    pub fn of(row: &Value) -> Option<Self> {
+        Some(Self {
+            since_ms: row.get("usageLimitedAt")?.as_i64()?,
+            until_ms: row.get("usageLimitedUntil").and_then(Value::as_i64),
+        })
+    }
+}
+
+/// `GetAllSessions` as a raw query, so its rows come as JSON (RAL-258).
+fn all_sessions_raw() -> myko::wire::WrappedQuery {
+    use myko::prelude::{QueryId as _, QueryItemType as _};
+    let query = GetAllSessions {};
+    myko::wire::WrappedQuery {
+        query: serde_json::to_value(&query).unwrap_or_else(|_| json!({})),
+        query_id: query.query_id(),
+        query_item_type: GetAllSessions::query_item_type_static(),
+        window: None,
+    }
+}
+
+/// Raw session rows as `marshal-entities` sessions, with the usage limits they carry by session
+/// id. A row that won't decode is left out, as the typed query would have.
+pub fn decode_sessions(raw: &[Value]) -> (Vec<Arc<Session>>, HashMap<String, UsageLimit>) {
+    let mut sessions = Vec::new();
+    let mut limits = HashMap::new();
+    for row in raw {
+        let Ok(session) = serde_json::from_value::<Session>(row.clone()) else {
+            continue;
+        };
+        if let Some(limit) = UsageLimit::of(row) {
+            limits.insert(session.id.0.to_string(), limit);
+        }
+        sessions.push(Arc::new(session));
+    }
+    (sessions, limits)
 }
 
 /// The `kind` Rally's own sessions declare, so no reader takes one for a team.
@@ -198,16 +251,18 @@ pub fn send(command: &str, to: &str, body: &str) -> Sent {
 
 /// [`send`] to the daemon at `address`, as the session `id` started in `cwd`, within `limit`.
 pub fn send_at(address: &str, id: &str, cwd: &str, to: &str, body: &str, limit: Duration) -> Sent {
-    if let Err(why) = reachable(address, limit) {
-        return Sent::NotHere(why);
-    }
+    let dial = match Dial::prepare(address, limit) {
+        Ok(dial) => dial,
+        Err(why) => return Sent::NotHere(why),
+    };
     marshal_entities::link();
     let until = Instant::now() + limit;
     let client = MykoClient::new_with_auto_reconnect(false);
-    let sessions = client.watch_query_state::<GetAllSessions>(GetAllSessions {});
+    // Raw, for each session's usage limit beside the 0.60.2 decode (RAL-258).
+    let sessions = client.watch_query_raw_state(all_sessions_raw());
     let nicknames = client.watch_query_state::<GetAllSessionNicknames>(GetAllSessionNicknames {});
     let watchers = client.watch_query_state::<GetAllWakeWatchers>(GetAllWakeWatchers {});
-    client.set_address(Some(address.to_owned()));
+    dial.apply(&client);
     let sent = (|| {
         wait(until, || {
             if let Some(error) = sessions
@@ -224,13 +279,15 @@ pub fn send_at(address: &str, id: &str, cwd: &str, to: &str, body: &str, limit: 
                 .then_some(Ok(()))
         })
         .unwrap_or_else(|| {
-            Err(Sent::NotHere(format!(
+            Err(Sent::NotHere(dial.explain(format!(
                 "no roster from the daemon at {address} within {}s",
                 limit.as_secs()
-            )))
+            ))))
         })?;
-        let to_session_id = match recipient(
-            &sessions.items().get(),
+        let (rows, limits) = decode_sessions(&sessions.items().get());
+        let to_session_id = match recipient_with(
+            &rows,
+            &limits,
             &nicknames.items().get(),
             &watchers.items().get(),
             now_ms(),
@@ -239,8 +296,16 @@ pub fn send_at(address: &str, id: &str, cwd: &str, to: &str, body: &str, limit: 
             Ok(id) => id,
             Err(why) => return Err(Sent::NotHere(why)),
         };
-        let me = register_service(&client, &sessions, id, cwd, "sending", until, limit)
-            .map_err(Sent::NotHere)?;
+        let me = register_service(
+            &client,
+            &|| decode_sessions(&sessions.items().get()).0,
+            id,
+            cwd,
+            "sending",
+            until,
+            limit,
+        )
+        .map_err(Sent::NotHere)?;
         let result = client.send_command::<SendMessage, SendMessageResult>(&SendMessage {
             to_session_id: to_session_id.clone(),
             response_required: false,
@@ -278,7 +343,7 @@ pub fn send_at(address: &str, id: &str, cwd: &str, to: &str, body: &str, limit: 
 /// command's caller, by that binding. `doing` finishes its task line, "Rally's digest sending".
 fn register_service(
     client: &MykoClient,
-    sessions: &myko::client::ListWatch<Arc<Session>>,
+    sessions: &dyn Fn() -> Vec<Arc<Session>>,
     id: &str,
     cwd: &str,
     doing: &str,
@@ -318,9 +383,7 @@ fn register_service(
     let registered = client.send_command::<RegisterSession, ()>(&RegisterSession { session });
     wait(until, || match registered.get() {
         Some(Err(error)) => Some(Err(format!("the daemon refused Rally's session: {error}"))),
-        Some(Ok(())) => sessions
-            .items()
-            .get()
+        Some(Ok(())) => sessions()
             .iter()
             .any(|s| s.id == me && s.client_id.is_some())
             .then_some(Ok(())),
@@ -386,12 +449,12 @@ impl DaemonRooms {
         doing: &str,
         work: impl FnOnce(&MykoClient, Instant) -> Result<T, String>,
     ) -> Result<T, String> {
-        reachable(&self.address, self.limit)?;
+        let dial = Dial::prepare(&self.address, self.limit)?;
         marshal_entities::link();
         let until = Instant::now() + self.limit;
         let client = MykoClient::new_with_auto_reconnect(false);
         let sessions = client.watch_query_state::<GetAllSessions>(GetAllSessions {});
-        client.set_address(Some(self.address.clone()));
+        dial.apply(&client);
         let done = (|| {
             wait(until, || {
                 if let Some(error) = sessions.error().get() {
@@ -403,14 +466,20 @@ impl DaemonRooms {
                 sessions.ready().get().then_some(Ok(()))
             })
             .unwrap_or_else(|| {
-                Err(format!(
+                Err(dial.explain(format!(
                     "no roster from the daemon at {} within {}s",
                     self.address,
                     self.limit.as_secs()
-                ))
+                )))
             })?;
             let me = register_service(
-                &client, &sessions, &self.id, &self.cwd, doing, until, self.limit,
+                &client,
+                &|| sessions.items().get(),
+                &self.id,
+                &self.cwd,
+                doing,
+                until,
+                self.limit,
             )?;
             let done = work(&client, until);
             unregister_service(&client, me);
@@ -428,6 +497,18 @@ pub fn room_rows(
     watchers: &[Arc<WakeWatcher>],
     now_ms: i64,
 ) -> Vec<crate::rally_room::Row> {
+    room_rows_with(sessions, &HashMap::new(), nicknames, watchers, now_ms)
+}
+
+/// [`room_rows`], with each session's usage limit by id (RAL-258): a limited session is never
+/// stale, as [`reach`] has it.
+pub fn room_rows_with(
+    sessions: &[Arc<Session>],
+    limits: &HashMap<String, UsageLimit>,
+    nicknames: &[Arc<SessionNickname>],
+    watchers: &[Arc<WakeWatcher>],
+    now_ms: i64,
+) -> Vec<crate::rally_room::Row> {
     sessions
         .iter()
         .map(|s| {
@@ -438,7 +519,7 @@ pub fn room_rows(
                     .iter()
                     .find(|n| n.id.0.as_ref() == id)
                     .map_or_else(|| marshal_entities::nickname(id), |n| n.nickname.clone()),
-                reach: reach_of(s, watchers, now_ms),
+                reach: reach_of(s, limits, watchers, now_ms),
                 service: s.kind.as_deref() == Some(SERVICE_KIND),
             }
         })
@@ -488,15 +569,15 @@ impl DaemonRooms {
 
 impl crate::rally_room::Rooms for DaemonRooms {
     fn roster(&self) -> Result<Vec<crate::rally_room::Row>, String> {
-        reachable(&self.address, self.limit)?;
+        let dial = Dial::prepare(&self.address, self.limit)?;
         marshal_entities::link();
         let until = Instant::now() + self.limit;
         let client = MykoClient::new_with_auto_reconnect(false);
-        let sessions = client.watch_query_state::<GetAllSessions>(GetAllSessions {});
+        let sessions = client.watch_query_raw_state(all_sessions_raw());
         let nicknames =
             client.watch_query_state::<GetAllSessionNicknames>(GetAllSessionNicknames {});
         let watchers = client.watch_query_state::<GetAllWakeWatchers>(GetAllWakeWatchers {});
-        client.set_address(Some(self.address.clone()));
+        dial.apply(&client);
         let rows = wait(until, || {
             if let Some(error) = sessions
                 .error()
@@ -511,8 +592,10 @@ impl crate::rally_room::Rooms for DaemonRooms {
             }
             (sessions.ready().get() && nicknames.ready().get() && watchers.ready().get()).then(
                 || {
-                    Ok(room_rows(
-                        &sessions.items().get(),
+                    let (rows, limits) = decode_sessions(&sessions.items().get());
+                    Ok(room_rows_with(
+                        &rows,
+                        &limits,
                         &nicknames.items().get(),
                         &watchers.items().get(),
                         now_ms(),
@@ -521,11 +604,11 @@ impl crate::rally_room::Rooms for DaemonRooms {
             )
         })
         .unwrap_or_else(|| {
-            Err(format!(
+            Err(dial.explain(format!(
                 "no roster from the daemon at {} within {}s",
                 self.address,
                 self.limit.as_secs()
-            ))
+            )))
         });
         client.close();
         rows
@@ -617,31 +700,49 @@ pub const HOOK_ACTIVE_WITHIN_MS: i64 = 10 * 60 * 1000;
 pub enum Reach {
     /// Nothing live backs it: a hook-only leftover.
     Stale,
+    /// Nothing live backs it now, but it's parked on its usage limit (MAR-165, RAL-258): Marshal
+    /// holds its mail until it runs again, so it's still the session a name means.
+    Limited,
     /// No shim and no wait, but a hook reached the daemon within [`HOOK_ACTIVE_WITHIN_MS`].
     Hooked,
     /// Bound to a shim's connection with a real pid, or holding a wait the daemon has now.
     Live,
 }
 
-/// A row's [`Reach`], from what the roster records of it and its latest hook stamp.
-pub fn reach(bound_with_pid: bool, waiting: bool, last_hook_at: Option<i64>, now_ms: i64) -> Reach {
+/// A row's [`Reach`], from what the roster records of it, its latest hook stamp, and whether it's
+/// parked on its usage limit (RAL-258), which only keeps a row that would be stale from being so.
+pub fn reach(
+    bound_with_pid: bool,
+    waiting: bool,
+    last_hook_at: Option<i64>,
+    limited: bool,
+    now_ms: i64,
+) -> Reach {
     if bound_with_pid || waiting {
         Reach::Live
     } else if last_hook_at.is_some_and(|at| now_ms.saturating_sub(at) < HOOK_ACTIVE_WITHIN_MS) {
         Reach::Hooked
+    } else if limited {
+        Reach::Limited
     } else {
         Reach::Stale
     }
 }
 
 /// A session's [`Reach`] on a roster read at `now_ms`.
-fn reach_of(session: &Session, watchers: &[Arc<WakeWatcher>], now_ms: i64) -> Reach {
+fn reach_of(
+    session: &Session,
+    limits: &HashMap<String, UsageLimit>,
+    watchers: &[Arc<WakeWatcher>],
+    now_ms: i64,
+) -> Reach {
     reach(
         session.client_id.is_some() && session.pid != 0,
         watchers
             .iter()
             .any(|w| w.id.0.as_ref() == session.id.0.as_ref() && w.until > now_ms),
         session.last_activity_at.max(session.last_tool_at),
+        limits.contains_key(session.id.0.as_ref()),
         now_ms,
     )
 }
@@ -650,6 +751,20 @@ fn reach_of(session: &Session, watchers: &[Arc<WakeWatcher>], now_ms: i64) -> Re
 /// is. A name two sessions hold is refused rather than guessed.
 pub fn recipient(
     sessions: &[Arc<Session>],
+    nicknames: &[Arc<SessionNickname>],
+    watchers: &[Arc<WakeWatcher>],
+    now_ms: i64,
+    to: &str,
+) -> Result<SessionId, String> {
+    recipient_with(sessions, &HashMap::new(), nicknames, watchers, now_ms, to)
+}
+
+/// [`recipient`], with each session's usage limit by id (RAL-258): a session parked on its limit
+/// is still the one its name means, never a stale leftover; Marshal holds the message until it
+/// runs again.
+pub fn recipient_with(
+    sessions: &[Arc<Session>],
+    limits: &HashMap<String, UsageLimit>,
     nicknames: &[Arc<SessionNickname>],
     watchers: &[Arc<WakeWatcher>],
     now_ms: i64,
@@ -680,13 +795,13 @@ pub fn recipient(
     // over one only hooked lately. As `shims::stale` has it.
     let best = named
         .iter()
-        .map(|s| reach_of(s, watchers, now_ms))
+        .map(|s| reach_of(s, limits, watchers, now_ms))
         .max()
         .unwrap_or(Reach::Stale);
     let stale_only = !named.is_empty() && best == Reach::Stale;
     let named: Vec<&&Arc<Session>> = named
         .into_iter()
-        .filter(|s| best > Reach::Stale && reach_of(s, watchers, now_ms) == best)
+        .filter(|s| best > Reach::Stale && reach_of(s, limits, watchers, now_ms) == best)
         .collect();
     match named.as_slice() {
         [one] => Ok(one.id.clone()),
@@ -771,6 +886,142 @@ pub fn route(designated: &str, open_rally: &Value, live: &[String]) -> Result<Ro
     }
 }
 
+/// What a connection to the daemon dials, and the bearer it presents (RAL-252). A plain `ws://`
+/// address is dialled as it is, with the bearer only when it's this host ([`plain_bearer`]). A `wss://` one is a `marshal-daemon
+/// --tls`: it needs the daemon's certificate pinned and a token, read the way `marshal-shim` reads
+/// them (`marshal-tls`): the pin from `MARSHAL_TLS_PIN`, `marshal/tls-pin` or the pairing; the
+/// token from `MARSHAL_TOKEN`, the pairing or the daemon host's `marshal/local-token`. myko's
+/// client then dials a pinned loopback tunnel to the daemon.
+struct Dial {
+    address: String,
+    bearer: Option<String>,
+    /// For `wss://`: the daemon's `host:port` and the pin, to say why a connection failed.
+    tls: Option<(String, marshal_tls::Pin)>,
+}
+
+/// The bearer for a plain `ws://` address: this machine's, only when the address is this host
+/// (`marshal-tls`'s rule, as the shim and marshal-launch apply it), since on the network it would
+/// go in clear. A plain daemon checks no token, so sending one changes nothing there.
+fn plain_bearer(address: &str, sources: &marshal_tls::Sources<'_>) -> Option<String> {
+    marshal_tls::Dial::Plain(address.to_owned())
+        .carries_bearer()
+        .then(|| marshal_tls::bearer(sources))
+        .flatten()
+}
+
+/// Never prints the bearer itself.
+impl std::fmt::Debug for Dial {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Dial")
+            .field("address", &self.address)
+            .field("bearer", &self.bearer.as_ref().map(|_| "<set>"))
+            .field("tls", &self.tls)
+            .finish()
+    }
+}
+
+impl Dial {
+    /// For a plain address, checks something answers at it within `limit`, as before. For `wss://`,
+    /// reads the pin and the bearer and starts the tunnel, without connecting to the daemon: the
+    /// first connection is the real one, so the daemon's TLS front logs nothing for a probe, and
+    /// [`Self::explain`] says why when it fails. `Err` says what's missing, naming what to fix.
+    fn prepare(address: &str, limit: Duration) -> Result<Self, String> {
+        Self::prepare_from(address, limit, &marshal_tls::Sources::system())
+    }
+
+    fn prepare_from(
+        address: &str,
+        limit: Duration,
+        sources: &marshal_tls::Sources<'_>,
+    ) -> Result<Self, String> {
+        let Some((authority, _)) = marshal_tls::split_wss(address) else {
+            reachable(address, limit)?;
+            return Ok(Self {
+                address: address.to_owned(),
+                bearer: plain_bearer(address, sources),
+                tls: None,
+            });
+        };
+        marshal_tls::install_provider();
+        let pin = marshal_tls::pin(sources)
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| marshal_tls::no_pin_message(address, sources))?;
+        let bearer = marshal_tls::bearer(sources).ok_or_else(|| {
+            format!(
+                "no bearer token for {address}: pair this machine (`marshal-shim pair <code>`), \
+                 or set MARSHAL_TOKEN"
+            )
+        })?;
+        match marshal_tls::dial(address, sources).map_err(|error| error.to_string())? {
+            marshal_tls::Dial::Tunnel(tunnel) => Ok(Self {
+                address: tunnel,
+                bearer: Some(bearer),
+                tls: Some((authority, pin)),
+            }),
+            marshal_tls::Dial::Plain(_) | marshal_tls::Dial::NoPin(_) => {
+                Err(marshal_tls::no_pin_message(address, sources))
+            }
+        }
+    }
+
+    /// Why a connection made through this dial failed: for `wss://`, a pinned handshake with the
+    /// daemon, so a wrong pin is said as one with where it came from, and an unreachable daemon as
+    /// unreachable (through the tunnel, both only look like a refused connection). Otherwise, or
+    /// when the handshake succeeds (the daemon is there but didn't answer), `failed` as it is.
+    fn explain(&self, failed: String) -> String {
+        match &self.tls {
+            Some((authority, pin)) => match handshake(authority, pin, EXPLAIN_LIMIT) {
+                Err(why) => why,
+                Ok(()) => failed,
+            },
+            None => failed,
+        }
+    }
+
+    /// Points `client` at the daemon, with the bearer when there is one.
+    fn apply(&self, client: &MykoClient) {
+        if let Some(token) = &self.bearer
+            && let Err(error) = client.set_bearer_token(token.clone())
+        {
+            eprintln!("rally: marshal: can't set the bearer token: {error}");
+        }
+        client.set_address(Some(self.address.clone()));
+    }
+}
+
+/// How long [`Dial::explain`]'s handshake may take.
+const EXPLAIN_LIMIT: Duration = Duration::from_secs(5);
+
+/// A TLS handshake with the daemon at `authority`, pinned: a wrong pin is said here, with where it
+/// came from, since through the tunnel it would only look like a refused connection.
+fn handshake(authority: &str, pin: &marshal_tls::Pin, limit: Duration) -> Result<(), String> {
+    use std::net::{TcpStream, ToSocketAddrs as _};
+    let unreachable =
+        |why: String| format!("the daemon at wss://{authority} couldn't be reached ({why})");
+    let addrs: Vec<_> = authority
+        .to_socket_addrs()
+        .map_err(|error| unreachable(error.to_string()))?
+        .collect();
+    let mut last = String::from("no address");
+    for addr in addrs {
+        match TcpStream::connect_timeout(&addr, limit) {
+            Ok(tcp) => {
+                return marshal_tls::connect_https_pinned(tcp, &pin.value)
+                    .map(drop)
+                    .map_err(|error| {
+                        format!(
+                            "{}; the pin is from {}",
+                            marshal_tls::handshake_failure(authority, &error),
+                            pin.source
+                        )
+                    });
+            }
+            Err(error) => last = error.to_string(),
+        }
+    }
+    Err(unreachable(last))
+}
+
 /// `Err` when nothing accepts a TCP connection at `address`'s host and port within `limit`.
 fn reachable(address: &str, limit: Duration) -> Result<(), String> {
     use std::net::{TcpStream, ToSocketAddrs as _};
@@ -819,6 +1070,27 @@ pub fn shape(
     watchers: &[Arc<WakeWatcher>],
     now_ms: i64,
 ) -> Value {
+    shape_with(
+        sessions,
+        &HashMap::new(),
+        nicknames,
+        members,
+        watchers,
+        now_ms,
+    )
+}
+
+/// [`shape`], with each session's usage limit (RAL-258) by session id: a limited session's wake
+/// is `limited`, as Marshal's own roster says it, and `recorded.usage_limited` gives when and,
+/// when known, when it resets. A session not in `limits` reads as before.
+pub fn shape_with(
+    sessions: &[Arc<Session>],
+    limits: &HashMap<String, UsageLimit>,
+    nicknames: &[Arc<SessionNickname>],
+    members: &[Arc<RoomMember>],
+    watchers: &[Arc<WakeWatcher>],
+    now_ms: i64,
+) -> Value {
     let services = sessions
         .iter()
         .filter(|s| s.kind.as_deref() == Some(SERVICE_KIND))
@@ -844,11 +1116,15 @@ pub fn shape(
                 .filter(|w| w.id.0.as_ref() == id && w.until > now_ms)
                 .map(|w| w.until)
                 .max();
-            let wake = marshal_entities::wake_state(session, watchers, now_ms);
+            let limit = limits.get(id);
+            let wake = match limit {
+                Some(_) => "limited",
+                None => marshal_entities::wake_state(session, watchers, now_ms).as_str(),
+            };
             json!({
                 "session_id": id,
                 "nickname": nickname,
-                "wake": wake.as_str(),
+                "wake": wake,
                 "rooms": rooms,
                 "declared": {
                     "pid": session.pid,
@@ -871,6 +1147,7 @@ pub fn shape(
                     "bound_to_connection": session.client_id.is_some(),
                     "waiting": waiting_until.is_some(),
                     "waiting_until": waiting_until,
+                    "usage_limited": limit.map(|l| json!({"since": l.since_ms, "until": l.until_ms})),
                 },
             })
         })
@@ -1087,8 +1364,98 @@ mod tests {
         assert_eq!(reach_of_row("h-11"), Reach::Stale);
         assert_eq!(reach_of_row("s-new"), Reach::Live);
         // A tool stamp counts as a hook too.
-        assert_eq!(reach(false, false, Some(now - 60_000), now), Reach::Hooked);
-        assert_eq!(reach(false, true, None, now), Reach::Live);
+        assert_eq!(
+            reach(false, false, Some(now - 60_000), false, now),
+            Reach::Hooked
+        );
+        assert_eq!(reach(false, true, None, false, now), Reach::Live);
+    }
+
+    /// RAL-258: a raw row carrying MAR-165's two fields decodes as before and gives its limit; one
+    /// without them, as from a daemon before MAR-165, gives none. A limited row reads `wake:
+    /// limited` with `recorded.usage_limited`, as the shim's roster does; a limited session only
+    /// hooks registered, long past the 10 minutes, is still reached by name and in the room, but a
+    /// live session holding the same name wins over it.
+    #[test]
+    fn a_row_carrying_the_usage_limit_is_limited_everywhere_rally_reads_it() {
+        let now = 100 * 60_000;
+        let raw = |id: &str, extra: Value| {
+            let mut row = json!({"id": id, "pid": 0, "cwd": "/w", "connectedAt": 1,
+                                 "lastActivityAt": now - 120 * 60_000});
+            for (k, v) in extra.as_object().unwrap() {
+                row[k] = v.clone();
+            }
+            row
+        };
+        let (sessions, limits) = decode_sessions(&[
+            raw(
+                "lim",
+                json!({"usageLimitedAt": now - 60 * 60_000, "usageLimitedUntil": now + 125 * 60_000}),
+            ),
+            raw("lim-no-reset", json!({"usageLimitedAt": now - 60 * 60_000})),
+            raw("plain", json!({})),
+            json!({"not": "a session"}),
+        ]);
+        assert_eq!(sessions.len(), 3, "a row that won't decode is left out");
+        assert_eq!(
+            limits.get("lim"),
+            Some(&UsageLimit {
+                since_ms: now - 60 * 60_000,
+                until_ms: Some(now + 125 * 60_000)
+            })
+        );
+        assert_eq!(limits["lim-no-reset"].until_ms, None);
+        assert!(!limits.contains_key("plain"));
+
+        let shaped = shape_with(&sessions, &limits, &[], &[], &[], now);
+        let row = |id: &str| {
+            shaped["sessions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["session_id"] == id)
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(row("lim")["wake"], "limited");
+        assert_eq!(
+            row("lim")["recorded"]["usage_limited"],
+            json!({"since": now - 60 * 60_000, "until": now + 125 * 60_000})
+        );
+        assert_eq!(
+            row("lim-no-reset")["recorded"]["usage_limited"]["until"],
+            Value::Null
+        );
+        assert_ne!(row("plain")["wake"], "limited");
+        assert_eq!(row("plain")["recorded"]["usage_limited"], Value::Null);
+        // The viewer's rule reads the same rows: the limited one isn't stale, the plain one is.
+        assert_eq!(crate::shims::stale_at(&row("lim"), now), None);
+        assert!(crate::shims::stale_at(&row("plain"), now).is_some());
+
+        let nick = |id: &str, name: &str| -> Arc<SessionNickname> {
+            Arc::new(serde_json::from_value(json!({"id": id, "nickname": name})).unwrap())
+        };
+        let mut live = session("live");
+        live.client_id = Some(myko::entities::client::ClientId(Arc::from("c")));
+        let mut all = sessions.clone();
+        all.push(Arc::new(live));
+        let names = [
+            nick("lim", "parked"),
+            nick("plain", "leftover"),
+            nick("lim-no-reset", "restarted"),
+            nick("live", "restarted"),
+        ];
+        let to = |name: &str| recipient_with(&all, &limits, &names, &[], now, name);
+        assert_eq!(to("parked").unwrap().0.as_ref(), "lim");
+        assert!(to("leftover").unwrap_err().contains("only a stale row"));
+        assert_eq!(to("restarted").unwrap().0.as_ref(), "live");
+        // Without the limits, as from an old daemon, the parked one is a stale leftover.
+        assert!(recipient(&all, &names, &[], now, "parked").is_err());
+        let rows = room_rows_with(&all, &limits, &names, &[], now);
+        let reach_of_row = |id: &str| rows.iter().find(|r| r.session_id == id).unwrap().reach;
+        assert_eq!(reach_of_row("lim"), Reach::Limited);
+        assert_eq!(reach_of_row("plain"), Reach::Stale);
+        assert_eq!(reach_of_row("live"), Reach::Live);
     }
 
     #[test]
@@ -1118,5 +1485,67 @@ mod tests {
         assert_eq!(rows[1]["nickname"], marshal_entities::nickname("s-2"));
         assert_eq!(rows[1]["recorded"]["bound_to_connection"], false);
         assert_eq!(rows[1]["recorded"]["waiting"], false);
+    }
+
+    /// RAL-252: what Rally dials. A plain address is as it was (no pin read, no bearer); a `wss://`
+    /// one with no pin, or a pin that isn't one, is refused before connecting, naming what to fix.
+    #[test]
+    fn a_tls_address_needs_a_pin_and_a_plain_one_carries_the_token_only_to_this_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("marshal");
+        std::fs::create_dir_all(&config).unwrap();
+        // The daemon host's local token: sent over TLS or to this host, never in clear elsewhere.
+        std::fs::write(config.join("local-token"), "secret\n").unwrap();
+        let files = |name: &str| vec![config.join(name)];
+        let no_env = |_: &str| None;
+        let sources = marshal_tls::Sources {
+            env: &no_env,
+            files: &files,
+        };
+
+        // Plain: dialled as it is; to this host with the token, as the shim's hooks are; an
+        // unreachable one says so as before.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let plain = format!("ws://{}", listener.local_addr().unwrap());
+        let dial = Dial::prepare_from(&plain, Duration::from_secs(2), &sources).unwrap();
+        assert_eq!(dial.address, plain);
+        assert_eq!(dial.bearer.as_deref(), Some("secret"));
+        assert!(!format!("{dial:?}").contains("secret"), "{dial:?}");
+        for (address, carries) in [
+            ("ws://localhost:6155", true),
+            ("ws://[::1]:6155", true),
+            ("ws://murph:6155", false),
+            ("ws://192.168.1.245:6155", false),
+            ("ws://localhost.example.org:6155", false),
+        ] {
+            assert_eq!(
+                plain_bearer(address, &sources).is_some(),
+                carries,
+                "{address}"
+            );
+        }
+        drop(listener);
+        let gone = Dial::prepare_from(&plain, Duration::from_secs(2), &sources).unwrap_err();
+        assert!(gone.contains("couldn't be reached"), "{gone}");
+
+        // TLS with no pin: names the file to put it in, without connecting.
+        let tls = "wss://127.0.0.1:1";
+        let none = Dial::prepare_from(tls, Duration::from_secs(2), &sources).unwrap_err();
+        assert_eq!(
+            none,
+            format!(
+                "no TLS pin for {tls}: set MARSHAL_TLS_PIN, or put the daemon's fingerprint in {}",
+                config.join("tls-pin").display()
+            )
+        );
+
+        // A pin variable that isn't a fingerprint is refused, naming the variable.
+        let bad_env = |name: &str| (name == "MARSHAL_TLS_PIN").then(|| "nothex".to_owned());
+        let sources = marshal_tls::Sources {
+            env: &bad_env,
+            files: &files,
+        };
+        let bad = Dial::prepare_from(tls, Duration::from_secs(2), &sources).unwrap_err();
+        assert_eq!(bad, "MARSHAL_TLS_PIN isn't a 64-character hex fingerprint");
     }
 }

@@ -172,7 +172,7 @@ runs past the window. Reaching the page from a phone is a separate matter, RAL-3
   default it's `marshal`: the viewer reads Marshal's daemon itself as a Myko client (RAL-199, `src/marshal.rs`),
   at the address `marshal-shim` would use (the first line of `~/.config/marshal/daemon-address`, then
   `MARSHAL_DAEMON_ADDRESS`, then `MYKO_ADDRESS`, then `ws://localhost:6155`; `RALLY_MARSHAL_ADDRESS` overrides
-  them all). It only reads, and puts no row on the roster. Any other entry is a shim command, run as
+  them all; a `wss://` one is reached with the shim's pin and token, as docs/service.md says, RAL-252). It only reads, and puts no row on the roster. Any other entry is a shim command, run as
   `<command> roster`; Muster is retired and upstream `marshal-shim` 0.60.2 has no `roster`, so neither is listed
   by default. Each row says which roster it came from ("via marshal-shim"); a
   session on both is shown once, from the more recently active, saying it's also on the other. The panel says which
@@ -195,7 +195,10 @@ runs past the window. Reaching the page from a phone is a separate matter, RAL-3
   roster since" instead. A stale row's "busy" never shows under "Now". `rally stalls`, `wake` and `brief` use
   the same rule (`shims::stale`): a stale row is never taken for a team's live session, and their reports
   count them as `stale_sessions`. So do `rally wake`'s send and the rally's room under `--rally-rooms`
-  (`marshal::reach`), where a live row holding a name wins over one only hooked lately.
+  (`marshal::reach`), where a live row holding a name wins over one only hooked lately. A session parked on its
+  usage limit (`wake: limited`, recorded by the daemon, MAR-165) is never stale: its row says when the limit
+  resets, as a time of day, when Marshal knows it, and it's still reached by name and in the room, below a live
+  or lately hooked row holding the same name (RAL-258).
 - **Evidence** (RAL-27), under the ledger's figures, lists each story in review or verified with its latest
   submission: the evidence the team gave, labelled declared, and Rally's own check of that submission
   (whether the commit exists, names the story, and what its CI says, or why it wasn't checked), labelled

@@ -1889,16 +1889,22 @@ pub fn shape_roster(value: &Value, read_at_ms: u64) -> Value {
                 (&session["recorded"], "recorded")
             };
             let connection = connection.is_object().then(|| {
-                json!({
+                let mut shown = json!({
                     "label": connection_label,
                     "bound_to_connection": connection["bound_to_connection"],
                     "waiting": connection["waiting"],
                     "waiting_until": connection["waiting_until"],
-                })
+                });
+                // Parked on its usage limit, and when it resets if known (MAR-165, RAL-258);
+                // left out for a session that isn't.
+                if connection["usage_limited"].is_object() {
+                    shown["usage_limited"] = connection["usage_limited"].clone();
+                }
+                shown
             });
-            // Only `waiting` comes from the daemon, from that same block. The other wake values
-            // are worked out from what the session declared.
-            let wake_label = if session["wake"] == "waiting" {
+            // Only `waiting` and `limited` (RAL-258) come from the daemon, from that same block.
+            // The other wake values are worked out from what the session declared.
+            let wake_label = if session["wake"] == "waiting" || session["wake"] == "limited" {
                 connection_label
             } else {
                 "declared"

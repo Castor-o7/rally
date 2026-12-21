@@ -29,6 +29,12 @@ For each project in the projects list (`--projects`, or the defaults in `web/pro
    stories waits on, that story comes back first, so the team is woken straight away.
 6. **A team that can't be woken** (every session `wake: none`) is reported as such, as a prompt to ask the team
    or the operator, never as a sign it's gone. Nothing is sent to it.
+7. **A team at its usage limit** (every session `wake: limited`: its last turn ended on the limit and it hasn't run
+   since, Marshal's MAR-165) is reported as `limited`, with `limited_until_ms` and the reset as a time of day (UTC, with the date when it isn't today) when
+   Marshal knows it, checked before the rest: a message would only wait in a session that runs nothing until then
+   (RAL-258). Nothing is sent. A team with one limited session and one that isn't is woken through the one that
+   isn't. Rally reads the limit from the daemon's session rows beside its `marshal-entities` 0.60.2 decode, which
+   drops the fields; a daemon from before MAR-165 has none, and nothing reads limited.
 
 The digest reads "Rally suggests your next story, team rally: RAL-55: … (why)", points to `rally next`, says it's
 coordination, not an order, and carries the untrusted-text notice, since story titles come from roadmaps that
