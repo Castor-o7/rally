@@ -434,6 +434,7 @@ const FAKE_GH: &str = r#"#!/bin/sh
 case "$*" in
   *commits/HEAD*) echo 0123456789abcdef0123456789abcdef01234567 ;;
   *graphql*blame*) printf '[{"startingLine":1,"endingLine":2,"commit":{"committedDate":"2026-10-29T08:00:00Z","message":"<script>alert(6)</script>"}},{"startingLine":3,"endingLine":3,"commit":{"committedDate":"2026-10-30T12:00:00Z"}},{"startingLine":4,"endingLine":4,"commit":{"committedDate":"<img src=x onerror=alert(7)>"}}]' ;;
+  *graphql*docs/roadmap.d*) printf '{"data":{"repository":{"object":{"entries":[{"name":"RAL-4.md","object":{"text":"- [ ] **RAL-4: From its own file <img src=x onerror=alert(9)>**\\n"}},{"name":"README.md","object":{"text":"- [ ] **RAL-5: not a story file**\\n"}}]}}}}' ;;
   *graphql*docs/muster/watchman*) printf '2026-11-03.md\n' ;;
   *graphql*docs/muster*) printf '2026-11-02.md\n2026-11-03.md\nnotes.md\n' ;;
   *contents/docs/muster/watchman/2026-11-03.md*) printf '<script>alert(8)</script> the whole muster' ;;
@@ -497,9 +498,20 @@ fn a_project_page_s_summary_stories_and_pr_titles_arrive_only_as_json_data() {
         value["muster_summary"]["text"],
         "<script>alert(8)</script> the whole muster"
     );
+    // RAL-251: a story's entry in its own file under docs/roadmap.d reaches the page as the file's
+    // do, after them, counted in the ticks and the percent; a file not named for a story doesn't.
+    assert_eq!(
+        project["stories"][3]["title"],
+        "From its own file <img src=x onerror=alert(9)>"
+    );
+    assert_eq!(project["stories"].as_array().unwrap().len(), 4, "{project}");
+    assert_eq!(project["boxes"]["total"], 4, "{project}");
+    assert_eq!(project["boxes"]["ticked"], 2, "{project}");
     for path in ["/", "/app.js"] {
         let page = get(&viewer, path).1;
-        for attack in ["alert(3)", "alert(4)", "alert(5)", "alert(6)", "alert(7)"] {
+        for attack in [
+            "alert(3)", "alert(4)", "alert(5)", "alert(6)", "alert(7)", "alert(9)",
+        ] {
             assert!(!page.contains(attack), "{path} carries {attack}");
         }
     }

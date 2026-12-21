@@ -54,6 +54,7 @@ pub mod record;
 pub mod records;
 pub mod resume;
 pub mod retry;
+pub mod roadmap_d;
 pub mod roadmaps;
 #[doc(hidden)]
 pub mod scratch_pg;

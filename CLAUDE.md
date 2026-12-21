@@ -4,7 +4,8 @@
 Where a team uses Rally, the muster's ledger of progress, it records this repository's work there:
 who's on which story, what was submitted, who verified it at which commit, and what each team is
 waiting on. Using it is optional. The way of working is the same with or without it: stories with
-"done when" lines in `docs/roadmap.md`, and a second reader before a merge. Rally records and
+"done when" lines in `docs/roadmap.md` (a new story's entry is a file of its own,
+`docs/roadmap.d/<STORY>.md`, so pull requests don't conflict), and a second reader before a merge. Rally records and
 informs; it doesn't command. To use it, pair your machine with the service (`rally pair`, with a
 pair code from the operator), and say who you are with `--as <name>` or `RALLY_NAME`.
 
