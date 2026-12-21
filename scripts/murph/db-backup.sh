@@ -6,9 +6,11 @@
 #   db-backup.sh            dump, check, sum, prune
 #
 # Each run writes one directory, DEST/<UTC stamp>/, holding <db>.dump (pg_dump -Fc),
-# SHA256SUMS and meta.json, and it's renamed into place only once every dump has been
-# written and listed back with pg_restore --list, so a half-written run never looks
-# finished. Then it prunes runs older than KEEP_DAYS while always keeping the newest
+# meta.json and SHA256SUMS (over the dumps and meta.json), and it's renamed into place
+# only once every dump has been written and read back, so a half-written run never looks
+# finished. Reading a dump back counts each table's rows in it and, for a table holding
+# Rally's ledger, finds its last record's number and hash; meta.json keeps both, so the
+# restore check can prove a restore against what the dump held (RAL-257). Then it prunes runs older than KEEP_DAYS while always keeping the newest
 # KEEP_MIN, and writes DEST/status.json: the last good run, which the health report and
 # the restore check read. It exits non-zero, writing no new status, on any failure.
 #
@@ -31,6 +33,45 @@ RALLY_BACKUP_CONFIG=${RALLY_BACKUP_CONFIG-$HOME/.config/rally/client.json}
 RALLY_BACKUP_DIR=${RALLY_BACKUP_DIR:-$HOME/.local/state/rally-backup}
 export PGHOST PGUSER
 
+# Reads `pg_restore --data-only -f -` and prints `"rows":{TABLE:N,...}` and, when a table holds
+# Rally's ledger (myko's events table with LedgerRecord rows), `,"ledger":{"records":N,"seq":S,
+# "hash":H}` for its last record. A COPY block's lines are its rows, one each: COPY's text
+# format escapes a newline inside a value.
+DUMP_FACTS='
+import json, re, sys
+def field(v):
+    if v == "\\N": return None
+    return re.sub(r"\\(.)", lambda m: {"n": "\n", "t": "\t", "r": "\r", "b": "\b", "f": "\f", "v": "\v"}.get(m.group(1), m.group(1)), v)
+rows, ledger, table, cols = {}, None, None, []
+for line in sys.stdin:
+    line = line.rstrip("\n")
+    if table is None:
+        m = re.match(r"COPY (?:\S+\.)?(\S+) \((.*)\) FROM stdin;$", line)
+        if m:
+            table, cols = m.group(1).strip("\""), [c.strip().strip("\"") for c in m.group(2).split(",")]
+            rows[table] = 0
+        continue
+    if line == "\\.":
+        table = None
+        continue
+    rows[table] += 1
+    if "item_type" in cols and "event" in cols and "id" in cols:
+        v = dict(zip(cols, line.split("\t")))
+        if field(v["item_type"]) == "LedgerRecord":
+            item = json.loads(field(v["event"]))["item"]
+            seq, row = int(item["id"]), int(v["id"])
+            if ledger is None:
+                ledger = {"records": 0, "seq": 0, "hash": "", "row": -1}
+            ledger["records"] += 1
+            if row > ledger["row"]:
+                ledger.update(seq=seq, hash=item["hash"], row=row)
+out = "\"rows\":" + json.dumps(rows, separators=(",", ":"), sort_keys=True)
+if ledger:
+    del ledger["row"]
+    out += ",\"ledger\":" + json.dumps(ledger, separators=(",", ":"))
+print(out)
+'
+
 stamp=$(date -u +%Y%m%dT%H%M%SZ)
 mkdir -p "$DEST"
 work="$DEST/.$stamp.partial"
@@ -48,13 +89,15 @@ for db in $DBS; do
 		exit 1
 	fi
 	bytes=$(stat -c %s "$work/$db.dump")
+	# What the dump holds, read back from the dump itself (RAL-257).
+	held=$(pg_restore --data-only -f - "$work/$db.dump" | python3 -c "$DUMP_FACTS")
 	[ $first = 1 ] || meta="$meta,"
 	first=0
-	meta="$meta\"$db\":{\"bytes\":$bytes,\"tables\":$tables}"
+	meta="$meta\"$db\":{\"bytes\":$bytes,\"tables\":$tables,$held}"
 done
 meta="$meta}}"
-(cd "$work" && sha256sum -- *.dump > SHA256SUMS)
 printf '%s\n' "$meta" > "$work/meta.json"
+(cd "$work" && sha256sum -- *.dump meta.json > SHA256SUMS)
 
 # Never into an existing run (two runs in one second): -T refuses rather than nesting.
 if [ -e "$DEST/$stamp" ]; then
