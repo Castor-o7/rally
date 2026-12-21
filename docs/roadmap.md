@@ -1913,6 +1913,16 @@ principles named were durable, accurate and reactive. Found in rally 0x7 by plus
   several are; with no repository named, `rally head`'s rule; the default branch is `<remote>/HEAD`, and a missing
   one names `git remote set-head <remote> --auto`; with a test on a checkout whose remotes are `castor` and an
   unrelated `upstream`.
+- [ ] **RAL-253: A recently hook-active session is in the rally's room and reached by `rally wake`.** The RAL-233
+  follow-up on the watchman's triage: a session only its hooks registered (a harness without a shim, or a shim not
+  yet attached) had no shim binding and no wait, so it was stale, left out of the open rally's room and not reached
+  by name, though Marshal surfaces room mail at its next hook (MAR-134). Done when: such a row counts as reached if a
+  hook reached the daemon within 10 minutes (Marshal's MAR-139 window, from `last_activity_at` and `last_tool_at`),
+  in one rule (`marshal::reach`) used by the room's membership, `recipient` and `shims::stale`; a live row holding a
+  name wins over one only hooked lately, and two at the same reach are ambiguous and left out; tested at 9 and 11
+  minutes in each. Note: Rally decodes the roster with `marshal-entities` 0.60.2, so Castor-only fields such as
+  `last_heard_at` are dropped; moving that pin to a Castor commit would bring Marshal's myko fork beside Rally's
+  crates.io myko, so a Castor-only field is read beside the crate (as `marshal_rooms` does) instead.
 - [ ] **RAL-254: An unstamped ci-local target is of unknown age: never pruned as idle on sight, stamped, and named
   in the report.** From the read-only report on the live root (12-18): with no `.ci-local-used` stamp yet, RAL-248
   dated a target by its top folder's mtime, which a cargo target keeps from its creation, so it would have removed
