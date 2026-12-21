@@ -1283,19 +1283,27 @@ class PruneArtifactsTests(unittest.TestCase):
         ci_local.log = self.old
         self.tmp.cleanup()
 
-    def unit(self, target, crate, package, digest, days_ago, lib=False, profile="debug"):
+    def unit(self, target, crate, package, digest, days_ago, lib=False, profile="debug",
+             version=None, dep_info=None):
         """One cargo unit as cargo lays it out: its deps/ file (a test binary, or a library's
         `lib<crate>-<h>.rlib` and `.rmeta`), its `.d`, its .fingerprint/ folder under the package's
-        name, all written `days_ago`."""
+        name, all written `days_ago`. The `.d` names the sources as cargo does: a registry crate's
+        by absolute path with its version, the repository's own (no `version`) relative to the
+        workspace; `dep_info` writes that text instead."""
         p = target / profile
         made = []
         for sub in ("deps", ".fingerprint"):
             (p / sub).mkdir(parents=True, exist_ok=True)
         names = [f"lib{crate}-{digest}.rlib", f"lib{crate}-{digest}.rmeta"] if lib else [f"{crate}-{digest}"]
-        for n in names + [f"{crate}-{digest}.d"]:
+        for n in names:
             f = p / "deps" / n
             f.write_bytes(os.urandom(4096))
             made.append(f)
+        d = p / "deps" / f"{crate}-{digest}.d"
+        src = (f"/home/u/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/{package}-{version}/src/lib.rs"
+               if version else f"crates/{package}/src/lib.rs")
+        d.write_text(dep_info if dep_info is not None else f"{d}: {src}\n\n{src}:\n")
+        made.append(d)
         fp = p / ".fingerprint" / f"{package}-{digest}"
         fp.mkdir()
         (fp / "output").write_text("x")
@@ -1360,6 +1368,41 @@ class PruneArtifactsTests(unittest.TestCase):
         self.assertFalse(any(p.exists() for p in gone))
         self.assertIn("marshal/check: removed 1 superseded unit(s)", self.logged[-1])
         self.assertIn("; 1 failed, left for the next prune", self.logged[-1])
+
+    def test_a_crate_is_judged_by_name_and_version(self):
+        """RAL-261, Marshal main's lock on 12-21: syn 1.0.109, 2.0.119 and 3.0.2, getrandom 0.3.4 and
+        0.4.3. A fresh 3.x supersedes old 3.x units and never a 2.x or 1.x that main still uses."""
+        t = self.target()
+        syn1 = self.unit(t, "syn", "syn", "1" * 16, 40, lib=True, version="1.0.109")
+        syn2 = self.unit(t, "syn", "syn", "2" * 16, 40, lib=True, version="2.0.119")
+        syn3_old = self.unit(t, "syn", "syn", "3" * 16, 40, lib=True, version="3.0.2")
+        syn3 = self.unit(t, "syn", "syn", "4" * 16, 0, lib=True, version="3.0.2")
+        gr3 = self.unit(t, "getrandom", "getrandom", "5" * 16, 40, lib=True, version="0.3.4")
+        gr4_old = self.unit(t, "getrandom", "getrandom", "6" * 16, 40, lib=True, version="0.4.3")
+        gr4 = self.unit(t, "getrandom", "getrandom", "7" * 16, 1, lib=True, version="0.4.3")
+        done = ci_local.prune_artifacts(self.root, self.REPOS, remove=True, now=self.now)
+        self.assertEqual(done["targets"]["marshal/check"]["units"], 2, done)
+        self.assertFalse(any(p.exists() for p in syn3_old + gr4_old))
+        self.assertTrue(all(p.exists() for p in syn1 + syn2 + syn3 + gr3 + gr4),
+                        "an old 2.x or 1.x is another crate's build, not superseded by a 3.x")
+
+    def test_a_unit_whose_version_cant_be_read_is_left_alone_and_said(self):
+        t = self.target()
+        new = self.unit(t, "syn", "syn", "1" * 16, 0, lib=True, version="2.0.119")
+        garbled = self.unit(t, "syn", "syn", "2" * 16, 40, lib=True, dep_info="\x00\x01 not dep-info")
+        gitdep = self.unit(t, "autosocket", "autosocket", "3" * 16, 40, dep_info=(
+            "x: /home/u/.cargo/git/checkouts/autosocket-0a1b2c3d/4e5f6a7/src/lib.rs\n"))
+        self.unit(t, "autosocket", "autosocket", "4" * 16, 0, dep_info=(
+            "x: /home/u/.cargo/git/checkouts/autosocket-0a1b2c3d/9e9e9e9/src/lib.rs\n"))
+        run = t / "debug" / "build" / "syn-5555555555555555"        # a build script's run: no .d
+        run.mkdir(parents=True)
+        (run / "output").write_text("cargo:rustc-cfg=x\n")
+        os.utime(run / "output", (self.now - 40 * 86400,) * 2)
+        os.utime(run, (self.now - 40 * 86400,) * 2)
+        done = ci_local.prune_artifacts(self.root, self.REPOS, remove=True, now=self.now)
+        self.assertEqual(done["targets"]["marshal/check"], {"units": 0, "gb": 0.0, "unread": 3}, done)
+        self.assertTrue(all(p.exists() for p in new + garbled + gitdep) and run.exists())
+        self.assertIn("artifacts: marshal/check: nothing superseded; 3 left alone, version unread", self.logged)
 
     def test_a_target_a_run_holds_is_skipped_and_said(self):
         t = self.target()

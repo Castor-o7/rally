@@ -2013,3 +2013,11 @@ principles named were durable, accurate and reactive. Found in rally 0x7 by plus
   for a slot gives the slot and turn back and never starts (11:10: #187's old head, dropped at 10:54:32, ran
   its check ahead of main's when slots opened); and a test of today's shape (two busy chains, 2 slots, a
   third directory waiting) fails without the change.
+- [ ] **RAL-261: The artifact prune judges a registry crate by name and version.** From petite-alder's read of
+  the first live report (12-21): RAL-256 called a unit superseded when its crate *name* had a newer unit, but
+  Marshal main's lock holds syn 1.0.109, 2.0.119 and 3.0.2 and getrandom 0.3.4 and 0.4.3, so a fresh syn 3.x
+  listed every old 2.x and 1.x that main still used (23 units; a near-cold rebuild of marshal/check). Done
+  when: a registry unit is judged against units of its own name and version, read from the registry path in
+  its dep-info; the repository's own crates keep the rule by name; a unit whose version can't be read (a
+  build script's run, a git dependency) is left alone and counted on the line; tested with syn 1/2/3 and
+  getrandom 0.3/0.4 as main's lock has them and with unreadable dep-info; and the report rerun on Murph.
