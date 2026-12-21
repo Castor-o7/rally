@@ -483,6 +483,173 @@ fn the_rally_s_room_holds_its_live_team_and_is_closed_at_close() {
     no_service_row();
 }
 
+/// [`daemon`], with its hook port too, for a test that sends hooks as a harness would.
+fn daemon_with_hooks() -> (Killed, String, u16) {
+    let (ws, hook) = (free_port(), free_port());
+    let child = Command::new(binary("RALLY_TEST_MARSHAL_DAEMON", "marshal-daemon"))
+        .env("MARSHAL_BIND", format!("127.0.0.1:{ws}"))
+        .env("MARSHAL_HOOK_BIND", format!("127.0.0.1:{hook}"))
+        .env_remove("MYKO_POSTGRES_URL")
+        .env_remove("MARSHAL_AUTH_POSTGRES_URL")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("marshal-daemon runs: set RALLY_TEST_MARSHAL_DAEMON");
+    let until = Instant::now() + Duration::from_secs(20);
+    for port in [ws, hook] {
+        while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+            assert!(
+                Instant::now() < until,
+                "the daemon didn't listen on {port} within 20s"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    (Killed(child), format!("ws://127.0.0.1:{ws}"), hook)
+}
+
+/// POSTs `body` to the daemon's hook `path`, as a harness's hook does, and gives the status line.
+fn hook(port: u16, path: &str, body: &Value) -> String {
+    use std::io::Read as _;
+    let body = body.to_string();
+    let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).expect("the hook port");
+    write!(
+        stream,
+        "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .expect("the hook is sent");
+    let mut answer = String::new();
+    let _ = stream.read_to_string(&mut answer);
+    answer.lines().next().unwrap_or("").to_owned()
+}
+
+/// RAL-258, against a daemon built from Marshal's MAR-165 (`RALLY_TEST_MARSHAL_DAEMON`): a session
+/// whose turn ended on its usage limit (`/hook/stop-failure`, `error: rate_limit`) reads `wake:
+/// limited` with its reset on Rally's roster, beside a session that isn't. A team of it alone is
+/// `limited` to `rally wake` and `usage_limited` in the stall table; a team of both is woken
+/// through the other. A message to it is still delivered, held by Marshal; its next prompt clears
+/// the limit. Run it in a netns, as the TLS test's header says, since a hook binds a port.
+#[test]
+#[ignore = "needs Marshal's marshal-daemon with MAR-165"]
+fn a_session_at_its_usage_limit_reads_limited_through_rally() {
+    let (_daemon, address, hooks) = daemon_with_hooks();
+    let limit = Duration::from_secs(10);
+    let (lim, fresh) = (
+        "e2e00258-0000-4000-8000-00000000a258",
+        "e2e00258-0000-4000-8000-00000000b258",
+    );
+    let cwd = tempfile::tempdir().expect("a session dir");
+    let cwd = cwd.path().to_string_lossy().into_owned();
+    for sid in [lim, fresh] {
+        let status = hook(
+            hooks,
+            "/hook/session-start",
+            &json!({"session_id": sid, "cwd": cwd, "hook_event_name": "SessionStart"}),
+        );
+        assert!(status.contains(" 200"), "session-start: {status}");
+    }
+    let resets = rally::digest_loop::now_ms() + 125 * 60_000;
+    let status = hook(
+        hooks,
+        "/hook/stop-failure",
+        &json!({"session_id": lim, "error": "rate_limit", "until": resets,
+                "hook_event_name": "StopFailure"}),
+    );
+    assert!(status.contains(" 200"), "stop-failure: {status}");
+
+    let roster = rally::marshal::roster_at(&address, limit).expect("a roster from the daemon");
+    println!("roster: {roster:#}");
+    let row = |sid: &str| {
+        sessions(&roster)
+            .into_iter()
+            .find(|r| r["session_id"] == sid)
+            .unwrap_or_else(|| panic!("{sid} on the roster"))
+    };
+    assert_eq!(row(lim)["wake"], "limited");
+    assert_eq!(row(lim)["recorded"]["usage_limited"]["until"], resets);
+    assert!(
+        row(lim)["recorded"]["usage_limited"]["since"]
+            .as_i64()
+            .is_some()
+    );
+    assert_ne!(row(fresh)["wake"], "limited");
+    assert_eq!(row(fresh)["recorded"]["usage_limited"], Value::Null);
+    let shaped = rally::web::shape_roster(&roster, 1);
+    let viewed = shaped["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["session_id"] == lim)
+        .unwrap()
+        .clone();
+    assert_eq!(viewed["wake_label"], "recorded");
+    assert_eq!(viewed["connection"]["usage_limited"]["until"], resets);
+
+    let nick = |sid: &str| row(sid)["nickname"].as_str().unwrap().to_owned();
+    let team = |names: Vec<String>| rally::wake::Team {
+        name: "rally".into(),
+        sessions: rally::wake::sessions_of(&roster, &names),
+        status: None,
+        pick: json!({"next": {"story": "RAL-1"}}),
+        claims: Vec::new(),
+        last_woken_ms: None,
+        answered: false,
+    };
+    let times = rally::wake::Times {
+        quiet_after_ms: None,
+        interval_ms: Some(60_000),
+    };
+    let alone = team(vec![nick(lim)]);
+    let decided = rally::wake::decide(&alone, times, rally::digest_loop::now_ms());
+    println!("alone: {decided:?}");
+    assert_eq!(decided, rally::wake::Decision::Limited(Some(resets)));
+    let facts = rally::stall::Facts {
+        name: "rally".into(),
+        sessions: alone.sessions.clone(),
+        claims: vec![("RAL-1".into(), rally::digest_loop::now_ms())],
+        ..Default::default()
+    };
+    let flagged = rally::stall::flags(&facts, None, rally::digest_loop::now_ms());
+    println!("stalls: {flagged:#?}");
+    let rows: Vec<&str> = flagged.iter().filter_map(|f| f["row"].as_str()).collect();
+    assert_eq!(rows, ["usage_limited"]);
+    let both = team(vec![nick(lim), nick(fresh)]);
+    assert_eq!(rally::wake::wake_target(&both), fresh);
+
+    // Still the session its name means: delivered, and Marshal holds it until it runs.
+    let sent = rally::marshal::send_at(
+        &address,
+        "rally-e2e258",
+        &cwd,
+        &nick(lim),
+        "RAL-258's e2e",
+        limit,
+    );
+    println!("sent: {sent:?}");
+    assert!(
+        matches!(&sent, rally::marshal::Sent::Delivered { to_session_id, .. } if to_session_id == lim),
+        "{sent:?}"
+    );
+
+    // Its next prompt means it runs again: no longer limited.
+    let status = hook(
+        hooks,
+        "/hook/prompt-submit",
+        &json!({"session_id": lim, "cwd": cwd, "prompt": "go on",
+                "hook_event_name": "UserPromptSubmit"}),
+    );
+    assert!(status.contains(" 200"), "prompt-submit: {status}");
+    let roster = rally::marshal::roster_at(&address, limit).expect("a roster from the daemon");
+    let again = sessions(&roster)
+        .into_iter()
+        .find(|r| r["session_id"] == lim)
+        .unwrap();
+    assert_ne!(again["wake"], "limited");
+    assert_eq!(again["recorded"]["usage_limited"], Value::Null);
+}
+
 /// RAL-252: a `marshal-daemon --tls` on free loopback ports, its state and config in `dir`, and
 /// its `wss://` address. Its config directory gets the host's `local-token` from the daemon, and
 /// here the `tls-pin` and `daemon-address` a session on its host has.

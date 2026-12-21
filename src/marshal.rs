@@ -12,6 +12,7 @@
 //! send takes, and deletes it after. It never sends as an agent's session. A `service` row is
 //! never shown as a team or counted as one: [`shape`] leaves it out and counts it.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -96,7 +97,8 @@ pub fn roster_at(address: &str, limit: Duration) -> Result<Value, String> {
     let dial = Dial::prepare(address, limit)?;
     marshal_entities::link();
     let client = MykoClient::new_with_auto_reconnect(false);
-    let sessions = client.watch_query_state::<GetAllSessions>(GetAllSessions {});
+    // Raw, so the fields `marshal-entities` 0.60.2 doesn't have are read too (RAL-258).
+    let sessions = client.watch_query_raw_state(all_sessions_raw());
     let nicknames = client.watch_query_state::<GetAllSessionNicknames>(GetAllSessionNicknames {});
     let members = client.watch_query_state::<GetAllRoomMembers>(GetAllRoomMembers {});
     let watchers = client.watch_query_state::<GetAllWakeWatchers>(GetAllWakeWatchers {});
@@ -123,8 +125,10 @@ pub fn roster_at(address: &str, limit: Duration) -> Result<Value, String> {
             && members.ready().get()
             && watchers.ready().get();
         if ready {
-            break Ok(shape(
-                &sessions.items().get(),
+            let (rows, limits) = decode_sessions(&sessions.items().get());
+            break Ok(shape_with(
+                &rows,
+                &limits,
                 &nicknames.items().get(),
                 &members.items().get(),
                 &watchers.items().get(),
@@ -141,6 +145,55 @@ pub fn roster_at(address: &str, limit: Duration) -> Result<Value, String> {
     };
     client.close();
     result
+}
+
+/// A session parked on its usage limit (Marshal's MAR-165): when its last turn ended on the limit,
+/// and when the limit resets, if Marshal could tell. Read from the session row's own JSON, since
+/// `marshal-entities` 0.60.2, which Rally decodes the roster with, doesn't have these fields; a
+/// daemon from before MAR-165 has none, and nothing reads limited (RAL-258).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UsageLimit {
+    pub since_ms: i64,
+    pub until_ms: Option<i64>,
+}
+
+impl UsageLimit {
+    /// The limit on one raw session row: its `usageLimitedAt`, and `usageLimitedUntil` beside it.
+    pub fn of(row: &Value) -> Option<Self> {
+        Some(Self {
+            since_ms: row.get("usageLimitedAt")?.as_i64()?,
+            until_ms: row.get("usageLimitedUntil").and_then(Value::as_i64),
+        })
+    }
+}
+
+/// `GetAllSessions` as a raw query, so its rows come as JSON (RAL-258).
+fn all_sessions_raw() -> myko::wire::WrappedQuery {
+    use myko::prelude::{QueryId as _, QueryItemType as _};
+    let query = GetAllSessions {};
+    myko::wire::WrappedQuery {
+        query: serde_json::to_value(&query).unwrap_or_else(|_| json!({})),
+        query_id: query.query_id(),
+        query_item_type: GetAllSessions::query_item_type_static(),
+        window: None,
+    }
+}
+
+/// Raw session rows as `marshal-entities` sessions, with the usage limits they carry by session
+/// id. A row that won't decode is left out, as the typed query would have.
+pub fn decode_sessions(raw: &[Value]) -> (Vec<Arc<Session>>, HashMap<String, UsageLimit>) {
+    let mut sessions = Vec::new();
+    let mut limits = HashMap::new();
+    for row in raw {
+        let Ok(session) = serde_json::from_value::<Session>(row.clone()) else {
+            continue;
+        };
+        if let Some(limit) = UsageLimit::of(row) {
+            limits.insert(session.id.0.to_string(), limit);
+        }
+        sessions.push(Arc::new(session));
+    }
+    (sessions, limits)
 }
 
 /// The `kind` Rally's own sessions declare, so no reader takes one for a team.
@@ -205,7 +258,8 @@ pub fn send_at(address: &str, id: &str, cwd: &str, to: &str, body: &str, limit: 
     marshal_entities::link();
     let until = Instant::now() + limit;
     let client = MykoClient::new_with_auto_reconnect(false);
-    let sessions = client.watch_query_state::<GetAllSessions>(GetAllSessions {});
+    // Raw, for each session's usage limit beside the 0.60.2 decode (RAL-258).
+    let sessions = client.watch_query_raw_state(all_sessions_raw());
     let nicknames = client.watch_query_state::<GetAllSessionNicknames>(GetAllSessionNicknames {});
     let watchers = client.watch_query_state::<GetAllWakeWatchers>(GetAllWakeWatchers {});
     dial.apply(&client);
@@ -230,8 +284,10 @@ pub fn send_at(address: &str, id: &str, cwd: &str, to: &str, body: &str, limit: 
                 limit.as_secs()
             ))))
         })?;
-        let to_session_id = match recipient(
-            &sessions.items().get(),
+        let (rows, limits) = decode_sessions(&sessions.items().get());
+        let to_session_id = match recipient_with(
+            &rows,
+            &limits,
             &nicknames.items().get(),
             &watchers.items().get(),
             now_ms(),
@@ -240,8 +296,16 @@ pub fn send_at(address: &str, id: &str, cwd: &str, to: &str, body: &str, limit: 
             Ok(id) => id,
             Err(why) => return Err(Sent::NotHere(why)),
         };
-        let me = register_service(&client, &sessions, id, cwd, "sending", until, limit)
-            .map_err(Sent::NotHere)?;
+        let me = register_service(
+            &client,
+            &|| decode_sessions(&sessions.items().get()).0,
+            id,
+            cwd,
+            "sending",
+            until,
+            limit,
+        )
+        .map_err(Sent::NotHere)?;
         let result = client.send_command::<SendMessage, SendMessageResult>(&SendMessage {
             to_session_id: to_session_id.clone(),
             response_required: false,
@@ -279,7 +343,7 @@ pub fn send_at(address: &str, id: &str, cwd: &str, to: &str, body: &str, limit: 
 /// command's caller, by that binding. `doing` finishes its task line, "Rally's digest sending".
 fn register_service(
     client: &MykoClient,
-    sessions: &myko::client::ListWatch<Arc<Session>>,
+    sessions: &dyn Fn() -> Vec<Arc<Session>>,
     id: &str,
     cwd: &str,
     doing: &str,
@@ -319,9 +383,7 @@ fn register_service(
     let registered = client.send_command::<RegisterSession, ()>(&RegisterSession { session });
     wait(until, || match registered.get() {
         Some(Err(error)) => Some(Err(format!("the daemon refused Rally's session: {error}"))),
-        Some(Ok(())) => sessions
-            .items()
-            .get()
+        Some(Ok(())) => sessions()
             .iter()
             .any(|s| s.id == me && s.client_id.is_some())
             .then_some(Ok(())),
@@ -411,7 +473,13 @@ impl DaemonRooms {
                 )))
             })?;
             let me = register_service(
-                &client, &sessions, &self.id, &self.cwd, doing, until, self.limit,
+                &client,
+                &|| sessions.items().get(),
+                &self.id,
+                &self.cwd,
+                doing,
+                until,
+                self.limit,
             )?;
             let done = work(&client, until);
             unregister_service(&client, me);
@@ -429,6 +497,18 @@ pub fn room_rows(
     watchers: &[Arc<WakeWatcher>],
     now_ms: i64,
 ) -> Vec<crate::rally_room::Row> {
+    room_rows_with(sessions, &HashMap::new(), nicknames, watchers, now_ms)
+}
+
+/// [`room_rows`], with each session's usage limit by id (RAL-258): a limited session is never
+/// stale, as [`reach`] has it.
+pub fn room_rows_with(
+    sessions: &[Arc<Session>],
+    limits: &HashMap<String, UsageLimit>,
+    nicknames: &[Arc<SessionNickname>],
+    watchers: &[Arc<WakeWatcher>],
+    now_ms: i64,
+) -> Vec<crate::rally_room::Row> {
     sessions
         .iter()
         .map(|s| {
@@ -439,7 +519,7 @@ pub fn room_rows(
                     .iter()
                     .find(|n| n.id.0.as_ref() == id)
                     .map_or_else(|| marshal_entities::nickname(id), |n| n.nickname.clone()),
-                reach: reach_of(s, watchers, now_ms),
+                reach: reach_of(s, limits, watchers, now_ms),
                 service: s.kind.as_deref() == Some(SERVICE_KIND),
             }
         })
@@ -493,7 +573,7 @@ impl crate::rally_room::Rooms for DaemonRooms {
         marshal_entities::link();
         let until = Instant::now() + self.limit;
         let client = MykoClient::new_with_auto_reconnect(false);
-        let sessions = client.watch_query_state::<GetAllSessions>(GetAllSessions {});
+        let sessions = client.watch_query_raw_state(all_sessions_raw());
         let nicknames =
             client.watch_query_state::<GetAllSessionNicknames>(GetAllSessionNicknames {});
         let watchers = client.watch_query_state::<GetAllWakeWatchers>(GetAllWakeWatchers {});
@@ -512,8 +592,10 @@ impl crate::rally_room::Rooms for DaemonRooms {
             }
             (sessions.ready().get() && nicknames.ready().get() && watchers.ready().get()).then(
                 || {
-                    Ok(room_rows(
-                        &sessions.items().get(),
+                    let (rows, limits) = decode_sessions(&sessions.items().get());
+                    Ok(room_rows_with(
+                        &rows,
+                        &limits,
                         &nicknames.items().get(),
                         &watchers.items().get(),
                         now_ms(),
@@ -618,31 +700,49 @@ pub const HOOK_ACTIVE_WITHIN_MS: i64 = 10 * 60 * 1000;
 pub enum Reach {
     /// Nothing live backs it: a hook-only leftover.
     Stale,
+    /// Nothing live backs it now, but it's parked on its usage limit (MAR-165, RAL-258): Marshal
+    /// holds its mail until it runs again, so it's still the session a name means.
+    Limited,
     /// No shim and no wait, but a hook reached the daemon within [`HOOK_ACTIVE_WITHIN_MS`].
     Hooked,
     /// Bound to a shim's connection with a real pid, or holding a wait the daemon has now.
     Live,
 }
 
-/// A row's [`Reach`], from what the roster records of it and its latest hook stamp.
-pub fn reach(bound_with_pid: bool, waiting: bool, last_hook_at: Option<i64>, now_ms: i64) -> Reach {
+/// A row's [`Reach`], from what the roster records of it, its latest hook stamp, and whether it's
+/// parked on its usage limit (RAL-258), which only keeps a row that would be stale from being so.
+pub fn reach(
+    bound_with_pid: bool,
+    waiting: bool,
+    last_hook_at: Option<i64>,
+    limited: bool,
+    now_ms: i64,
+) -> Reach {
     if bound_with_pid || waiting {
         Reach::Live
     } else if last_hook_at.is_some_and(|at| now_ms.saturating_sub(at) < HOOK_ACTIVE_WITHIN_MS) {
         Reach::Hooked
+    } else if limited {
+        Reach::Limited
     } else {
         Reach::Stale
     }
 }
 
 /// A session's [`Reach`] on a roster read at `now_ms`.
-fn reach_of(session: &Session, watchers: &[Arc<WakeWatcher>], now_ms: i64) -> Reach {
+fn reach_of(
+    session: &Session,
+    limits: &HashMap<String, UsageLimit>,
+    watchers: &[Arc<WakeWatcher>],
+    now_ms: i64,
+) -> Reach {
     reach(
         session.client_id.is_some() && session.pid != 0,
         watchers
             .iter()
             .any(|w| w.id.0.as_ref() == session.id.0.as_ref() && w.until > now_ms),
         session.last_activity_at.max(session.last_tool_at),
+        limits.contains_key(session.id.0.as_ref()),
         now_ms,
     )
 }
@@ -651,6 +751,20 @@ fn reach_of(session: &Session, watchers: &[Arc<WakeWatcher>], now_ms: i64) -> Re
 /// is. A name two sessions hold is refused rather than guessed.
 pub fn recipient(
     sessions: &[Arc<Session>],
+    nicknames: &[Arc<SessionNickname>],
+    watchers: &[Arc<WakeWatcher>],
+    now_ms: i64,
+    to: &str,
+) -> Result<SessionId, String> {
+    recipient_with(sessions, &HashMap::new(), nicknames, watchers, now_ms, to)
+}
+
+/// [`recipient`], with each session's usage limit by id (RAL-258): a session parked on its limit
+/// is still the one its name means, never a stale leftover; Marshal holds the message until it
+/// runs again.
+pub fn recipient_with(
+    sessions: &[Arc<Session>],
+    limits: &HashMap<String, UsageLimit>,
     nicknames: &[Arc<SessionNickname>],
     watchers: &[Arc<WakeWatcher>],
     now_ms: i64,
@@ -681,13 +795,13 @@ pub fn recipient(
     // over one only hooked lately. As `shims::stale` has it.
     let best = named
         .iter()
-        .map(|s| reach_of(s, watchers, now_ms))
+        .map(|s| reach_of(s, limits, watchers, now_ms))
         .max()
         .unwrap_or(Reach::Stale);
     let stale_only = !named.is_empty() && best == Reach::Stale;
     let named: Vec<&&Arc<Session>> = named
         .into_iter()
-        .filter(|s| best > Reach::Stale && reach_of(s, watchers, now_ms) == best)
+        .filter(|s| best > Reach::Stale && reach_of(s, limits, watchers, now_ms) == best)
         .collect();
     match named.as_slice() {
         [one] => Ok(one.id.clone()),
@@ -956,6 +1070,27 @@ pub fn shape(
     watchers: &[Arc<WakeWatcher>],
     now_ms: i64,
 ) -> Value {
+    shape_with(
+        sessions,
+        &HashMap::new(),
+        nicknames,
+        members,
+        watchers,
+        now_ms,
+    )
+}
+
+/// [`shape`], with each session's usage limit (RAL-258) by session id: a limited session's wake
+/// is `limited`, as Marshal's own roster says it, and `recorded.usage_limited` gives when and,
+/// when known, when it resets. A session not in `limits` reads as before.
+pub fn shape_with(
+    sessions: &[Arc<Session>],
+    limits: &HashMap<String, UsageLimit>,
+    nicknames: &[Arc<SessionNickname>],
+    members: &[Arc<RoomMember>],
+    watchers: &[Arc<WakeWatcher>],
+    now_ms: i64,
+) -> Value {
     let services = sessions
         .iter()
         .filter(|s| s.kind.as_deref() == Some(SERVICE_KIND))
@@ -981,11 +1116,15 @@ pub fn shape(
                 .filter(|w| w.id.0.as_ref() == id && w.until > now_ms)
                 .map(|w| w.until)
                 .max();
-            let wake = marshal_entities::wake_state(session, watchers, now_ms);
+            let limit = limits.get(id);
+            let wake = match limit {
+                Some(_) => "limited",
+                None => marshal_entities::wake_state(session, watchers, now_ms).as_str(),
+            };
             json!({
                 "session_id": id,
                 "nickname": nickname,
-                "wake": wake.as_str(),
+                "wake": wake,
                 "rooms": rooms,
                 "declared": {
                     "pid": session.pid,
@@ -1008,6 +1147,7 @@ pub fn shape(
                     "bound_to_connection": session.client_id.is_some(),
                     "waiting": waiting_until.is_some(),
                     "waiting_until": waiting_until,
+                    "usage_limited": limit.map(|l| json!({"since": l.since_ms, "until": l.until_ms})),
                 },
             })
         })
@@ -1224,8 +1364,98 @@ mod tests {
         assert_eq!(reach_of_row("h-11"), Reach::Stale);
         assert_eq!(reach_of_row("s-new"), Reach::Live);
         // A tool stamp counts as a hook too.
-        assert_eq!(reach(false, false, Some(now - 60_000), now), Reach::Hooked);
-        assert_eq!(reach(false, true, None, now), Reach::Live);
+        assert_eq!(
+            reach(false, false, Some(now - 60_000), false, now),
+            Reach::Hooked
+        );
+        assert_eq!(reach(false, true, None, false, now), Reach::Live);
+    }
+
+    /// RAL-258: a raw row carrying MAR-165's two fields decodes as before and gives its limit; one
+    /// without them, as from a daemon before MAR-165, gives none. A limited row reads `wake:
+    /// limited` with `recorded.usage_limited`, as the shim's roster does; a limited session only
+    /// hooks registered, long past the 10 minutes, is still reached by name and in the room, but a
+    /// live session holding the same name wins over it.
+    #[test]
+    fn a_row_carrying_the_usage_limit_is_limited_everywhere_rally_reads_it() {
+        let now = 100 * 60_000;
+        let raw = |id: &str, extra: Value| {
+            let mut row = json!({"id": id, "pid": 0, "cwd": "/w", "connectedAt": 1,
+                                 "lastActivityAt": now - 120 * 60_000});
+            for (k, v) in extra.as_object().unwrap() {
+                row[k] = v.clone();
+            }
+            row
+        };
+        let (sessions, limits) = decode_sessions(&[
+            raw(
+                "lim",
+                json!({"usageLimitedAt": now - 60 * 60_000, "usageLimitedUntil": now + 125 * 60_000}),
+            ),
+            raw("lim-no-reset", json!({"usageLimitedAt": now - 60 * 60_000})),
+            raw("plain", json!({})),
+            json!({"not": "a session"}),
+        ]);
+        assert_eq!(sessions.len(), 3, "a row that won't decode is left out");
+        assert_eq!(
+            limits.get("lim"),
+            Some(&UsageLimit {
+                since_ms: now - 60 * 60_000,
+                until_ms: Some(now + 125 * 60_000)
+            })
+        );
+        assert_eq!(limits["lim-no-reset"].until_ms, None);
+        assert!(!limits.contains_key("plain"));
+
+        let shaped = shape_with(&sessions, &limits, &[], &[], &[], now);
+        let row = |id: &str| {
+            shaped["sessions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["session_id"] == id)
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(row("lim")["wake"], "limited");
+        assert_eq!(
+            row("lim")["recorded"]["usage_limited"],
+            json!({"since": now - 60 * 60_000, "until": now + 125 * 60_000})
+        );
+        assert_eq!(
+            row("lim-no-reset")["recorded"]["usage_limited"]["until"],
+            Value::Null
+        );
+        assert_ne!(row("plain")["wake"], "limited");
+        assert_eq!(row("plain")["recorded"]["usage_limited"], Value::Null);
+        // The viewer's rule reads the same rows: the limited one isn't stale, the plain one is.
+        assert_eq!(crate::shims::stale_at(&row("lim"), now), None);
+        assert!(crate::shims::stale_at(&row("plain"), now).is_some());
+
+        let nick = |id: &str, name: &str| -> Arc<SessionNickname> {
+            Arc::new(serde_json::from_value(json!({"id": id, "nickname": name})).unwrap())
+        };
+        let mut live = session("live");
+        live.client_id = Some(myko::entities::client::ClientId(Arc::from("c")));
+        let mut all = sessions.clone();
+        all.push(Arc::new(live));
+        let names = [
+            nick("lim", "parked"),
+            nick("plain", "leftover"),
+            nick("lim-no-reset", "restarted"),
+            nick("live", "restarted"),
+        ];
+        let to = |name: &str| recipient_with(&all, &limits, &names, &[], now, name);
+        assert_eq!(to("parked").unwrap().0.as_ref(), "lim");
+        assert!(to("leftover").unwrap_err().contains("only a stale row"));
+        assert_eq!(to("restarted").unwrap().0.as_ref(), "live");
+        // Without the limits, as from an old daemon, the parked one is a stale leftover.
+        assert!(recipient(&all, &names, &[], now, "parked").is_err());
+        let rows = room_rows_with(&all, &limits, &names, &[], now);
+        let reach_of_row = |id: &str| rows.iter().find(|r| r.session_id == id).unwrap().reach;
+        assert_eq!(reach_of_row("lim"), Reach::Limited);
+        assert_eq!(reach_of_row("plain"), Reach::Stale);
+        assert_eq!(reach_of_row("live"), Reach::Live);
     }
 
     #[test]

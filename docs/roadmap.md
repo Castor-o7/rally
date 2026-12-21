@@ -1930,6 +1930,16 @@ principles named were durable, accurate and reactive. Found in rally 0x7 by plus
   minutes in each. Note: Rally decodes the roster with `marshal-entities` 0.60.2, so Castor-only fields such as
   `last_heard_at` are dropped; moving that pin to a Castor commit would bring Marshal's myko fork beside Rally's
   crates.io myko, so a Castor-only field is read beside the crate (as `marshal_rooms` does) instead.
+- [ ] **RAL-258: A team at its usage limit is said to be limited, with its reset, not "can't be woken".** From
+  rugged-gull's usage-limited proposal and the cockpit states page (12-20): a session whose turn ends on the usage
+  limit is parked (Marshal's MAR-165, `wake: limited`), and Rally called its team "can't be woken", "agent may be
+  gone". Done when: Rally reads `usageLimitedAt` and `usageLimitedUntil` from the daemon's session rows beside the
+  `marshal-entities` 0.60.2 decode (a raw `GetAllSessions` watch, no pin move), and its roster rows say `wake:
+  limited` and `recorded.usage_limited {since, until}` as the shim's do; the stall table gives an all-limited team
+  `usage_limited` in place of `cant_be_woken_with_claim`; `rally wake` reports it `limited` and sends nothing, and
+  wakes a mixed team through its session that isn't; a limited session is never stale for the viewer, the room or
+  `recipient`, and the viewer says when it resets; tested with a row carrying the fields, one without, and a team
+  with one limited and one live session, and end to end against a daemon built from MAR-165.
 - [ ] **RAL-254: An unstamped ci-local target is of unknown age: never pruned as idle on sight, stamped, and named
   in the report.** From the read-only report on the live root (12-18): with no `.ci-local-used` stamp yet, RAL-248
   dated a target by its top folder's mtime, which a cargo target keeps from its creation, so it would have removed

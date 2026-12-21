@@ -195,7 +195,10 @@ runs past the window. Reaching the page from a phone is a separate matter, RAL-3
   roster since" instead. A stale row's "busy" never shows under "Now". `rally stalls`, `wake` and `brief` use
   the same rule (`shims::stale`): a stale row is never taken for a team's live session, and their reports
   count them as `stale_sessions`. So do `rally wake`'s send and the rally's room under `--rally-rooms`
-  (`marshal::reach`), where a live row holding a name wins over one only hooked lately.
+  (`marshal::reach`), where a live row holding a name wins over one only hooked lately. A session parked on its
+  usage limit (`wake: limited`, recorded by the daemon, MAR-165) is never stale: its row says when the limit
+  resets, as a time of day, when Marshal knows it, and it's still reached by name and in the room, below a live
+  or lately hooked row holding the same name (RAL-258).
 - **Evidence** (RAL-27), under the ledger's figures, lists each story in review or verified with its latest
   submission: the evidence the team gave, labelled declared, and Rally's own check of that submission
   (whether the commit exists, names the story, and what its CI says, or why it wasn't checked), labelled
