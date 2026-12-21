@@ -1976,5 +1976,7 @@ principles named were durable, accurate and reactive. Found in rally 0x7 by plus
   slots go to waiters in order, main's runs first, then pull requests, each first-come by when it began to
   wait for a slot, and a slot given back wakes the waiters at once; the target lock is taken after the slot,
   the directory's turn still keeping its runs one at a time; a target held outside the queue (a run by hand,
-  or a process a run left behind) has the slot given back while it waits; and a test of today's shape (two
-  busy chains, 2 slots, a third directory waiting) fails without the change.
+  or a process a run left behind) has the slot given back while it waits; a head dropped while its job waits
+  for a slot gives the slot and turn back and never starts (11:10: #187's old head, dropped at 10:54:32, ran
+  its check ahead of main's when slots opened); and a test of today's shape (two busy chains, 2 slots, a
+  third directory waiting) fails without the change.

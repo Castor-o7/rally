@@ -1169,6 +1169,51 @@ class SlotOrderTests(unittest.TestCase):
         held[1].__exit__(None, None, None)
         self.assertTrue(ran.is_set())
 
+    def test_a_head_dropped_while_waiting_for_a_slot_never_starts(self):
+        """12-21, 11:10: #187's old head, dropped at 10:54:32 while its check held its turn and
+        waited for a slot, ran when slots opened. Now it leaves with Superseded, slot and turn
+        given back."""
+        held = [ci_local.Slot(self.stop).__enter__() for _ in range(2)]
+        drop, got = ci_local.Drop(), []
+
+        def job():
+            try:
+                with ci_local.TARGETS.turn("marshal", "check", "pull/187", drop, self.stop), \
+                        ci_local.slot_then_target("marshal", "check", self.stop, "pull/187", drop):
+                    got.append("ran")
+            except ci_local.Superseded as e:
+                got.append(f"dropped: {e}")
+        t = threading.Thread(target=job)
+        t.start()
+        self.assertTrue(self._until(lambda: ci_local.SLOTS.depth() == 1))
+        drop.drop("superseded by bbbbbbbbbbbb")
+        t.join(10)
+        self.assertEqual(got, ["dropped: superseded by bbbbbbbbbbbb"])
+        self.assertEqual(ci_local.SLOTS.depth(), 0)
+        for s in held:
+            s.__exit__(None, None, None)
+        with ci_local.TARGETS.turn("marshal", "check", "main", None, self.stop), \
+                ci_local.slot_then_target("marshal", "check", self.stop) as (slot, fd):
+            pass                                    # its turn and target were given back
+
+    def test_a_head_dropped_as_it_wins_its_slot_gives_it_back(self):
+        drop = ci_local.Drop()
+        real = ci_local.target_free
+
+        def free_then_drop(*a):
+            drop.drop("superseded by cccccccccccc")
+            return real(*a)
+        with mock.patch.object(ci_local, "target_free", free_then_drop):
+            with self.assertRaises(ci_local.Superseded):
+                with ci_local.slot_then_target("marshal", "check", self.stop, "pull/187", drop):
+                    self.fail("a dropped head started")
+        both = [ci_local.Slot(self.stop).__enter__() for _ in range(2)]     # slot given back
+        for s in both:
+            s.__exit__(None, None, None)
+        fd = ci_local.target_free(ci_local.ROOT, "marshal", "check")       # and the lock
+        self.assertIsNotNone(fd)
+        os.close(fd)
+
     def test_a_target_held_outside_the_queue_gives_the_slot_back_while_it_waits(self):
         outside = ci_local.target_free(ci_local.ROOT, "marshal", "check")    # a leaked child, say
         ran = threading.Event()

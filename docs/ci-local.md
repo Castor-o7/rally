@@ -195,7 +195,8 @@ later ones (RAL-247). Now:
 - **A job takes its directory's turn, then a slot, then the directory's file lock**, so a job waiting for a
   slot holds no target lock, and the artifact prune can work in its directory meanwhile. If the lock is
   held outside the queue (a run by hand, or a process a run left behind), the job gives its slot back
-  while it waits, and queues for one again when the lock is free.
+  while it waits, and queues for one again when the lock is free. A head dropped while its job waits for
+  a slot gives the slot and its turn back and never starts.
 - A job's status says "queued on Murph" while it waits and "running on Murph" once it has its turn and a
   slot.
 - **The journal says each change in how many jobs are waiting**, with how many per directory
