@@ -188,7 +188,20 @@ folders are named `<crate>-<base36>`, not by a unit's hash, and it's small (4K i
 A unit goes when **nothing has written it in 3 days and its crate has a unit written within them**: a newer
 build of the same crate has replaced it. A crate with nothing written lately is left whole, because a
 dependency that hasn't changed is never rewritten yet is used by every build (the disk is mounted
-`noatime`, so the written time is all there is). If a unit still in use is removed, the cost is a rebuild,
+`noatime`, so the written time is all there is).
+
+**The same crate is its name and version** (RAL-261). A lock can hold several versions of a crate at once
+(Marshal's main on 12-21: syn 1.0.109, 2.0.119 and 3.0.2), and a fresh 3.x replaces no 2.x: judged by name
+alone, the prune listed every old syn 2.x and 1.x that main still used, a near-cold rebuild the next run. The
+version is read from the unit's dep-info (`deps/<crate>-<h>.d`, or the `.d` in its `build/` folder), from the
+registry path of its sources (`.../registry/src/<index>/syn-2.0.119/...`). The repository's own crates, whose
+sources are named relative to the workspace, are judged by name, as their hash changes with each checkout. A
+unit whose version can't be read (a build script's run, which has no dep-info, or a git dependency) is left
+alone, and the line counts them: `...; N left alone, version unread`. On 12-21 this took marshal/check's
+report from 596 units, 22.0 G, to 342 units, 21.0 G, with 464 left alone (3.2 G, 2.8 G of it the git
+dependency `autosocket`).
+
+If a unit still in use is removed, the cost is a rebuild,
 never a wrong result: cargo rebuilds whatever its fingerprint or output is missing. Each target is pruned
 only under its target lock, as above: one a run holds is skipped, and the line says "kept, in use". A
 unit counts as removed only once all of it is gone; one that couldn't be removed is said on the line as

@@ -1461,11 +1461,50 @@ def _entry_size(path: Path) -> int:
         return 0
 
 
-def superseded_artifacts(target: Path, now: float, days: float) -> list[tuple[str, list[Path], int]]:
+# A registry crate's source as its dep-info names it: `.../registry/src/<index>/<package>-<version>/`.
+_REGISTRY_SRC = re.compile(r"/registry/src/[^/]+/[^/]+?-(\d+\.\d+\.\d+[^/\s]*)/")
+
+
+def _unit_version(paths: list[Path]) -> str | None:
+    """Which build of a crate a unit is (RAL-261), from its dep-info (`deps/<crate>-<h>.d`, or the
+    `.d` in its build/ folder): a registry crate's version (`1.0.109`); "" for one of the
+    repository's own crates, whose sources are named relative to the workspace and whose hash
+    changes with each checkout; None when it can't be read (no dep-info, as for a build script's
+    run, or a git dependency), and then the unit is left alone."""
+    files = []
+    for p in paths:
+        if p.suffix == ".d" and p.parent.name == "deps":
+            files.append(p)
+        elif p.parent.name == "build" and p.is_dir() and not p.is_symlink():
+            files += sorted(p.glob("*.d"))
+    for f in files:
+        try:
+            first = f.read_text(errors="replace").split("\n", 1)[0]
+        except OSError:
+            continue
+        sources = first.split(": ", 1)[1].split() if ": " in first else []
+        if not sources:
+            continue
+        m = _REGISTRY_SRC.search(sources[0])
+        if m:
+            return m.group(1)
+        if not sources[0].startswith("/"):
+            return ""
+    return None
+
+
+def superseded_artifacts(target: Path, now: float, days: float,
+                         unread: list[str] | None = None) -> list[tuple[str, list[Path], int]]:
     """The artifacts in `target` that a newer build of the same crate has superseded (RAL-256):
     each unit (`<crate>-<hash>`, its files in deps/ and its directories in .fingerprint/ and
     build/) that nothing has written in `days`, of a crate that has a unit
     written within `days`. As (unit, its paths, bytes).
+
+    "The same crate" is its name and version (RAL-261): a lock can hold syn 1.0.109, 2.0.119 and
+    3.0.2 at once (Marshal's main on 12-21), and a fresh 3.x supersedes no 2.x. The version is
+    read from the unit's dep-info ([`_unit_version`]); a unit whose version can't be read is left
+    alone, and named in `unread` if it's unwritten in `days`. The repository's own crates are
+    judged by name alone, as before.
 
     Each commit of a repository builds its own crates again under new hashes, and cargo never
     removes the old ones: on 12-18 marshal/check held 21 to 33 hashes of each of its crates,
@@ -1487,11 +1526,20 @@ def superseded_artifacts(target: Path, now: float, days: float) -> list[tuple[st
                 if key:
                     units.setdefault(key, []).append(e)
         written = {k: max(newest_mtime(p, depth=1) for p in ps) for k, ps in units.items()}
-        latest: dict[str, float] = {}
-        for (crate, _), at in written.items():
-            latest[crate] = max(latest.get(crate, 0.0), at)
+        version = {k: _unit_version(ps) for k, ps in units.items()}
+        latest: dict[tuple[str, str], float] = {}
+        for (crate, digest), at in written.items():
+            v = version[(crate, digest)]
+            if v is not None:
+                latest[(crate, v)] = max(latest.get((crate, v), 0.0), at)
         for (crate, digest), paths in sorted(units.items()):
-            if now - written[(crate, digest)] > horizon and now - latest[crate] <= horizon:
+            if now - written[(crate, digest)] <= horizon:
+                continue
+            v = version[(crate, digest)]
+            if v is None:
+                if unread is not None:
+                    unread.append(f"{crate}-{digest}")
+            elif now - latest[(crate, v)] <= horizon:
                 out.append((f"{crate}-{digest}", paths, sum(_entry_size(p) for p in paths)))
     return out
 
@@ -1526,15 +1574,21 @@ def prune_artifacts(root: Path, repos: dict[str, str], remove: bool = False,
                 done["held"].append(label)
                 continue
             try:
-                found = superseded_artifacts(job_dir, now, days)
+                unread: list[str] = []
+                found = superseded_artifacts(job_dir, now, days, unread)
+                left = f"; {len(unread)} left alone, version unread" if unread else ""
                 if not found:
+                    if unread:
+                        done["targets"][label] = {"units": 0, "gb": 0.0, "unread": len(unread)}
+                        log(f"artifacts: {label}: nothing superseded{left}")
                     continue
                 if not remove:
                     size = sum(n for _, _, n in found)
-                    done["targets"][label] = {"units": len(found), "gb": round(size / 1e9, 1)}
+                    done["targets"][label] = {"units": len(found), "gb": round(size / 1e9, 1),
+                                              "unread": len(unread)}
                     log(f"artifacts: {label}: would remove {len(found)} superseded unit(s), "
-                        f"{size / 1e9:.1f} G, unwritten {days:g} days, of crates rebuilt since; "
-                        f"report only")
+                        f"{size / 1e9:.1f} G, unwritten {days:g} days, of crates rebuilt since"
+                        f"{left}; report only")
                     continue
                 units, size, failed = 0, 0, 0
                 for _, paths, n in found:
@@ -1551,10 +1605,10 @@ def prune_artifacts(root: Path, repos: dict[str, str], remove: bool = False,
                     else:
                         units, size = units + 1, size + n
                 done["targets"][label] = {"units": units, "gb": round(size / 1e9, 1),
-                                          "failed": failed}
+                                          "failed": failed, "unread": len(unread)}
                 log(f"artifacts: {label}: removed {units} superseded unit(s), {size / 1e9:.1f} G, "
                     f"unwritten {days:g} days, of crates rebuilt since"
-                    f"{f'; {failed} failed, left for the next prune' if failed else ''}")
+                    f"{f'; {failed} failed, left for the next prune' if failed else ''}{left}")
             finally:
                 os.close(fd)
     if done["held"]:
