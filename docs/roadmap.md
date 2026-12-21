@@ -1913,6 +1913,13 @@ principles named were durable, accurate and reactive. Found in rally 0x7 by plus
   several are; with no repository named, `rally head`'s rule; the default branch is `<remote>/HEAD`, and a missing
   one names `git remote set-head <remote> --auto`; with a test on a checkout whose remotes are `castor` and an
   unrelated `upstream`.
+- [ ] **RAL-252: Rally's Marshal client reaches a `--tls` daemon.** From jade-blenny's TLS rehearsal, part 5 (12-18,
+  main c00b2732): `rally roster` said "no roster … unreachable" where `marshal-shim roster` read the same daemon, so
+  with TLS on the digest, `rally roster` and the rally rooms all stop. Done when: Rally reads the pin and the bearer
+  as the shim does, through Marshal's `marshal-tls` crate (MAR-158), shared with marshal-launch; `rally roster` and
+  a digest pass work against a scratch `--tls` daemon (an ignored e2e test in tests/marshal.rs, run in a netns);
+  plain mode works as before, its token sent only to this host (`marshal-tls`'s `carries_bearer`); and a wrong or
+  missing pin fails with a message naming the file to fix.
 - [ ] **RAL-253: A recently hook-active session is in the rally's room and reached by `rally wake`.** The RAL-233
   follow-up on the watchman's triage: a session only its hooks registered (a harness without a shim, or a shim not
   yet attached) had no shim binding and no wait, so it was stale, left out of the open rally's room and not reached
@@ -1960,6 +1967,18 @@ principles named were durable, accurate and reactive. Found in rally 0x7 by plus
   the live root it guards against. Done when: the hosted `check` job runs `python3 -m unittest discover -s
   scripts/ci-local`, the same command as `.ci/local.toml`'s (so `ci-config` stays in step), with the systemd e2e
   skipping itself there; and the tests make their `~/.cache` scratch root on a machine that has no `~/.cache` yet.
+- [ ] **RAL-256: ci-local prunes superseded artifacts inside a target.** RAL-248 bounds the target directories
+  as wholes, but inside one nothing is removed: each commit builds its crates again under new hashes, and on
+  12-18 marshal/check held 21 to 33 hashes of each crate, 68 G in `debug/deps` alone. Started by
+  chipper-chipmunk, finished by rugged-gull. Done when: inside each target of a repository in `repos.toml`,
+  a cargo unit (`<crate>-<hash>`: its `deps/` files and its `.fingerprint/` and `build/`
+  folders, judged and removed whole although `deps/` names it by crate and the rest by package) is removed
+  when nothing has written it in 3 days and its crate has a unit written within them; a crate with nothing
+  written lately is left whole, as possibly in use; each target only under its target lock, skipped and said
+  while a run holds it; a unit counted as removed only once it's gone, and one that couldn't be said as
+  failed; report-only unless `serve --prune-artifacts`, and `ci_local.py artifacts [--remove]
+  [--days N]` on demand; the root passed in; the tests' delete guard covers files as well as folders; and a
+  report against the live root before submit.
 - [ ] **RAL-257: The restore check proves what it claims.** From rugged-gull's read of its first run
   (12-20): "success" meant the tables came back, not that the ledger is whole. Rally's ledger wasn't
   replayed from the restore, no daemon was started on Marshal's, and counts were compared with
@@ -1981,3 +2000,16 @@ principles named were durable, accurate and reactive. Found in rally 0x7 by plus
   live ledger; the real restore gains a version check before the services start. A run from before
   this fails rather than passing unproven. Tested on scratch clusters only, with
   a real rally ledger, stand-ins for Marshal's binaries, and the real ones on Murph.
+- [ ] **RAL-260: ci-local hands out slots in order, and a job waiting for a slot holds no target lock.** Found
+  by the lamplighter (12-21, 11:06): a job took its directory's turn, then its target lock, then waited for a
+  slot, looking every 5 s; when a job ended, the next job of the same directory got its turn and took the
+  freed slot in the same second. With 2 slots, rally/check's and marshal/conformance's chains handed their
+  slots on to their own successors, and no marshal/check started from 10:52:59 to 11:06 with 20 queued; and
+  every waiter held its target lock, so the artifact prune (RAL-256) read every target as in use. Done when:
+  slots go to waiters in order, main's runs first, then pull requests, each first-come by when it began to
+  wait for a slot, and a slot given back wakes the waiters at once; the target lock is taken after the slot,
+  the directory's turn still keeping its runs one at a time; a target held outside the queue (a run by hand,
+  or a process a run left behind) has the slot given back while it waits; a head dropped while its job waits
+  for a slot gives the slot and turn back and never starts (11:10: #187's old head, dropped at 10:54:32, ran
+  its check ahead of main's when slots opened); and a test of today's shape (two busy chains, 2 slots, a
+  third directory waiting) fails without the change.

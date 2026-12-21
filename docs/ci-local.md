@@ -174,6 +174,42 @@ root it's given; the tests run with `CI_LOCAL_ROOT` and the config files pointed
 `ci_local` is imported; and every directory a test removes is checked to be inside a temp dir, failing the
 run otherwise.
 
+## Inside a target: superseded artifacts (RAL-256)
+
+RAL-248 bounds the targets as wholes, but inside one cargo never removes anything. Each commit builds a
+repository's crates again under new hashes (its checkout is a new path), so a target fills with old copies:
+on 12-18 marshal/check held 21 to 33 hashes of each of its crates, 68 G in `debug/deps`. So the hourly prune
+also looks inside each target of a repository in `repos.toml`, in every profile (`debug/`, `release/`,
+`<triple>/debug/`), at each cargo **unit**, `<crate>-<16 hex>`: its files in `deps/` and its folders in
+`.fingerprint/` and `build/`. `deps/` names a unit by its crate (`marshal_shim-<h>`) and the others by its
+package (`marshal-shim-<h>`); they're one unit, judged and removed whole. `incremental/` is left alone: its
+folders are named `<crate>-<base36>`, not by a unit's hash, and it's small (4K in marshal/check on 12-21).
+
+A unit goes when **nothing has written it in 3 days and its crate has a unit written within them**: a newer
+build of the same crate has replaced it. A crate with nothing written lately is left whole, because a
+dependency that hasn't changed is never rewritten yet is used by every build (the disk is mounted
+`noatime`, so the written time is all there is). If a unit still in use is removed, the cost is a rebuild,
+never a wrong result: cargo rebuilds whatever its fingerprint or output is missing. Each target is pruned
+only under its target lock, as above: one a run holds is skipped, and the line says "kept, in use". A
+unit counts as removed only once all of it is gone; one that couldn't be removed is said on the line as
+failed, and left for the next prune.
+
+**Report only until it's turned on**, as for targets: without `serve --prune-artifacts` the line is
+`artifacts: <repo>/<job>: would remove N superseded unit(s), S G, unwritten 3 days, of crates rebuilt since;
+report only`, one per target, not per file. `ci_local.py artifacts` reports now, `--remove` acts on it, and
+`--days N` changes the 3. On 12-21 at 10:15 the report found 3.7 G in marshal/conformance; marshal/check was
+held by a run, and the same scan without its lock found 25.0 G in 1,276 units of its 74 G `debug/deps` (the
+rest was newer than 3 days, or of crates not rebuilt since). The tests' delete guard covers files as well
+as folders, since this prune unlinks files.
+
+**A known limit: a busy target is rarely free.** A job takes its target lock before it waits for a slot
+(RAL-247), so while jobs queue, every target with one waiting reads as held, not only those running: at
+10:52 on 12-21 all five did, with two jobs running and three waiting for a slot. And the lock passes to
+each process a job starts and is never unlocked, so a process that outlives its run holds the target too:
+marshal/check's e2e left a `fake-terminal` (its `sleep 300`) holding it after the run passed, and the next
+run waited on it. On a day the queue is full the hourly prune may find few targets free; it removes
+nothing it can't lock, so the cost is only that the space waits for a quiet hour.
+
 ## The queue
 
 Each job name has one target directory per repository, so a repository's `check` runs one at a time
@@ -187,6 +223,16 @@ later ones (RAL-247). Now:
   such job's status is closed as `error`, "not run: superseded by <head>" (or "... is no longer open"),
   never left pending, and so is an aggregate that needed it. A job already running finishes. A commit that
   is still some head (main's, or another pull request's) is kept.
+- **Slots go in order too** (RAL-260): main's runs first, then pull requests, each first-come by when it
+  began to wait for a slot, and a slot given back wakes the waiters at once. Before, a waiter looked every
+  5 s, and the next job of the directory whose job had just ended took the freed slot in the same second:
+  on 12-21 two busy directories' chains kept both slots to themselves and no marshal/check started for 13
+  minutes with 20 queued.
+- **A job takes its directory's turn, then a slot, then the directory's file lock**, so a job waiting for a
+  slot holds no target lock, and the artifact prune can work in its directory meanwhile. If the lock is
+  held outside the queue (a run by hand, or a process a run left behind), the job gives its slot back
+  while it waits, and queues for one again when the lock is free. A head dropped while its job waits for
+  a slot gives the slot and its turn back and never starts.
 - A job's status says "queued on Murph" while it waits and "running on Murph" once it has its turn and a
   slot.
 - **The journal says each change in how many jobs are waiting**, with how many per directory

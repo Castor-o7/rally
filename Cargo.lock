@@ -2573,6 +2573,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "marshal-tls"
+version = "0.61.0"
+source = "git+https://github.com/Castor-o7/marshal?rev=7ab170e620ad66165849ebb8be3b27e3e5e86786#7ab170e620ad66165849ebb8be3b27e3e5e86786"
+dependencies = [
+ "base64 0.22.1",
+ "log",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+ "tokio-rustls",
+]
+
+[[package]]
 name = "matchers"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3800,6 +3815,7 @@ dependencies = [
  "hex",
  "hyper-util",
  "marshal-entities",
+ "marshal-tls",
  "myko",
  "myko-macros",
  "myko-server",
@@ -4964,7 +4980,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",

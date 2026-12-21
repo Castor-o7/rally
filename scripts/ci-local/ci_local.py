@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import contextlib
 import fcntl
 import itertools
 import json
@@ -49,6 +50,7 @@ TARGET_CAP_FILE = Path(os.environ.get("CI_LOCAL_TARGET_CAP_FILE",
 DEFAULT_TARGET_CAP_GB = 120
 TARGET_IDLE_DAYS = 14
 PRUNE_EVERY = 3600              # seconds between prunes while serving
+ARTIFACT_KEEP_DAYS = 3          # an artifact of a crate rebuilt since is kept this long (RAL-256)
 USED_STAMP = ".ci-local-used"   # touched in a target directory each time a job takes it
 POLL_SECONDS = 60
 # RAL-259: written by rename at the end of every poll, for the watchdog (ci_local_watchdog.py).
@@ -563,43 +565,90 @@ def slot_count(play: bool) -> int:
         return DEFAULT_SLOTS
 
 
-class Slot:
-    """One of N machine-wide job slots, as dsm-heavy's: a lock file each."""
+class SlotQueue:
+    """Who takes the next free slot (RAL-260): main's runs first, then pull requests, each first-come
+    by when it began to wait for a slot. Before it, a waiter looked every 5 s, and when a job ended
+    the next job of the same target directory got its turn and took the freed slot in the same
+    second, so with 2 slots two busy directories handed their slots on to their own successors and
+    every other job waited (12-21, 10:52 to 11:06: no marshal/check started with 20 queued). Only the
+    first waiter may take a slot, and a slot given back wakes the waiters at once. The slot files
+    are still locked, for runs outside this process."""
 
-    def __init__(self, stop: threading.Event | None = None):
+    def __init__(self):
+        self.cond = threading.Condition()
+        self.waiting: list[tuple[int, int]] = []
+        self.seq = itertools.count()
+
+    def depth(self) -> int:
+        with self.cond:
+            return len(self.waiting)
+
+
+SLOTS = SlotQueue()
+
+
+class Slot:
+    """One of N machine-wide job slots, as dsm-heavy's: a lock file each, handed out in order
+    ([`SlotQueue`])."""
+
+    def __init__(self, stop: threading.Event | None = None, ref: str = "main",
+                 drop: Drop | None = None):
         self.stop = stop or threading.Event()
+        self.ref = ref
+        self.drop = drop
         self.fd = None
         self.number = 0
 
-    def __enter__(self):
+    def _take(self) -> bool:
         locks = ROOT / "locks"
         locks.mkdir(parents=True, exist_ok=True)
+        for i in range(1, slot_count(playing()) + 1):
+            fd = os.open(locks / f"slot.{i}.lock", os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                os.close(fd)
+                continue
+            self.fd, self.number = fd, i
+            return True
+        return False
+
+    def __enter__(self):
+        queue = SLOTS
+        me = (0 if self.ref == "main" else 1, next(queue.seq))
         announced = False
-        while not self.stop.is_set():
-            play = playing()
-            if mem_available_kb() >= MEM_FLOOR_KB:
-                for i in range(1, slot_count(play) + 1):
-                    fd = os.open(locks / f"slot.{i}.lock", os.O_CREAT | os.O_RDWR, 0o600)
-                    try:
-                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    except BlockingIOError:
-                        os.close(fd)
-                        continue
-                    self.fd, self.number = fd, i
-                    return self
-                why = "all slots busy"
-            else:
-                why = "MemAvailable under 6 GB"
-            if not announced:
-                log(f"waiting for a slot: {why}")
-                announced = True
-            self.stop.wait(5)
+        with queue.cond:
+            queue.waiting.append(me)
+            try:
+                while not self.stop.is_set():
+                    if self.drop is not None and self.drop.is_set():
+                        raise Superseded(self.drop.reason)      # leaves the queue
+                    if min(queue.waiting) != me:
+                        why = "an earlier job is first"
+                    elif mem_available_kb() < MEM_FLOOR_KB:
+                        why = "MemAvailable under 6 GB"
+                    elif self._take():
+                        return self
+                    else:
+                        why = "all slots busy"
+                    if not announced:
+                        log(f"waiting for a slot: {why}")
+                        announced = True
+                    # A slot given back here notifies; one given back outside this process, a
+                    # stop, or memory freed doesn't: look again every 5 s.
+                    queue.cond.wait(5)
+            finally:
+                queue.waiting.remove(me)
+                queue.cond.notify_all()
         raise InterruptedError("stopping")
 
     def __exit__(self, *exc):
         if self.fd is not None:
             fcntl.flock(self.fd, fcntl.LOCK_UN)
             os.close(self.fd)
+            self.fd = None
+            with SLOTS.cond:
+                SLOTS.cond.notify_all()
 
 
 # --- Running a commit ------------------------------------------------------------------------
@@ -777,6 +826,40 @@ class TargetLock(RunLock):
 
     def waiting_for(self) -> str:
         return f"another commit's run of {self.path.stem[7:]} has the target directory"
+
+
+@contextlib.contextmanager
+def slot_then_target(name: str, job: str, stop: threading.Event, ref: str = "main",
+                     drop: Drop | None = None):
+    """A slot, then the target directory's file lock (RAL-260), for a job that already has its
+    directory's turn ([`TargetQueue`]). The file lock is taken after the slot, so a job waiting for
+    a slot holds no target lock and the artifact prune can work in it meanwhile; the turn already
+    keeps this process's runs of a directory one at a time. If something outside the queue holds
+    the lock (a run by hand, or a process a run left behind), the slot is given back while it waits,
+    and it queues for a slot again once the lock is free. Yields (slot, the lock's fd); the fd is
+    closed, never unlocked, as `RunLock` does, so the job's processes keep it until they end.
+
+    A head dropped while its job waited for a slot (`drop`, RAL-247) gives the slot and the turn back
+    with `Superseded` and never starts: the drop is looked at while it waits and once more after the
+    slot and lock are won (12-21, 11:10: #187's old head, dropped at 10:54:32, ran its check ahead of
+    main's when slots opened, because a job with its turn never looked at its drop again)."""
+    while True:
+        slot = Slot(stop, ref, drop).__enter__()
+        fd = target_free(ROOT, name, job)
+        if fd is not None:
+            break
+        slot.__exit__(None, None, None)
+        with TargetLock(name, job, stop):       # waits, saying why, until it's free
+            pass
+    if drop is not None and drop.is_set():
+        os.close(fd)
+        slot.__exit__(None, None, None)
+        raise Superseded(drop.reason)
+    try:
+        yield slot, fd
+    finally:
+        os.close(fd)
+        slot.__exit__(None, None, None)
 
 
 def mark_target_used(name: str, job: str) -> None:
@@ -1090,11 +1173,11 @@ def run_job(name: str, sha: str, job: Job, src: Path, stop: threading.Event, ref
     logfile = logdir / f"{job.name}.log"
     work = ROOT / "work" / name / f"{sha[:12]}-{job.name}"
     tmp = short_tmp(name, sha, job.name)
-    # The target lock before a slot, so a run waiting for the directory holds no slot meanwhile;
-    # its turn at the directory first, in order (RAL-247).
+    # Its turn at the directory first, in order (RAL-247), so a run waiting for the directory holds
+    # no slot meanwhile; then a slot in order, then the directory's file lock (RAL-260).
     with RunLock(name, sha, job.name, stop) as run_lock, \
             TARGETS.turn(name, job.name, ref, drop, stop, order), \
-            TargetLock(name, job.name, stop) as target_lock, Slot(stop) as slot:
+            slot_then_target(name, job.name, stop, ref, drop) as (slot, target_fd):
         if started is not None:     # its turn and a slot: it's running now, not queued
             started()
         mark_target_used(name, job.name)
@@ -1118,7 +1201,7 @@ def run_job(name: str, sha: str, job: Job, src: Path, stop: threading.Event, ref
             out.flush()
             rc = subprocess.run(cmd, cwd=work, env=job_env(name, job, tmp, sha=sha), stdout=out,
                                 stderr=subprocess.STDOUT,
-                                pass_fds=(run_lock.fd, target_lock.fd)).returncode
+                                pass_fds=(run_lock.fd, target_fd)).returncode
             secs = int(time.time() - started)
             out.write(f"\n# exit {rc} after {secs}s\n")
         shutil.rmtree(tmp, ignore_errors=True)
@@ -1336,8 +1419,152 @@ def write_heartbeat(path: Path, at: float, next_poll_at: float,
         log(f"heartbeat: couldn't write {path}: {e}")
 
 
+# An artifact cargo names for its unit: `<name>-<16 hex>`, with an extension in deps/ (`.d`,
+# `.rlib`, `.rmeta`, `.so`, or none for a binary), a directory in .fingerprint/ and build/.
+# incremental/ is left alone: its names are `<crate>-<base36>`, not a unit's hash, and it's small
+# (4K in marshal/check on 12-21).
+_UNIT = re.compile(r"^(.+)-([0-9a-f]{16})(\.[A-Za-z0-9.]+)?$")
+_LIB_EXTS = (".rlib", ".rmeta", ".so", ".dylib", ".a", ".dll", ".lib")
+
+
+def _unit_of(sub: str, entry_name: str) -> tuple[str, str] | None:
+    """A cargo artifact's (crate, hash), or None for a name cargo didn't make for a unit. A
+    library's file in deps/ carries a `lib` prefix its fingerprint doesn't (`libadler2-<h>.rlib`,
+    `.fingerprint/adler2-<h>`), so it's taken off for those. deps/ names a unit by its crate
+    (`marshal_shim-<h>`) and .fingerprint/ and build/ by its package (`marshal-shim-<h>`), so the
+    name is taken with `-` as `_`: one unit, judged and removed whole."""
+    m = _UNIT.match(entry_name)
+    if not m:
+        return None
+    name, digest, ext = m.group(1), m.group(2), m.group(3) or ""
+    if sub == "deps" and ext in _LIB_EXTS and name.startswith("lib"):
+        name = name[3:]
+    return name.replace("-", "_"), digest
+
+
+def _profiles(target: Path) -> list[Path]:
+    """The profile directories of a target that hold cargo's artifacts: debug/, release/,
+    <triple>/debug/ and the like, each with a deps/ directory."""
+    found = []
+    for p in (target, *target.glob("*"), *target.glob("*/*")):
+        if p.is_dir() and not p.is_symlink() and (p / "deps").is_dir():
+            found.append(p)
+    return found
+
+
+def _entry_size(path: Path) -> int:
+    try:
+        if path.is_dir() and not path.is_symlink():
+            return dir_size(path)
+        return path.lstat().st_blocks * 512
+    except OSError:
+        return 0
+
+
+def superseded_artifacts(target: Path, now: float, days: float) -> list[tuple[str, list[Path], int]]:
+    """The artifacts in `target` that a newer build of the same crate has superseded (RAL-256):
+    each unit (`<crate>-<hash>`, its files in deps/ and its directories in .fingerprint/ and
+    build/) that nothing has written in `days`, of a crate that has a unit
+    written within `days`. As (unit, its paths, bytes).
+
+    Each commit of a repository builds its own crates again under new hashes, and cargo never
+    removes the old ones: on 12-18 marshal/check held 21 to 33 hashes of each of its crates,
+    68 G in debug/deps. Modified time stands for use, since the disk is mounted noatime: a
+    unit that is fresh in every run but never rebuilt (a dependency that hasn't changed) keeps
+    an old time, so a crate with nothing written lately is left whole, as possibly in use.
+    Removing a unit that was still in use costs its rebuild, never a wrong result: cargo
+    rebuilds whatever its fingerprint or output is missing."""
+    out = []
+    horizon = days * 86400
+    for profile in _profiles(target):
+        units: dict[tuple[str, str], list[Path]] = {}
+        for sub in ("deps", ".fingerprint", "build"):
+            d = profile / sub
+            if not d.is_dir():
+                continue
+            for e in d.iterdir():
+                key = _unit_of(sub, e.name)
+                if key:
+                    units.setdefault(key, []).append(e)
+        written = {k: max(newest_mtime(p, depth=1) for p in ps) for k, ps in units.items()}
+        latest: dict[str, float] = {}
+        for (crate, _), at in written.items():
+            latest[crate] = max(latest.get(crate, 0.0), at)
+        for (crate, digest), paths in sorted(units.items()):
+            if now - written[(crate, digest)] > horizon and now - latest[crate] <= horizon:
+                out.append((f"{crate}-{digest}", paths, sum(_entry_size(p) for p in paths)))
+    return out
+
+
+def prune_artifacts(root: Path, repos: dict[str, str], remove: bool = False,
+                    now: float | None = None, days: float = ARTIFACT_KEEP_DAYS) -> dict:
+    """Removes superseded artifacts inside each target directory of `root` ([`superseded_artifacts`],
+    RAL-256), each target only while the prune holds its target lock, so never during a run; a
+    target a run holds is skipped and said. `root` is passed in, never read from the module, and
+    without `remove` it only reports, as RAL-248's prune does. One log line per target it would
+    remove from (or did), with the count and size, not a line per file. Only a unit whose every
+    path is gone counts as removed; one that isn't is counted as failed, said on the line, and
+    left for the next prune. Returns per target `{"units": n, "gb": size}`, with `"failed": n`
+    when removing, and "held"."""
+    now = time.time() if now is None else now
+    done: dict = {"targets": {}, "held": [], "removed": remove}
+    if not repos:
+        log("artifacts: no repositories configured; not pruning")
+        return done
+    base = root / "target"
+    if not base.is_dir():
+        return done
+    for repo_dir in sorted(base.iterdir()):
+        if not repo_dir.is_dir() or repo_dir.name not in repos:
+            continue        # a retired repository's targets are RAL-248's prune's to remove
+        for job_dir in sorted(repo_dir.iterdir()):
+            if not job_dir.is_dir():
+                continue
+            label = f"{repo_dir.name}/{job_dir.name}"
+            fd = target_free(root, repo_dir.name, job_dir.name)
+            if fd is None:
+                done["held"].append(label)
+                continue
+            try:
+                found = superseded_artifacts(job_dir, now, days)
+                if not found:
+                    continue
+                if not remove:
+                    size = sum(n for _, _, n in found)
+                    done["targets"][label] = {"units": len(found), "gb": round(size / 1e9, 1)}
+                    log(f"artifacts: {label}: would remove {len(found)} superseded unit(s), "
+                        f"{size / 1e9:.1f} G, unwritten {days:g} days, of crates rebuilt since; "
+                        f"report only")
+                    continue
+                units, size, failed = 0, 0, 0
+                for _, paths, n in found:
+                    for p in paths:
+                        if p.is_dir() and not p.is_symlink():
+                            shutil.rmtree(p, ignore_errors=True)
+                        else:
+                            try:
+                                os.unlink(p)
+                            except OSError:
+                                pass
+                    if any(os.path.lexists(p) for p in paths):
+                        failed += 1         # counted only once it's gone
+                    else:
+                        units, size = units + 1, size + n
+                done["targets"][label] = {"units": units, "gb": round(size / 1e9, 1),
+                                          "failed": failed}
+                log(f"artifacts: {label}: removed {units} superseded unit(s), {size / 1e9:.1f} G, "
+                    f"unwritten {days:g} days, of crates rebuilt since"
+                    f"{f'; {failed} failed, left for the next prune' if failed else ''}")
+            finally:
+                os.close(fd)
+    if done["held"]:
+        log(f"artifacts: kept, in use: {', '.join(done['held'])}")
+    return done
+
+
 def serve(repos: dict[str, str], gh: GitHub, state: State, once: bool = False,
           prune_root: Path | None = None, prune_remove: bool = False,
+          prune_artifacts_remove: bool = False,
           alarm: TokenAlarm | None = None, sleep=time.sleep, polls: int | None = None,
           heartbeat: Path | None = None, clock=time.time) -> None:
     """Polls until stopped. `once` is one pass that then waits for its jobs; `polls` (for tests)
@@ -1366,6 +1593,10 @@ def serve(repos: dict[str, str], gh: GitHub, state: State, once: bool = False,
             prune_targets(prune_root, repos, remove=prune_remove)
         except Exception as e:
             log(f"targets: prune failed: {e!r}")
+        try:
+            prune_artifacts(prune_root, repos, remove=prune_artifacts_remove)
+        except Exception as e:
+            log(f"artifacts: prune failed: {e!r}")
 
     def tracker(key: str, ref: str, found_at: float):
         def track(job: str, event: str) -> None:
@@ -1513,8 +1744,17 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--prune-targets", action="store_true",
                    help="remove target directories past the bound (RAL-248); without it, the "
                         "hourly prune only reports what it would remove")
+    s.add_argument("--prune-artifacts", action="store_true",
+                   help="remove superseded artifacts inside target directories (RAL-256); "
+                        "without it, the hourly prune only reports what it would remove")
     t = sub.add_parser("targets", help="report what the target prune would remove, now")
     t.add_argument("--remove", action="store_true", help="and remove it")
+    a = sub.add_parser("artifacts",
+                       help="report what the superseded-artifact prune would remove, now")
+    a.add_argument("--remove", action="store_true", help="and remove it")
+    a.add_argument("--days", type=float, default=ARTIFACT_KEEP_DAYS,
+                   help=f"unwritten this long, of a crate rebuilt since (default "
+                        f"{ARTIFACT_KEEP_DAYS})")
     r = sub.add_parser("run", help="run one commit's jobs by hand")
     r.add_argument("repo")
     r.add_argument("sha")
@@ -1538,6 +1778,10 @@ def main(argv: list[str] | None = None) -> int:
         done = prune_targets(ROOT, repos, remove=args.remove)
         print(json.dumps(done, indent=2))
         return 0
+    if args.cmd == "artifacts":
+        done = prune_artifacts(ROOT, repos, remove=args.remove, days=args.days)
+        print(json.dumps(done, indent=2))
+        return 0
     if args.cmd == "run":
         if args.repo not in repos:
             ap.error(f"unknown repo {args.repo}; known: {', '.join(repos)}")
@@ -1553,7 +1797,7 @@ def main(argv: list[str] | None = None) -> int:
               f"logs in {ROOT / args.repo / args.sha}")
         return 0 if ok else 1
     serve(repos, GitHub(token(posting=True)), State(), once=args.once, prune_root=ROOT,
-          prune_remove=args.prune_targets)
+          prune_remove=args.prune_targets, prune_artifacts_remove=args.prune_artifacts)
     return 0
 
 

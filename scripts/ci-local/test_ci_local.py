@@ -12,6 +12,7 @@ import textwrap
 import threading
 import time
 import unittest
+from unittest import mock
 import urllib.error
 from email.message import Message
 from pathlib import Path
@@ -42,6 +43,7 @@ assert ci_local.HEARTBEAT.parent == ci_local.ROOT, ci_local.HEARTBEAT
 _ALLOWED = (os.path.realpath(_SCRATCH), os.path.realpath(tempfile.gettempdir()))
 _OUTSIDE: list[str] = []
 _real_rmtree, _real_rmdir = shutil.rmtree, os.rmdir
+_real_unlink, _real_remove = os.unlink, os.remove
 
 
 def _check(path) -> None:
@@ -66,12 +68,25 @@ def _guarded_rmdir(path, *args, **kwargs):
     return _real_rmdir(path, *args, **kwargs)
 
 
+def _guarded(real):
+    """RAL-256: a file's removal too, since the artifact prune unlinks files."""
+    def unlink(path, *args, **kwargs):
+        if kwargs.get("dir_fd") is None:
+            _check(path)
+            if _OUTSIDE and _OUTSIDE[-1] == os.path.realpath(os.fspath(path)):
+                return None
+        return real(path, *args, **kwargs)
+    return unlink
+
+
 shutil.rmtree = _guarded_rmtree
 os.rmdir = _guarded_rmdir
+os.unlink, os.remove = _guarded(_real_unlink), _guarded(_real_remove)
 
 
 def tearDownModule():
     shutil.rmtree, os.rmdir = _real_rmtree, _real_rmdir
+    os.unlink, os.remove = _real_unlink, _real_remove
     if _OUTSIDE:
         raise AssertionError(f"tests removed directories outside their temp dirs: {_OUTSIDE}")
 
@@ -88,6 +103,22 @@ class DeleteGuardTests(unittest.TestCase):
         inside = Path(_SCRATCH) / "probe"
         inside.mkdir()
         shutil.rmtree(inside)
+        self.assertFalse(inside.exists())
+        self.assertEqual(_OUTSIDE, before)
+
+    def test_a_file_removed_outside_is_caught_and_not_done(self):
+        """RAL-256: the artifact prune unlinks files, so unlink is guarded too."""
+        outside = Path.home() / ".cache" / "ci-local-guard-probe-file-not-made"
+        before = list(_OUTSIDE)
+        try:
+            os.unlink(outside)
+        except FileNotFoundError:
+            pass
+        self.assertEqual(_OUTSIDE[len(before):], [os.path.realpath(outside)])
+        del _OUTSIDE[len(before):]
+        inside = Path(_SCRATCH) / "probe-file"
+        inside.write_text("x")
+        os.unlink(inside)
         self.assertFalse(inside.exists())
         self.assertEqual(_OUTSIDE, before)
 
@@ -1073,6 +1104,310 @@ class PruneTargetsTests(unittest.TestCase):
         self.assertTrue(str(stamp).startswith(_SCRATCH))
         self.assertTrue(stamp.exists())
         self.assertAlmostEqual(ci_local.last_used(stamp.parent), time.time(), delta=5)
+
+
+class SlotOrderTests(unittest.TestCase):
+    """RAL-260: slots go in order, main first, not to whoever looks first; a job waiting for a slot
+    holds no target lock."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(dir=_SCRATCH)
+        self.logged = []
+        self.patches = [mock.patch.object(ci_local, "ROOT", Path(self.tmp.name)),
+                        mock.patch.object(ci_local, "slot_count", lambda play: 2),
+                        mock.patch.object(ci_local, "playing", lambda: False),
+                        mock.patch.object(ci_local, "mem_available_kb", lambda: 1 << 40),
+                        mock.patch.object(ci_local, "log",
+                                          lambda *parts: self.logged.append(" ".join(map(str, parts)))),
+                        mock.patch.object(ci_local, "TARGETS", ci_local.TargetQueue())]
+        if hasattr(ci_local, "SlotQueue"):
+            self.patches.append(mock.patch.object(ci_local, "SLOTS", ci_local.SlotQueue()))
+        for m in self.patches:
+            m.start()
+        self.stop = threading.Event()
+
+    def tearDown(self):
+        self.stop.set()
+        for m in reversed(self.patches):
+            m.stop()
+        self.tmp.cleanup()
+
+    def _until(self, cond, secs=10):
+        deadline = time.time() + secs
+        while not cond() and time.time() < deadline:
+            time.sleep(0.01)
+        return cond()
+
+    def test_two_busy_directories_dont_hand_their_slots_to_their_own_successors(self):
+        """Today's starvation, 12-21: rally/check's and marshal/conformance's chains held both
+        slots, each job's successor in the same directory taking the slot it gave back, while
+        marshal/check waited from 10:52:59 to past 11:06. Here a third directory's job, waiting
+        while the two chains hold both slots, has the third slot given out."""
+        starts, lock = [], threading.Lock()
+
+        def chain(repo, job, n):
+            for _ in range(n):
+                with ci_local.TARGETS.turn(repo, job, "main", None, self.stop), \
+                        ci_local.Slot(self.stop):
+                    with lock:
+                        starts.append(f"{repo}/{job}")
+                    time.sleep(0.1)
+        chains = [threading.Thread(target=chain, args=("rally", "check", 6)),
+                  threading.Thread(target=chain, args=("marshal", "conformance", 6))]
+        for t in chains:
+            t.start()
+        self.assertTrue(self._until(lambda: len(starts) >= 2))
+        starved = threading.Thread(target=chain, args=("marshal", "check", 1))
+        starved.start()
+        for t in chains + [starved]:
+            t.join(20)
+        self.assertLessEqual(starts.index("marshal/check"), 3, starts)
+
+    def test_main_first_then_first_come(self):
+        held = [ci_local.Slot(self.stop).__enter__() for _ in range(2)]
+        got = []
+
+        def wait(label, ref):
+            with ci_local.Slot(self.stop, ref):
+                got.append(label)
+        threads = []
+        for label, ref in (("pr-early", "pull/8"), ("pr-late", "pull/9"), ("main", "main")):
+            t = threading.Thread(target=wait, args=(label, ref))
+            t.start()
+            threads.append(t)
+            self.assertTrue(self._until(lambda: ci_local.SLOTS.depth() == len(threads)))
+        held[0].__exit__(None, None, None)
+        for t in threads:
+            t.join(10)
+        held[1].__exit__(None, None, None)
+        self.assertEqual(got, ["main", "pr-early", "pr-late"])
+
+    def test_a_job_waiting_for_a_slot_holds_no_target_lock(self):
+        held = [ci_local.Slot(self.stop).__enter__() for _ in range(2)]
+        ran = threading.Event()
+
+        def job():
+            with ci_local.TARGETS.turn("marshal", "check", "main", None, self.stop), \
+                    ci_local.slot_then_target("marshal", "check", self.stop):
+                ran.set()
+        t = threading.Thread(target=job)
+        t.start()
+        self.assertTrue(self._until(lambda: ci_local.SLOTS.depth() == 1))
+        fd = ci_local.target_free(ci_local.ROOT, "marshal", "check")
+        self.assertIsNotNone(fd, "waiting for a slot, it holds the turn but not the file lock")
+        os.close(fd)
+        held[0].__exit__(None, None, None)
+        t.join(10)
+        held[1].__exit__(None, None, None)
+        self.assertTrue(ran.is_set())
+
+    def test_a_head_dropped_while_waiting_for_a_slot_never_starts(self):
+        """12-21, 11:10: #187's old head, dropped at 10:54:32 while its check held its turn and
+        waited for a slot, ran when slots opened. Now it leaves with Superseded, slot and turn
+        given back."""
+        held = [ci_local.Slot(self.stop).__enter__() for _ in range(2)]
+        drop, got = ci_local.Drop(), []
+
+        def job():
+            try:
+                with ci_local.TARGETS.turn("marshal", "check", "pull/187", drop, self.stop), \
+                        ci_local.slot_then_target("marshal", "check", self.stop, "pull/187", drop):
+                    got.append("ran")
+            except ci_local.Superseded as e:
+                got.append(f"dropped: {e}")
+        t = threading.Thread(target=job)
+        t.start()
+        self.assertTrue(self._until(lambda: ci_local.SLOTS.depth() == 1))
+        drop.drop("superseded by bbbbbbbbbbbb")
+        t.join(10)
+        self.assertEqual(got, ["dropped: superseded by bbbbbbbbbbbb"])
+        self.assertEqual(ci_local.SLOTS.depth(), 0)
+        for s in held:
+            s.__exit__(None, None, None)
+        with ci_local.TARGETS.turn("marshal", "check", "main", None, self.stop), \
+                ci_local.slot_then_target("marshal", "check", self.stop) as (slot, fd):
+            pass                                    # its turn and target were given back
+
+    def test_a_head_dropped_as_it_wins_its_slot_gives_it_back(self):
+        drop = ci_local.Drop()
+        real = ci_local.target_free
+
+        def free_then_drop(*a):
+            drop.drop("superseded by cccccccccccc")
+            return real(*a)
+        with mock.patch.object(ci_local, "target_free", free_then_drop):
+            with self.assertRaises(ci_local.Superseded):
+                with ci_local.slot_then_target("marshal", "check", self.stop, "pull/187", drop):
+                    self.fail("a dropped head started")
+        both = [ci_local.Slot(self.stop).__enter__() for _ in range(2)]     # slot given back
+        for s in both:
+            s.__exit__(None, None, None)
+        fd = ci_local.target_free(ci_local.ROOT, "marshal", "check")       # and the lock
+        self.assertIsNotNone(fd)
+        os.close(fd)
+
+    def test_a_target_held_outside_the_queue_gives_the_slot_back_while_it_waits(self):
+        outside = ci_local.target_free(ci_local.ROOT, "marshal", "check")    # a leaked child, say
+        ran = threading.Event()
+
+        def job():
+            with ci_local.slot_then_target("marshal", "check", self.stop) as (slot, fd):
+                ran.set()
+        t = threading.Thread(target=job)
+        t.start()
+        self.assertTrue(self._until(lambda: any("has the target directory" in l for l in self.logged)))
+        both = [ci_local.Slot(self.stop).__enter__() for _ in range(2)]     # both free meanwhile
+        for s in both:
+            s.__exit__(None, None, None)
+        self.assertFalse(ran.is_set())
+        os.close(outside)
+        t.join(15)
+        self.assertTrue(ran.is_set())
+
+
+class PruneArtifactsTests(unittest.TestCase):
+    """RAL-256: inside a target, the units of a crate rebuilt since, unwritten for `days`, are
+    removed, and nothing else. Every call names its own temp root."""
+
+    REPOS = {"marshal": "x/marshal", "rally": "x/rally"}
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(dir=_SCRATCH)
+        self.root = Path(self.tmp.name) / "ci"
+        self.old = ci_local.log
+        self.logged = []
+        ci_local.log = lambda *parts: self.logged.append(" ".join(map(str, parts)))
+        self.now = time.time()
+
+    def tearDown(self):
+        ci_local.log = self.old
+        self.tmp.cleanup()
+
+    def unit(self, target, crate, package, digest, days_ago, lib=False, profile="debug"):
+        """One cargo unit as cargo lays it out: its deps/ file (a test binary, or a library's
+        `lib<crate>-<h>.rlib` and `.rmeta`), its `.d`, its .fingerprint/ folder under the package's
+        name, all written `days_ago`."""
+        p = target / profile
+        made = []
+        for sub in ("deps", ".fingerprint"):
+            (p / sub).mkdir(parents=True, exist_ok=True)
+        names = [f"lib{crate}-{digest}.rlib", f"lib{crate}-{digest}.rmeta"] if lib else [f"{crate}-{digest}"]
+        for n in names + [f"{crate}-{digest}.d"]:
+            f = p / "deps" / n
+            f.write_bytes(os.urandom(4096))
+            made.append(f)
+        fp = p / ".fingerprint" / f"{package}-{digest}"
+        fp.mkdir()
+        (fp / "output").write_text("x")
+        made += [fp / "output", fp]
+        at = self.now - days_ago * 86400
+        for m in made:
+            os.utime(m, (at, at))
+        return made
+
+    def target(self, name="marshal", job="check"):
+        return self.root / "target" / name / job
+
+    def test_old_hashes_of_a_rebuilt_crate_go_and_the_rest_stays(self):
+        t = self.target()
+        old = self.unit(t, "marshal_shim", "marshal-shim", "1" * 16, 10)
+        older = self.unit(t, "marshal_shim", "marshal-shim", "2" * 16, 20, lib=True)
+        new = self.unit(t, "marshal_shim", "marshal-shim", "3" * 16, 0)
+        recent = self.unit(t, "marshal_shim", "marshal-shim", "4" * 16, 2)      # within 3 days: kept
+        quiet = self.unit(t, "serde", "serde", "5" * 16, 40, lib=True)        # never rebuilt: in use
+        other = self.target("rally", "check")
+        elsewhere = self.unit(other, "rally", "rally", "6" * 16, 10)
+        self.unit(other, "rally", "rally", "7" * 16, 0)
+        (t / "debug" / "marshal-shim").write_text("uplifted")                    # not a unit: kept
+        inc = t / "debug" / "incremental" / "marshal_shim-1ab2cd3ef4gh5"      # left alone
+        inc.mkdir(parents=True)
+        os.utime(inc, (self.now - 10 * 86400,) * 2)
+        done = ci_local.prune_artifacts(self.root, self.REPOS, now=self.now)
+        self.assertFalse(done["removed"])
+        self.assertEqual(done["targets"]["marshal/check"]["units"], 2, done)
+        self.assertEqual(done["targets"]["rally/check"]["units"], 1, done)
+        self.assertTrue(all(p.exists() for p in old + older + elsewhere), "a report removes nothing")
+        self.assertIn("marshal/check: would remove 2 superseded unit(s)", "\n".join(self.logged))
+        self.assertTrue(any(l.endswith("; report only") for l in self.logged))
+        done = ci_local.prune_artifacts(self.root, self.REPOS, remove=True, now=self.now)
+        self.assertTrue(done["removed"])
+        self.assertFalse(any(p.exists() for p in old + older + elsewhere),
+                         "each unit goes whole: its deps/ files under the crate's name and its "
+                         ".fingerprint/ folder under the package's")
+        self.assertTrue(all(p.exists() for p in new + recent + quiet))
+        self.assertTrue((t / "debug" / "marshal-shim").exists())
+        self.assertTrue(inc.exists(), "incremental/ isn't judged: its names aren't a unit's hash")
+        self.assertEqual(done["targets"]["marshal/check"]["failed"], 0)
+        self.assertEqual(ci_local.prune_artifacts(self.root, self.REPOS, remove=True, now=self.now)["targets"], {},
+                         "nothing left to remove")
+
+    def test_a_unit_that_isnt_removed_is_failed_not_counted(self):
+        t = self.target()
+        stuck = self.unit(t, "marshal_shim", "marshal-shim", "1" * 16, 10)
+        gone = self.unit(t, "marshal_shim", "marshal-shim", "2" * 16, 10)
+        self.unit(t, "marshal_shim", "marshal-shim", "3" * 16, 0)
+        real = os.unlink
+
+        def unlink(path, *args, **kwargs):
+            if kwargs.get("dir_fd") is None and os.fspath(path) == os.fspath(stuck[0]):
+                raise PermissionError(13, "Permission denied", os.fspath(path))
+            return real(path, *args, **kwargs)
+        with mock.patch("os.unlink", unlink):
+            done = ci_local.prune_artifacts(self.root, self.REPOS, remove=True, now=self.now)
+        got = done["targets"]["marshal/check"]
+        self.assertEqual((got["units"], got["failed"]), (1, 1), done)
+        self.assertTrue(stuck[0].exists())
+        self.assertFalse(any(p.exists() for p in gone))
+        self.assertIn("marshal/check: removed 1 superseded unit(s)", self.logged[-1])
+        self.assertIn("; 1 failed, left for the next prune", self.logged[-1])
+
+    def test_a_target_a_run_holds_is_skipped_and_said(self):
+        t = self.target()
+        old = self.unit(t, "marshal_shim", "marshal-shim", "1" * 16, 10)
+        self.unit(t, "marshal_shim", "marshal-shim", "3" * 16, 0)
+        fd = ci_local.target_free(self.root, "marshal", "check")
+        try:
+            done = ci_local.prune_artifacts(self.root, self.REPOS, remove=True, now=self.now)
+        finally:
+            os.close(fd)
+        self.assertEqual((done["held"], done["targets"]), (["marshal/check"], {}))
+        self.assertTrue(all(p.exists() for p in old))
+        self.assertIn("artifacts: kept, in use: marshal/check", self.logged[-1])
+
+    def test_a_retired_repository_and_other_profiles(self):
+        """A repository not in repos.toml is RAL-248's prune's to remove whole; a release/ or
+        <triple>/debug/ profile is pruned like debug/."""
+        gone = self.unit(self.target("muster", "check"), "muster", "muster", "1" * 16, 10)
+        self.unit(self.target("muster", "check"), "muster", "muster", "2" * 16, 0)
+        t = self.target()
+        rel = self.unit(t, "marshal_daemon", "marshal-daemon", "1" * 16, 9, profile="release")
+        self.unit(t, "marshal_daemon", "marshal-daemon", "2" * 16, 0, profile="release")
+        wasm = self.unit(t, "marshal_ui", "marshal-ui", "1" * 16, 9, lib=True,
+                         profile="wasm32-unknown-unknown/debug")
+        self.unit(t, "marshal_ui", "marshal-ui", "2" * 16, 0, lib=True, profile="wasm32-unknown-unknown/debug")
+        ci_local.prune_artifacts(self.root, self.REPOS, remove=True, now=self.now)
+        self.assertTrue(all(p.exists() for p in gone))
+        self.assertFalse(any(p.exists() for p in rel + wasm))
+
+    def test_no_repositories_prunes_nothing(self):
+        t = self.target()
+        old = self.unit(t, "marshal_shim", "marshal-shim", "1" * 16, 10)
+        self.unit(t, "marshal_shim", "marshal-shim", "3" * 16, 0)
+        done = ci_local.prune_artifacts(self.root, {}, remove=True, now=self.now)
+        self.assertEqual(done["targets"], {})
+        self.assertTrue(all(p.exists() for p in old))
+        self.assertIn("no repositories configured", self.logged[-1])
+
+    def test_the_names_cargo_gives_a_unit(self):
+        u = ci_local._unit_of
+        self.assertEqual(u("deps", "libadler2-0123456789abcdef.rlib"), ("adler2", "0123456789abcdef"))
+        self.assertEqual(u("deps", "marshal_shim-0123456789abcdef"), ("marshal_shim", "0123456789abcdef"))
+        self.assertEqual(u(".fingerprint", "marshal-shim-0123456789abcdef"), ("marshal_shim", "0123456789abcdef"))
+        self.assertEqual(u("deps", "libc-0123456789abcdef.d"), ("libc", "0123456789abcdef"),
+                         "a .d keeps its name: only a library's own files carry the lib prefix")
+        self.assertEqual(u("deps", "liblibc-0123456789abcdef.rlib"), ("libc", "0123456789abcdef"))
+        self.assertIsNone(u("deps", "marshal-shim"))
+        self.assertIsNone(u("incremental", "marshal_shim-1ab2cd3ef4gh5"))
 
 
 class QueueTests(unittest.TestCase):
