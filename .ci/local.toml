@@ -29,7 +29,7 @@ if [ -n "${CI_LOCAL_SHA:-}" ]; then
 fi
 # ci-local's own tests; the hosted check job runs the same command (RAL-255).
 python3 -m unittest discover -s scripts/ci-local
-PATH="$CI_PG_BIN:$PATH" scripts/murph/test_db_backup.sh
+PATH="$CI_PG_BIN:$PATH" RALLY_TEST_BIN="$CARGO_TARGET_DIR/debug/rally" scripts/murph/test_db_backup.sh
 """
 
 [jobs.dependency-audit]
