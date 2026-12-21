@@ -16,9 +16,13 @@ ci-local-watchdog.timer, it checks:
 Any of those is a problem. While there is one it keeps ONE urgent action in the operator's Rally
 inbox, raised under the team ci-local-watchdog and closed by this check, and only by it, when the
 problems clear; its record number is kept in STATE/alarm.json, so it's never raised twice. It
-tells the watchman too, through Marshal, once when the item goes up and once when it clears. It
-never touches the runner's own token alarm (TokenAlarm in ci_local.py). A raise, close or message
-that fails is said in the output and tried again on the next run.
+tells the watchman too, through Marshal, once when the item goes up and once when it clears. The
+watchman is found at run time as `rally digest` finds it: the designated name (`rally
+designation`), followed through the open rally's `--succeeds` session records to a nickname on
+Marshal's roster (`rally roster`), since nicknames change at every restart. The item never depends
+on that: when no watchman resolves, or the message fails, the item's note says so. It never touches
+the runner's own token alarm (TokenAlarm in ci_local.py). A raise, close or message that fails is
+said in the output and tried again on the next run.
 
 It writes STATE/status.json each run, in marshal-pin-check's shape, for the lamplighter's health
 report, prints one line, and exits 1 while the item is up, else 0.
@@ -32,7 +36,7 @@ Settings (environment), each with its default on Murph:
   SYSTEMCTL           "systemctl --user"
   RALLY               rally
   TELL                "marshal-shim tell"
-  WATCHMAN            watchman: who TELL messages (a team, nickname or session); "" tells nobody
+  WATCHMAN            unset: found from Rally as above; set, an override: who TELL messages
   CLOSE_OWN_ALARM     1
 """
 
@@ -109,21 +113,61 @@ def rally(*args):
 	return run(shlex.split(setting("RALLY", "rally")) + ["--as", TEAM] + list(args))
 
 
+def read_json(*args):
+	out, err = run(shlex.split(setting("RALLY", "rally")) + list(args))
+	if out is None:
+		raise ValueError("`rally %s`: %s" % (" ".join(args), err))
+	try:
+		return json.loads(out)
+	except ValueError:
+		raise ValueError("`rally %s` didn't print JSON" % " ".join(args))
+
+
+def find_watchman():
+	"""(the nickname to tell, or None, and how it was found or why not)."""
+	who = setting("WATCHMAN", "")
+	if who:
+		return who, "WATCHMAN=%s" % who
+	try:
+		designation = read_json("designation")
+		names = [w["name"] for w in designation.get("watchmen") or [] if w.get("name")]
+		if not names:
+			return None, "no watchman is designated"
+		rallies = read_json("rallies")
+		succeeds = {}      # old nickname -> its confirmed restart, the newest record winning
+		for rec in sorted((rallies.get("open") or {}).get("sessions") or [], key=lambda r: r.get("seq", 0)):
+			if rec.get("succeeds") and not rec.get("remove"):
+				succeeds[rec["succeeds"]] = rec["session"]
+		on_roster = {r.get("nickname") for r in read_json("roster").get("sessions") or []}
+	except (ValueError, KeyError, TypeError, AttributeError) as e:
+		return None, "couldn't find the watchman: %s" % e
+	for name in names:
+		chain = [name]
+		while chain[-1] in succeeds and succeeds[chain[-1]] not in chain:
+			chain.append(succeeds[chain[-1]])
+		if chain[-1] in on_roster:
+			return chain[-1], " -> ".join(chain)
+	return None, "the watchman (%s) isn't on Marshal's roster" % ", ".join(names)
+
+
 def tell(message):
-	who = setting("WATCHMAN", "watchman")
-	if not who:
-		return True, None
+	"""(whether it was sent, words for the log and the item's note)."""
+	who, how = find_watchman()
+	if who is None:
+		return False, "didn't tell the watchman: %s" % how
 	out, err = run(shlex.split(setting("TELL", "marshal-shim tell")) + [who, message])
-	return out is not None, err
+	if out is None:
+		return False, "couldn't tell the watchman %s: %s" % (who, err)
+	return True, "told the watchman %s (%s)" % (who, how)
 
 
 def read_alarm(path):
 	try:
 		with open(path) as f:
 			held = json.load(f)
-		return {"item": held.get("item"), "told": bool(held.get("told"))}
+		return {"item": held.get("item"), "told": bool(held.get("told")), "told_note": held.get("told_note")}
 	except (OSError, ValueError, AttributeError):
-		return {"item": None, "told": False}
+		return {"item": None, "told": False, "told_note": None}
 
 
 def keep_alarm(path, held):
@@ -140,9 +184,15 @@ def alarm(state, problems):
 	said = []
 	if problems:
 		what = "; ".join(problems)
+		if not held["told"]:
+			# Before the raise, so the item can say whether the watchman heard.
+			held["told"], held["told_note"] = tell("ci-local-watchdog: the local CI runner is stuck, "
+				"and an urgent item is in the operator's inbox: %s" % what)
+			said.append(held["told_note"])
 		if held["item"] is None:
 			out, err = rally("inbox", "add", "--team", TEAM, "--action", "--urgent",
-				"--note", ("ci-local is stuck, so no local/* check runs and nothing merges: " + what)[:900],
+				"--note", ("ci-local is stuck, so no local/* check runs and nothing merges: %s (%s)"
+					% (what, held.get("told_note") or "the watchman was told"))[:900],
 				"--ask", "systemctl --user status ci-local; journalctl --user -u ci-local -n 50; "
 					"then systemctl --user restart ci-local. This check closes the item itself once it clears")
 			try:
@@ -152,11 +202,6 @@ def alarm(state, problems):
 				said.append("couldn't raise the inbox item: %s" % (err or (out or "").strip()[:200]))
 		else:
 			said.append("inbox item %d still up" % held["item"])
-		if not held["told"]:
-			ok, err = tell("ci-local-watchdog: the local CI runner is stuck: %s%s" % (what,
-				"" if held["item"] is None else " (operator inbox item %d)" % held["item"]))
-			held["told"] = ok
-			said.append("told the watchman" if ok else "couldn't tell the watchman: %s" % err)
 	else:
 		if held["item"] is not None:
 			if setting("CLOSE_OWN_ALARM", "1") == "1":
@@ -171,10 +216,10 @@ def alarm(state, problems):
 				said.append("let inbox item %d go (left for the operator)" % held["item"])
 				held["item"] = None
 		if held["told"]:
-			ok, err = tell("ci-local-watchdog: cleared: the local CI runner is running and polling, "
+			ok, word = tell("ci-local-watchdog: cleared: the local CI runner is running and polling, "
 				"and its queue is moving")
 			held["told"] = not ok
-			said.append("told the watchman it cleared" if ok else "couldn't tell the watchman it cleared: %s" % err)
+			said.append(word)
 	if held["item"] is None and not held["told"]:
 		try:
 			os.remove(path)

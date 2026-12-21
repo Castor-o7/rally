@@ -1932,7 +1932,9 @@ principles named were durable, accurate and reactive. Found in rally 0x7 by plus
   when `ci-local.service` isn't active, the heartbeat is missing or its due poll is over `STALE_AFTER` late, or a
   head has waited over `QUEUE_LIMIT`; while there is one it keeps one urgent action in the operator's inbox, raised
   once and closed by the watchdog when it clears, and tells the watchman through Marshal once as it goes up and
-  once as it clears; it never closes the runner's token alarm; the service and timer are in `deploy/murph` with
+  once as it clears, finding it at run time as `rally digest` does (the designation, followed through the open
+  rally's `--succeeds` records to a nickname on the roster), the item's note saying when none resolves or the
+  message fails; it never closes the runner's token alarm; the service and timer are in `deploy/murph` with
   the install line for Josh; tested for each problem, for not raising or telling twice, for a raise Rally can't
   take, and for clearing.
 - [ ] **RAL-258: A team at its usage limit is said to be limited, with its reset, not "can't be woken".** From

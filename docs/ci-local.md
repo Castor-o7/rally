@@ -259,6 +259,11 @@ and reads only: it never restarts the runner.
   problem clears, and only its own: the number is kept in
   `~/.local/state/ci-local-watchdog/alarm.json`. It never touches the runner's token alarm. A
   raise, close or message that fails is tried again on the next run.
+- **Who the watchman is** is read at each run, never written into the unit, since nicknames change
+  at every restart: as `rally digest` does, the designated name (`rally designation`) is followed
+  through the open rally's `--succeeds` session records to a nickname on Marshal's roster (`rally
+  roster`). The inbox item never depends on it: when none resolves, or the message fails, the item's
+  note says so, and the message is tried again on the next run. `WATCHMAN` overrides it.
 - **Status**: `~/.local/state/ci-local-watchdog/status.json`, in marshal-pin-check's shape
   (`at_ms`, `ok`, `problems`, `alarms`), for the lamplighter's health report.
 - **Install (Josh)**, from a merged main, after the runner itself is updated (its heartbeat comes

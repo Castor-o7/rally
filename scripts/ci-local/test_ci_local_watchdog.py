@@ -40,6 +40,15 @@ class Rig:
 			# Asked `systemctl --user is-active <unit>`: says the scratch state, exits as systemd does.
 			s=$(cat %s); echo "$s"; [ "$s" = active ]
 			""" % self.unit_file)
+		# What Rally says of the watchman: lucid-stag is designated, and seafaring-springbok, a
+		# confirmed restart of it (12-21, record 7184), is the one on the roster.
+		self.read("designation", {"watchmen": [{"name": "lucid-stag", "scope": "all", "seq": 5756}]})
+		self.read("rallies", {"open": {"sessions": [
+			{"seq": 7100, "session": "lucid-stag", "remove": False, "succeeds": "mellow-weevil"},
+			{"seq": 7184, "session": "seafaring-springbok", "remove": False, "succeeds": "lucid-stag"},
+			{"seq": 7186, "session": "magenta-wrasse", "remove": False, "succeeds": "soaring-oasis"},
+		]}})
+		self.read("roster", {"sessions": [{"nickname": "seafaring-springbok"}, {"nickname": "magenta-wrasse"}]})
 		self.script("rally", """\
 			#!/usr/bin/env python3
 			import json, os, sys
@@ -47,11 +56,14 @@ class Rig:
 			if os.path.exists(%r):
 				print("rally: the service couldn't be reached", file=sys.stderr)
 				sys.exit(1)
+			if sys.argv[1] in ("designation", "rallies", "roster"):
+				print(open(os.path.join(%r, "read-" + sys.argv[1] + ".json")).read())
+				sys.exit(0)
 			n = sum(1 for _ in open(log)) if os.path.exists(log) else 0
 			with open(log, "a") as f:
 				f.write(json.dumps(sys.argv[1:]) + "\\n")
 			print(json.dumps({"recorded": 9000 + n}))
-			""" % (self.rally_log, self.rally_fails))
+			""" % (self.rally_log, self.rally_fails, self.root))
 		self.script("tell", """\
 			#!/usr/bin/env python3
 			import json, sys
@@ -64,6 +76,10 @@ class Rig:
 		with open(path, "w") as f:
 			f.write(textwrap.dedent(body))
 		os.chmod(path, 0o755)
+
+	def read(self, what, answer):
+		with open(os.path.join(self.root, "read-%s.json" % what), "w") as f:
+			json.dump(answer, f)
 
 	def set_unit(self, state):
 		with open(self.unit_file, "w") as f:
@@ -89,7 +105,6 @@ class Rig:
 			"SYSTEMCTL": os.path.join(self.bin, "systemctl") + " --user",
 			"RALLY": os.path.join(self.bin, "rally"),
 			"TELL": os.path.join(self.bin, "tell"),
-			"WATCHMAN": "watchman",
 			"QUEUE_LIMIT": "3600",
 		})
 		base.update(env)
@@ -150,9 +165,11 @@ class WatchdogTests(unittest.TestCase):
 		self.assertEqual(add[add.index("--team") + 1], "ci-local-watchdog")
 		self.assertIn("ci-local.service isn't running (failed)", add[add.index("--note") + 1])
 		[told] = self.rig.tells()
-		self.assertEqual(told[0], "watchman")
+		self.assertEqual(told[0], "seafaring-springbok", "the designated lucid-stag's confirmed restart")
 		self.assertIn("isn't running", told[1])
-		self.assertIn("inbox item 9000", told[1])
+		self.assertIn("urgent item is in the operator's inbox", told[1])
+		self.assertIn("told the watchman seafaring-springbok (lucid-stag -> seafaring-springbok)",
+			add[add.index("--note") + 1])
 		self.assertEqual(self.rig.status()["alarms"], {"stuck": 9000})
 		# Still stopped, later runs: nothing raised or told again.
 		for _ in range(2):
@@ -223,11 +240,50 @@ class WatchdogTests(unittest.TestCase):
 		open(self.rig.rally_fails, "w").close()
 		said = self.go(1)
 		self.assertIn("couldn't raise the inbox item", said)
-		self.assertEqual(len(self.rig.tells()), 1, "the watchman hears of it even with Rally down")
+		# Rally down: who the watchman is can't be read either, so nobody is told yet.
+		self.assertIn("didn't tell the watchman: couldn't find the watchman", said)
+		self.assertEqual(self.rig.tells(), [])
 		os.remove(self.rig.rally_fails)
 		self.assertIn("raised inbox item", self.go(1))
 		self.assertEqual(len(self.adds()), 1)
-		self.assertEqual(len(self.rig.tells()), 1, "told once per outage, not again at the raise")
+		self.assertEqual(len(self.rig.tells()), 1)
+		self.go(1)
+		self.assertEqual(len(self.adds()), 1)
+		self.assertEqual(len(self.rig.tells()), 1, "told once per outage")
+
+	def test_a_watchman_off_the_roster_is_said_in_the_item(self):
+		self.rig.read("roster", {"sessions": [{"nickname": "magenta-wrasse"}]})
+		self.rig.set_unit("failed")
+		self.go(1)
+		self.assertEqual(self.rig.tells(), [])
+		[add] = self.adds()
+		self.assertIn("didn't tell the watchman: the watchman (lucid-stag) isn't on Marshal's roster",
+			add[add.index("--note") + 1])
+		# It comes back: told on the next run, and the item isn't raised again.
+		self.rig.read("roster", {"sessions": [{"nickname": "seafaring-springbok"}]})
+		self.go(1)
+		self.assertEqual([t[0] for t in self.rig.tells()], ["seafaring-springbok"])
+		self.assertEqual(len(self.adds()), 1)
+
+	def test_no_designation_is_said_in_the_item(self):
+		self.rig.read("designation", {"watchmen": []})
+		self.rig.set_unit("failed")
+		self.go(1)
+		[add] = self.adds()
+		self.assertIn("didn't tell the watchman: no watchman is designated", add[add.index("--note") + 1])
+
+	def test_a_tell_that_fails_is_said_in_the_item(self):
+		self.rig.script("tell", "#!/bin/sh\necho 'marshal: no such session' >&2; exit 1\n")
+		self.rig.set_unit("failed")
+		self.go(1)
+		[add] = self.adds()
+		self.assertIn("couldn't tell the watchman seafaring-springbok: marshal: no such session",
+			add[add.index("--note") + 1])
+
+	def test_watchman_overrides_rally(self):
+		self.rig.set_unit("failed")
+		self.go(1, WATCHMAN="josh@example.invalid")
+		self.assertEqual([t[0] for t in self.rig.tells()], ["josh@example.invalid"])
 
 	def test_it_never_closes_an_item_it_did_not_raise(self):
 		# The runner's own token alarm lives elsewhere; the watchdog's state has no item.
