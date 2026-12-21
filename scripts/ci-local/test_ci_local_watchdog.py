@@ -85,11 +85,12 @@ class Rig:
 		with open(self.unit_file, "w") as f:
 			f.write(state + "\n")
 
-	def beat(self, ago=10, due_in=50, queued_for=None):
-		"""A heartbeat written `ago` seconds back, its next poll due `due_in` from now, and a head
-		queued `queued_for` seconds, if given."""
+	def beat(self, ago=10, due_in=50, queued_for=None, job="check"):
+		"""A heartbeat written `ago` seconds back, its next poll due `due_in` from now, and a job
+		queued `queued_for` seconds, if given (job None: a head whose jobs aren't listed yet)."""
 		now = time.time()
-		oldest = None if queued_for is None else {"head": HEAD, "ref": "pull/7", "since": int(now - queued_for)}
+		oldest = None if queued_for is None else {"head": HEAD, "job": job, "ref": "pull/7",
+			"since": int(now - queued_for)}
 		with open(self.heartbeat, "w") as f:
 			json.dump({"at": int(now - ago), "next_poll_at": int(now + due_in), "pid": 1,
 				"heads": 0 if oldest is None else 1, "queued": 0 if oldest is None else 1,
@@ -105,7 +106,6 @@ class Rig:
 			"SYSTEMCTL": os.path.join(self.bin, "systemctl") + " --user",
 			"RALLY": os.path.join(self.bin, "rally"),
 			"TELL": os.path.join(self.bin, "tell"),
-			"QUEUE_LIMIT": "3600",
 		})
 		base.update(env)
 		out = subprocess.run([sys.executable, "-I", SCRIPT], env=base, capture_output=True, text=True, timeout=60)
@@ -144,7 +144,7 @@ class WatchdogTests(unittest.TestCase):
 
 	def test_a_healthy_runner_raises_and_tells_nothing(self):
 		said = self.go(0)
-		self.assertIn("ci-local-watchdog: ok: polling, 0 head(s) queued", said)
+		self.assertIn("ci-local-watchdog: ok: polling, 0 job(s) queued", said)
 		self.assertEqual(self.rig.rally_calls(), [])
 		self.assertEqual(self.rig.tells(), [])
 		status = self.rig.status()
@@ -201,16 +201,28 @@ class WatchdogTests(unittest.TestCase):
 		self.assertIn("no heartbeat it can read", said)
 		self.assertEqual(len(self.adds()), 1)
 
-	def test_a_head_queued_too_long_is_stuck(self):
-		self.rig.beat(queued_for=2 * 3600)
+	def test_a_check_starving_while_its_head_s_short_job_ran_is_stuck(self):
+		# 12-21: marshal main's one-second dependency-audit ran while its check waited from 10:53 to
+		# past 11:16. The heartbeat names the check (its head's short job isn't queued any more), and
+		# past the 45-minute default that's the item.
+		self.rig.beat(queued_for=50 * 60, job="check")
 		said = self.go(1)
-		self.assertIn(HEAD + " (pull/7) has waited 120 min with no job started", said)
-		self.assertEqual(len(self.adds()), 1)
+		self.assertIn("job check of " + HEAD + " (pull/7) has waited 50 min, not started", said)
+		[add] = self.adds()
+		self.assertIn("job check of " + HEAD, add[add.index("--note") + 1])
 
-	def test_a_head_queued_within_the_limit_is_fine(self):
-		self.rig.beat(queued_for=600)
-		self.assertIn("1 head(s) queued", self.go(0))
+	def test_a_job_queued_within_the_limit_is_fine(self):
+		self.rig.beat(queued_for=30 * 60)       # today's full queue was about 25 minutes
+		self.assertIn("1 job(s) queued", self.go(0))
 		self.assertEqual(self.adds(), [])
+
+	def test_a_head_whose_jobs_are_not_listed_yet_counts_too(self):
+		self.rig.beat(queued_for=50 * 60, job=None)
+		self.assertIn(HEAD + ", its jobs not listed yet, (pull/7) has waited 50 min", self.go(1))
+
+	def test_queue_limit_is_a_setting(self):
+		self.rig.beat(queued_for=50 * 60)
+		self.go(0, QUEUE_LIMIT="3600")
 
 	def test_it_closes_its_own_item_and_tells_the_watchman_when_it_clears(self):
 		self.rig.set_unit("inactive")

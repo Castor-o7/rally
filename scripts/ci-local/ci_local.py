@@ -1180,10 +1180,11 @@ def predates_local_ci(src: Path, sha: str) -> bool:
 def run_commit(name: str, full: str, sha: str, gh: GitHub | None,
                stop: threading.Event | None = None, only: list[str] | None = None,
                ref: str = "main", drop: Drop | None = None,
-               order: int | None = None, on_start=None) -> bool | None:
+               order: int | None = None, track=None) -> bool | None:
     """Runs every job for one commit, posting statuses when `gh` is given. True when all passed;
-    None when the commit predates local CI, and nothing was run or posted. `on_start` is called
-    as each job starts running (RAL-259: the head is no longer only queued)."""
+    None when the commit predates local CI, and nothing was run or posted. `track(job, event)` is
+    told each job's "queued", "started" and "ended" (RAL-259: the watchdog's queue is per job, since
+    a head's short job can start while its check starves)."""
     stop = stop or threading.Event()
 
     def post(context: str, state: str, desc: str) -> None:
@@ -1223,15 +1224,25 @@ def run_commit(name: str, full: str, sha: str, gh: GitHub | None,
         jobs += [cfg.jobs[n] for n in a.needs if cfg.jobs[n] not in jobs]
     for j in jobs + aggregates:
         post(f"local/{j.name}", "pending", "queued on Murph")
+    for j in jobs:      # an aggregate never runs itself: it's settled when its jobs end
+        if track is not None:
+            track(j.name, "queued")
     results: dict[str, bool] = {}
     dropped: set[str] = set()
 
     def started(job: Job) -> None:
         post(f"local/{job.name}", "pending", "running on Murph")
-        if on_start is not None:
-            on_start()
+        if track is not None:
+            track(job.name, "started")
 
     def one(job: Job) -> None:
+        try:
+            one_job(job)
+        finally:
+            if track is not None:
+                track(job.name, "ended")
+
+    def one_job(job: Job) -> None:
         try:
             ok, summary = run_job(name, sha, job, src, stop, ref, drop, order,
                                   started=lambda: started(job))
@@ -1296,11 +1307,15 @@ class State:
             tmp.replace(self.path)
 
 
-def write_heartbeat(path: Path, at: float, next_poll_at: float, queued: dict[str, tuple[str, float]],
-                    running: int) -> None:
-    """RAL-259: what the watchdog reads to tell a stuck runner from a quiet one. `queued` is each
-    head found but with no job started yet, as key -> (ref, when found); `running` counts the heads
-    being worked on, queued ones included. Written by rename, so it's never read half-written."""
+QUEUED_HEAD = "*"   # a head found whose jobs aren't listed yet (it's being fetched)
+
+
+def write_heartbeat(path: Path, at: float, next_poll_at: float,
+                    queued: dict[tuple[str, str], tuple[str, float]], running: int) -> None:
+    """RAL-259: what the watchdog reads to tell a stuck runner from a quiet one. `queued` is each job
+    that hasn't started, as (head key, job) -> (ref, when its head was found), the job QUEUED_HEAD
+    standing for a head whose jobs aren't listed yet; `running` counts the heads being worked on,
+    queued ones included. Written by rename, so it's never read half-written."""
     oldest = min(queued.items(), key=lambda kv: kv[1][1], default=None)
     beat = {
         "at": int(at),
@@ -1309,7 +1324,8 @@ def write_heartbeat(path: Path, at: float, next_poll_at: float, queued: dict[str
         "heads": running,
         "queued": len(queued),
         "oldest_queued": None if oldest is None else
-            {"head": oldest[0], "ref": oldest[1][0], "since": int(oldest[1][1])},
+            {"head": oldest[0][0], "job": None if oldest[0][1] == QUEUED_HEAD else oldest[0][1],
+             "ref": oldest[1][0], "since": int(oldest[1][1])},
     }
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -1335,7 +1351,8 @@ def serve(repos: dict[str, str], gh: GitHub, state: State, once: bool = False,
     # TARGETS, which decides the order, so the pool is wide enough never to hold one back itself.
     running: dict[str, tuple[str, str, Drop]] = {}
     found = itertools.count()       # the order heads were found in: first-come within a class
-    queued: dict[str, tuple[str, float]] = {}   # found, no job started yet: key -> (ref, since)
+    # Each job not started yet (RAL-259): (key, job) -> (ref, when its head was found).
+    queued: dict[tuple[str, str], tuple[str, float]] = {}
     pool = concurrent.futures.ThreadPoolExecutor(max_workers=64)
     log(f"ci-local watching {', '.join(repos.values())} every {POLL_SECONDS}s; "
         f"slots from {SLOTS_FILE} (default {DEFAULT_SLOTS}); logs under {ROOT}")
@@ -1350,10 +1367,20 @@ def serve(repos: dict[str, str], gh: GitHub, state: State, once: bool = False,
         except Exception as e:
             log(f"targets: prune failed: {e!r}")
 
-    def work(name: str, full: str, sha: str, key: str, ref: str, drop: Drop, order: int) -> None:
+    def tracker(key: str, ref: str, found_at: float):
+        def track(job: str, event: str) -> None:
+            if event == "queued":
+                queued.pop((key, QUEUED_HEAD), None)
+                queued[(key, job)] = (ref, found_at)
+            else:
+                queued.pop((key, job), None)
+        return track
+
+    def work(name: str, full: str, sha: str, key: str, ref: str, drop: Drop, order: int,
+             found_at: float) -> None:
         try:
             ok = run_commit(name, full, sha, gh, stop, ref=ref, drop=drop, order=order,
-                            on_start=lambda: queued.pop(key, None))
+                            track=tracker(key, ref, found_at))
             if drop.is_set():
                 state.mark(key, f"dropped: {drop.reason}")
             else:
@@ -1364,7 +1391,8 @@ def serve(repos: dict[str, str], gh: GitHub, state: State, once: bool = False,
             log(f"{key}: {e!r}")
             state.mark(key, f"error: {e}")
         finally:
-            queued.pop(key, None)
+            for k in [k for k in list(queued) if k[0] == key]:
+                queued.pop(k, None)
             running.pop(key, None)
 
     try:
@@ -1451,8 +1479,10 @@ def serve(repos: dict[str, str], gh: GitHub, state: State, once: bool = False,
                     log(f"{key} ({h['ref']}): queued")
                     drop = Drop()
                     running[key] = (name, h["ref"], drop)
-                    queued[key] = (h["ref"], clock())
-                    pool.submit(work, name, full, h["sha"], key, h["ref"], drop, next(found))
+                    found_at = clock()
+                    queued[(key, QUEUED_HEAD)] = (h["ref"], found_at)
+                    pool.submit(work, name, full, h["sha"], key, h["ref"], drop, next(found),
+                                found_at)
             if repos and len(barred) == len(repos):
                 # Every repository forbidden: that's the token, whatever the code says.
                 pause = alarm.refused("every repository",

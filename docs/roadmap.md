@@ -1927,10 +1927,10 @@ principles named were durable, accurate and reactive. Found in rally 0x7 by plus
   word the local runner's `local/*` statuses are what lets a pull request merge on rally and marshal, and nothing
   noticed if it stopped (only a cockpit lamp) or kept running but stopped getting anywhere. A refused token already
   raises an item (RAL-236). Done when: `ci_local.py` writes a heartbeat by rename at the end of every poll (when,
-  when the next poll is due, how many heads it's working on, and the oldest head queued with no job started, and
-  since when); `ci_local_watchdog.py`, from a 5-minute user timer on marshal-pin-check's pattern, finds a problem
+  when the next poll is due, how many heads it's working on, and the oldest job not started, by head and job
+  name, and since when: per job, since on 12-21 a head's one-second job ran while its check starved); `ci_local_watchdog.py`, from a 5-minute user timer on marshal-pin-check's pattern, finds a problem
   when `ci-local.service` isn't active, the heartbeat is missing or its due poll is over `STALE_AFTER` late, or a
-  head has waited over `QUEUE_LIMIT`; while there is one it keeps one urgent action in the operator's inbox, raised
+  job has waited over `QUEUE_LIMIT` (45 minutes); while there is one it keeps one urgent action in the operator's inbox, raised
   once and closed by the watchdog when it clears, and tells the watchman through Marshal once as it goes up and
   once as it clears, finding it at run time as `rally digest` does (the designation, followed through the open
   rally's `--succeeds` records to a nickname on the roster), the item's note saying when none resolves or the

@@ -11,7 +11,9 @@ ci-local-watchdog.timer, it checks:
   - the runner's heartbeat (CI_LOCAL_HEARTBEAT, which ci_local.py writes by rename at the end of
     every poll, with when the next poll is due) is there, and that poll isn't more than STALE_AFTER
     seconds overdue;
-  - no head has waited queued, with no job started, longer than QUEUE_LIMIT seconds.
+  - no job has waited, not started, longer than QUEUE_LIMIT seconds since its head was found. Per
+    job, not per head: on 12-21 marshal main's one-second dependency-audit ran while its check
+    starved from 10:53 to past 11:16.
 
 Any of those is a problem. While there is one it keeps ONE urgent action in the operator's Rally
 inbox, raised under the team ci-local-watchdog and closed by this check, and only by it, when the
@@ -32,7 +34,8 @@ Settings (environment), each with its default on Murph:
   CI_LOCAL_HEARTBEAT  ~/.cache/ci/heartbeat.json
   WATCHDOG_STATE      ~/.local/state/ci-local-watchdog
   STALE_AFTER         300: seconds a due poll may be late
-  QUEUE_LIMIT         7200: seconds a head may wait with no job started
+  QUEUE_LIMIT         2700: seconds a job may wait, not started (a check takes about 5 minutes,
+                      and a full queue on 12-21 about 25)
   SYSTEMCTL           "systemctl --user"
   RALLY               rally
   TELL                "marshal-shim tell"
@@ -93,9 +96,12 @@ def check(now):
 	oldest = beat.get("oldest_queued")
 	if oldest:
 		waited = now - float(oldest["since"])
-		if waited > float(setting("QUEUE_LIMIT", "7200")):
-			problems.append("%s (%s) has waited %d min with no job started; %d head(s) queued"
-				% (oldest["head"], oldest["ref"], waited // 60, int(beat.get("queued", 0))))
+		if waited > float(setting("QUEUE_LIMIT", "2700")):
+			job = oldest.get("job")
+			what = ("job %s of %s" % (job, oldest["head"]) if job
+				else "%s, its jobs not listed yet," % oldest["head"])
+			problems.append("%s (%s) has waited %d min, not started; %d job(s) queued"
+				% (what, oldest["ref"], waited // 60, int(beat.get("queued", 0))))
 	return problems, beat
 
 
@@ -254,7 +260,7 @@ def main():
 	if problems:
 		line = "ci-local-watchdog: PROBLEM: " + "; ".join(problems)
 	else:
-		line = "ci-local-watchdog: ok: polling, %d head(s) queued" % int(beat.get("queued", 0))
+		line = "ci-local-watchdog: ok: polling, %d job(s) queued" % int(beat.get("queued", 0))
 	print("; ".join([line] + said))
 	return 1 if item is not None or problems else 0
 

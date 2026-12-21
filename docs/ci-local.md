@@ -247,11 +247,13 @@ and reads only: it never restarts the runner.
 
 - **The heartbeat.** At the end of every poll, and before a rate-limit backoff, the runner writes
   `heartbeat.json` under its root (`~/.cache/ci`, or `CI_LOCAL_HEARTBEAT`) by rename: when it
-  polled, when the next poll is due, how many heads it's working on, and the oldest head queued
-  with no job started yet, and since when.
+  polled, when the next poll is due, how many heads it's working on, and the job that has waited
+  longest without starting: its head, its name, and when its head was found. It's per job, not per
+  head: on 12-21 marshal main's one-second `dependency-audit` ran at once while its `check` waited
+  from 10:53 to past 11:16, and a per-head queue would have called that head started.
 - **What's a problem**: `ci-local.service` isn't active; the heartbeat is missing, or its next poll
-  is more than `STALE_AFTER` (5 minutes) overdue; or a head has waited more than `QUEUE_LIMIT`
-  (2 hours) with no job started. A long backoff isn't a stall: the heartbeat says when the next
+  is more than `STALE_AFTER` (5 minutes) overdue; or a job has waited more than `QUEUE_LIMIT`
+  (45 minutes; a check takes about 5, and a full queue on 12-21 about 25) without starting. A long backoff isn't a stall: the heartbeat says when the next
   poll is due.
 - **One item, raised once.** While there's a problem it keeps one urgent action in the operator's
   Rally inbox, under the team `ci-local-watchdog`, and tells the watchman through Marshal
