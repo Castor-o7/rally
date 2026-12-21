@@ -48,6 +48,9 @@ pub struct Session {
     pub wake: Option<String>,
     /// The roster it came from, such as `marshal-shim` (RAL-126).
     pub source: Option<String>,
+    /// When its usage limit resets, if it's parked on one (`wake: limited`, MAR-165) and Marshal
+    /// knows when (RAL-258).
+    pub limited_until_ms: Option<i64>,
 }
 
 impl Session {
@@ -61,9 +64,78 @@ impl Session {
         }
     }
 
+    /// Whether a message could wake it. A session parked on its usage limit can't: it runs
+    /// nothing until the limit resets (RAL-258).
     pub fn wakeable(&self) -> bool {
-        self.wake.as_deref().is_some_and(|wake| wake != "none")
+        self.wake
+            .as_deref()
+            .is_some_and(|wake| wake != "none" && wake != "limited")
     }
+
+    /// Whether its last turn ended on its usage limit and it hasn't run since (MAR-165): the
+    /// roster's `wake: limited`, observed by the daemon.
+    pub fn limited(&self) -> bool {
+        self.wake.as_deref() == Some("limited")
+    }
+}
+
+/// Whether every one of `sessions` is parked on its usage limit, and the earliest reset among
+/// them that's known (RAL-258). `None` when there are none, or any isn't limited.
+pub fn all_limited(sessions: &[Session]) -> Option<Option<i64>> {
+    (!sessions.is_empty() && sessions.iter().all(Session::limited))
+        .then(|| sessions.iter().filter_map(|s| s.limited_until_ms).min())
+}
+
+/// A report's words for a team at its usage limit (RAL-258): when the limit resets, as a time of
+/// day and never a countdown, as the cockpit shows it; with the date when it isn't `now_ms`'s day.
+/// In UTC, said so, since Rally has no time zone to go by; `until_ms` carries the moment itself.
+pub fn limited_words(until_ms: Option<i64>, now_ms: i64) -> String {
+    match until_ms {
+        Some(until) if until > now_ms => {
+            let (day, time) = (utc_day(until), utc_time(until));
+            if day == utc_day(now_ms) {
+                format!("at its usage limit: it resets {time} UTC")
+            } else {
+                format!("at its usage limit: it resets {day} {time} UTC")
+            }
+        }
+        Some(until) => {
+            let (day, time) = (utc_day(until), utc_time(until));
+            let at = if day == utc_day(now_ms) {
+                format!("{time} UTC")
+            } else {
+                format!("{day} {time} UTC")
+            };
+            format!(
+                "at its usage limit: past its reset at {at}; it runs again only when its operator \
+                 prompts it"
+            )
+        }
+        None => "at its usage limit: when it resets isn't known".to_owned(),
+    }
+}
+
+/// `ms`'s date in UTC, as "Dec 21".
+fn utc_day(ms: i64) -> String {
+    // Days since 1970-01-01 to a civil date (Howard Hinnant's algorithm).
+    let z = ms.div_euclid(86_400_000) + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    format!("{} {day}", MONTHS[(month - 1) as usize])
+}
+
+/// `ms`'s time of day in UTC, as "08:00".
+fn utc_time(ms: i64) -> String {
+    let minutes = ms.rem_euclid(86_400_000) / 60_000;
+    format!("{:02}:{:02}", minutes / 60, minutes % 60)
 }
 
 /// What to do for one team.
@@ -76,6 +148,9 @@ pub enum Decision {
     /// It needs waking but no session shows a way to wake it: report it, as a prompt to ask,
     /// never as a sign the team is gone.
     CantWake(String),
+    /// Every session of it is parked on its usage limit (RAL-258): nothing is sent, since it can't
+    /// run until the limit resets, at this time when known.
+    Limited(Option<i64>),
 }
 
 /// The digest a team is sent, naming its next story.
@@ -108,6 +183,11 @@ pub fn decide(team: &Team, times: Times, now_ms: i64) -> Decision {
     // Never idle for want of sessions: a team with none known is only that.
     if team.sessions.is_empty() {
         return Decision::Leave("no sessions known for it");
+    }
+    // Parked on its usage limit, whatever it last declared: a message would wait in a session
+    // that runs nothing until the reset (RAL-258).
+    if let Some(until) = all_limited(&team.sessions) {
+        return Decision::Limited(until);
     }
     let idle = team.claims.is_empty() && team.sessions.iter().all(Session::idle);
     let quiet = times.quiet_after_ms.is_some_and(|after| {
@@ -168,10 +248,14 @@ impl Sender for Shims {
 /// team found by its Marshal project name is still reached; otherwise the team's name, which the
 /// sender resolves as a nickname, refusing one that's ambiguous (RAL-199).
 pub fn wake_target(team: &Team) -> String {
-    match team.sessions.as_slice() {
-        [one] => one.session_id.clone().unwrap_or_else(|| team.name.clone()),
-        _ => team.name.clone(),
-    }
+    // A session parked on its usage limit isn't the one to wake while another isn't (RAL-258).
+    let running: Vec<&Session> = team.sessions.iter().filter(|s| !s.limited()).collect();
+    let one = match (team.sessions.as_slice(), running.as_slice()) {
+        ([one], _) => one,
+        (_, [one]) => *one,
+        _ => return team.name.clone(),
+    };
+    one.session_id.clone().unwrap_or_else(|| team.name.clone())
 }
 
 /// A team's sessions on Marshal's roster, by an explicit list of Marshal project names or session
@@ -195,6 +279,7 @@ pub fn sessions_of(roster: &Value, names: &[String]) -> Vec<Session> {
             activity: session["declared"]["activity"].as_str().map(str::to_owned),
             wake: session["wake"].as_str().map(str::to_owned),
             source: session["source"].as_str().map(str::to_owned),
+            limited_until_ms: session["recorded"]["usage_limited"]["until"].as_i64(),
         })
         .collect()
 }
@@ -209,6 +294,10 @@ pub fn report(decisions: &BTreeMap<String, Decision>, now_ms: i64) -> Value {
             Decision::CantWake(why) => {
                 json!({"team": team, "woken": false, "cant_wake": true, "why": why})
             }
+            Decision::Limited(until) => json!({
+                "team": team, "woken": false, "limited": true, "limited_until_ms": until,
+                "why": limited_words(*until, now_ms),
+            }),
         })
         .collect();
     json!({"at_ms": now_ms, "teams": rows})
@@ -251,12 +340,69 @@ mod tests {
         assert_eq!(wake_target(&team), "rally");
     }
 
+    /// RAL-258: a team whose every session is `wake: limited` is reported limited, with its
+    /// reset, and nothing is sent, even though it looks idle; a team with one limited session and
+    /// one waiting is woken through the one that isn't limited. The roster's row gives the reset.
+    #[test]
+    fn a_team_at_its_usage_limit_is_limited_and_a_mixed_one_is_woken_through_the_other() {
+        let limited = |id: &str, until: Option<i64>| Session {
+            session_id: Some(id.into()),
+            wake: Some("limited".into()),
+            limited_until_ms: until,
+            ..idle_session()
+        };
+        const NOW: i64 = 1_000 * 60_000;
+        let times = Times {
+            interval_ms: Some(60_000),
+            quiet_after_ms: None,
+        };
+        let mut parked = team();
+        parked.sessions = vec![limited("a", Some(NOW + 125 * 60_000)), limited("b", None)];
+        let decision = decide(&parked, times, NOW);
+        assert_eq!(decision, Decision::Limited(Some(NOW + 125 * 60_000)));
+        let report = report(&[("rally".to_owned(), decision)].into(), NOW);
+        assert_eq!(report["teams"][0]["limited"], true);
+        assert_eq!(
+            report["teams"][0]["why"],
+            "at its usage limit: it resets 18:45 UTC"
+        );
+        // Another day gives the date; never a countdown.
+        assert_eq!(
+            limited_words(Some(1_797_840_000_000), 1_797_789_373_431),
+            "at its usage limit: it resets Dec 21 08:00 UTC"
+        );
+        assert!(!limited("a", None).wakeable());
+
+        let mut mixed = team();
+        mixed.sessions = vec![
+            limited("a", None),
+            Session {
+                session_id: Some("b".into()),
+                ..idle_session()
+            },
+        ];
+        assert!(matches!(decide(&mixed, times, NOW), Decision::Wake(_)));
+        assert_eq!(wake_target(&mixed), "b");
+
+        let roster = json!({"sessions": [
+            {"session_id": "a", "nickname": "parked", "wake": "limited",
+             "declared": {"activity": "idle"},
+             "recorded": {"usage_limited": {"since": 1, "until": 99}}},
+            {"session_id": "b", "nickname": "other", "wake": "waiting",
+             "declared": {"activity": "idle"}, "recorded": {"usage_limited": null}},
+        ]});
+        let read = sessions_of(&roster, &["parked".into(), "other".into()]);
+        assert!(read[0].limited() && read[0].limited_until_ms == Some(99));
+        assert!(!read[1].limited() && read[1].limited_until_ms.is_none());
+    }
+
     fn idle_session() -> Session {
         Session {
             session_id: None,
             activity: Some("idle".into()),
             wake: Some("waiting".into()),
             source: None,
+            limited_until_ms: None,
         }
     }
 
@@ -291,6 +437,7 @@ mod tests {
             activity: Some("busy".into()),
             wake: Some("waiting".into()),
             source: None,
+            limited_until_ms: None,
         };
         assert!(!busy.idle());
         let mut working = team();
@@ -305,6 +452,7 @@ mod tests {
             activity: None,
             wake: Some("waiting".into()),
             source: None,
+            limited_until_ms: None,
         };
         assert!(unknown.idle());
         let mut quiet = team();
@@ -336,6 +484,7 @@ mod tests {
             activity: Some("busy".into()),
             wake: Some("busy".into()),
             source: None,
+            limited_until_ms: None,
         }];
         working.claims = vec![("RAL-54".into(), 0)];
         let before = (30 * MIN) as i64 - 1;
@@ -385,6 +534,7 @@ mod tests {
             activity: Some("idle".into()),
             wake: Some("none".into()),
             source: None,
+            limited_until_ms: None,
         }];
         let decision = decide(&asleep, times(), 0);
         assert!(matches!(&decision, Decision::CantWake(why) if why.contains("wake: none")));
