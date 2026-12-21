@@ -222,6 +222,12 @@ or when the record says `"on_behalf": true` (`rally --on-behalf ...`), which the
 checked as whoever entered it. Names are declared, so this catches mistakes, not a session set on passing as
 another (docs/trust.md); `--db` writes on the host aren't checked, as for `--rally-openers`.
 
+A `merge` follows the same rule, by the team holding the story (RAL-262): a merge of a story another team holds
+is refused with a 403 naming `--on-behalf`, unless the name is that team's confirmed restart or the record says
+`"on_behalf": true` (`rally merge <STORY> --commit <sha> --on-behalf`), which the history keeps. That's the path
+for a merge landed for a team that has stopped, such as one at its usage limit. A story nobody holds is anyone's
+to merge, as before. Only new writes are checked: merges already in the ledger replay as they are.
+
 Rolling back past RAL-77 drops the check, so any credential can open a rally again; nothing it records needs a
 newer binary to read.
 

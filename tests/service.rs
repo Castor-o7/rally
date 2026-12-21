@@ -284,6 +284,35 @@ fn a_name_claims_only_for_its_own_team_unless_on_behalf() {
     assert_eq!(own.status, 200, "its own team: {}", own.body);
 }
 
+/// RAL-262: through the service, the team holding a story records its merge; another name is
+/// refused with a 403 naming --on-behalf, unless it says it's on the team's behalf, which the
+/// history keeps.
+#[test]
+fn a_merge_is_the_holding_team_s_unless_on_behalf() {
+    let service = start();
+    let a1 = service.add("a1", false);
+    assert_eq!(ready(&a1).status, 200);
+    let claim = json!({"change": "claim", "story": "RAL-13", "team": "jade-blenny"});
+    assert_eq!(write(&a1, "jade-blenny", "declared", claim).status, 200);
+    let merge = json!({"change": "merge", "story": "RAL-13",
+                       "commit": "0123456789abcdef0123456789abcdef01234567"});
+    let refused = write(&a1, "lucid-stag", "declared", merge.clone());
+    assert_eq!(refused.status, 403, "{}", refused.body);
+    assert!(refused.body.contains("add --on-behalf"), "{}", refused.body);
+    let mut said = merge.clone();
+    said["on_behalf"] = json!(true);
+    let merged = write(&a1, "lucid-stag", "declared", said);
+    assert_eq!(merged.status, 200, "{}", merged.body);
+    let shown: Value =
+        serde_json::from_str(&call(&a1, "GET", "/v1/stories/RAL-13", None).body).unwrap();
+    assert_eq!(
+        shown["detail"]["history"][2]["change"]["on_behalf"], true,
+        "{shown}"
+    );
+    let own = write(&a1, "jade-blenny", "declared", merge);
+    assert_eq!(own.status, 200, "its own team: {}", own.body);
+}
+
 #[test]
 fn a_client_cannot_choose_its_credential_or_time() {
     let service = start();

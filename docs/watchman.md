@@ -64,7 +64,15 @@ rally waiting                                                    # oldest first
 rally verify <STORY> --commit <full sha> --note "what you read"  # or: rally send-back <STORY> --note "..."
 rally wait-green <N> --repo <owner/repo>                        # a team waits for every check, then submits (RAL-185)
 gh pr merge <N> --merge --match-head-commit <the sha you read>   # a team merges after your verify
-rally merge <STORY> --commit <merge sha>
+rally merge <STORY> --commit <merge sha>                         # the holding team records it
+```
+
+- **A merge landed for another team** (it stopped at its usage limit, say) is recorded with `--on-behalf`: without
+  it the service refuses a merge of a story another team holds, unless the name is that team's confirmed restart
+  (RAL-262, as RAL-215). The record keeps that it was on the team's behalf, and `rally read-merged` works on it as
+  on any merge.
+
+```sh
 rally gate <base>..<new>                                         # before moving a branch (RAL-70)
 ```
 
