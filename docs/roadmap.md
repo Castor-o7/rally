@@ -1967,3 +1967,14 @@ principles named were durable, accurate and reactive. Found in rally 0x7 by plus
   live ledger; the real restore gains a version check before the services start. A run from before
   this fails rather than passing unproven. Tested on scratch clusters only, with
   a real rally ledger, stand-ins for Marshal's binaries, and the real ones on Murph.
+- [ ] **RAL-260: ci-local hands out slots in order, and a job waiting for a slot holds no target lock.** Found
+  by the lamplighter (12-21, 11:06): a job took its directory's turn, then its target lock, then waited for a
+  slot, looking every 5 s; when a job ended, the next job of the same directory got its turn and took the
+  freed slot in the same second. With 2 slots, rally/check's and marshal/conformance's chains handed their
+  slots on to their own successors, and no marshal/check started from 10:52:59 to 11:06 with 20 queued; and
+  every waiter held its target lock, so the artifact prune (RAL-256) read every target as in use. Done when:
+  slots go to waiters in order, main's runs first, then pull requests, each first-come by when it began to
+  wait for a slot, and a slot given back wakes the waiters at once; the target lock is taken after the slot,
+  the directory's turn still keeping its runs one at a time; a target held outside the queue (a run by hand,
+  or a process a run left behind) has the slot given back while it waits; and a test of today's shape (two
+  busy chains, 2 slots, a third directory waiting) fails without the change.
