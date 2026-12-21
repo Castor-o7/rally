@@ -1930,6 +1930,20 @@ principles named were durable, accurate and reactive. Found in rally 0x7 by plus
   minutes in each. Note: Rally decodes the roster with `marshal-entities` 0.60.2, so Castor-only fields such as
   `last_heard_at` are dropped; moving that pin to a Castor commit would bring Marshal's myko fork beside Rally's
   crates.io myko, so a Castor-only field is read beside the crate (as `marshal_rooms` does) instead.
+- [ ] **RAL-259: A watchdog says when the local CI runner stops or sticks.** From the watchman (12-21): on Josh's
+  word the local runner's `local/*` statuses are what lets a pull request merge on rally and marshal, and nothing
+  noticed if it stopped (only a cockpit lamp) or kept running but stopped getting anywhere. A refused token already
+  raises an item (RAL-236). Done when: `ci_local.py` writes a heartbeat by rename at the end of every poll (when,
+  when the next poll is due, how many heads it's working on, and the oldest job not started, by head and job
+  name, and since when: per job, since on 12-21 a head's one-second job ran while its check starved); `ci_local_watchdog.py`, from a 5-minute user timer on marshal-pin-check's pattern, finds a problem
+  when `ci-local.service` isn't active, the heartbeat is missing or its due poll is over `STALE_AFTER` late, or a
+  job has waited over `QUEUE_LIMIT` (45 minutes); while there is one it keeps one urgent action in the operator's inbox, raised
+  once and closed by the watchdog when it clears, and tells the watchman through Marshal once as it goes up and
+  once as it clears, finding it at run time as `rally digest` does (the designation, followed through the open
+  rally's `--succeeds` records to a nickname on the roster), the item's note saying when none resolves or the
+  message fails; it never closes the runner's token alarm; the service and timer are in `deploy/murph` with
+  the install line for Josh; tested for each problem, for not raising or telling twice, for a raise Rally can't
+  take, and for clearing.
 - [ ] **RAL-258: A team at its usage limit is said to be limited, with its reset, not "can't be woken".** From
   rugged-gull's usage-limited proposal and the cockpit states page (12-20): a session whose turn ends on the usage
   limit is parked (Marshal's MAR-165, `wake: limited`), and Rally called its team "can't be woken", "agent may be

@@ -1,0 +1,12 @@
+# ci-local-watchdog (RAL-259): every 5 minutes, and soon after boot, once the runner has had time
+# to start and poll.
+[Unit]
+Description=Check the local CI runner, every 5 minutes (RAL-259)
+
+[Timer]
+OnBootSec=10min
+OnUnitActiveSec=5min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

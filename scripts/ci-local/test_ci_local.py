@@ -30,9 +30,11 @@ atexit.register(shutil.rmtree, _SCRATCH, True)
 os.environ["CI_LOCAL_ROOT"] = os.path.join(_SCRATCH, "ci")
 os.environ["CI_LOCAL_SLOTS_FILE"] = os.path.join(_SCRATCH, "slots")
 os.environ["CI_LOCAL_TARGET_CAP_FILE"] = os.path.join(_SCRATCH, "target-cap")
+os.environ.pop("CI_LOCAL_HEARTBEAT", None)      # RAL-259: under the scratch ROOT, never the live one
 import ci_local  # noqa: E402
 
 assert not str(ci_local.ROOT).startswith(str(Path.home() / ".cache" / "ci")), ci_local.ROOT
+assert ci_local.HEARTBEAT.parent == ci_local.ROOT, ci_local.HEARTBEAT
 
 
 # RAL-248: every directory any test here removes, through shutil.rmtree or os.rmdir, must be inside
@@ -1544,7 +1546,8 @@ class FivePushesTests(unittest.TestCase):
         ci_local.TARGETS = ci_local.TargetQueue()
         ran, dropped = [], []
 
-        def run_commit(name, full, sha, gh, stop=None, only=None, ref="main", drop=None, order=None):
+        def run_commit(name, full, sha, gh, stop=None, only=None, ref="main", drop=None, order=None,
+                       track=None):
             # The real run_commit's queueing: one job, `check`, waiting its turn.
             try:
                 with ci_local.TARGETS.turn(name, "check", ref, drop, stop, order):
@@ -1663,6 +1666,131 @@ class EndToEndTests(unittest.TestCase):
             self.assertIn("fine", (logs / "good.log").read_text())
             self.assertIn("broken", (logs / "bad.log").read_text())
             self.assertIn("# exit 124", (logs / "slow.log").read_text())
+
+
+class HeartbeatTests(unittest.TestCase):
+    """RAL-259: each poll ends with a heartbeat saying when the next is due and what's queued."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.beat = Path(self.tmp.name) / "heartbeat.json"
+        old = ci_local.run_commit
+        self.addCleanup(setattr, ci_local, "run_commit", old)
+        old_log = ci_local.log
+        ci_local.log = lambda *parts: None
+        self.addCleanup(setattr, ci_local, "log", old_log)
+
+    def test_a_starving_check_is_named_though_its_head_s_short_job_ran(self):
+        # 12-21: marshal main's one-second dependency-audit ran at once while its check waited from
+        # 10:53 to past 11:16. The queue is per job, so the heartbeat names the check.
+        key = "rally@" + "b" * 40
+        go, listed, done = threading.Event(), threading.Event(), threading.Event()
+
+        def run_commit(name, full, sha, gh, stop=None, only=None, ref="main", drop=None,
+                       order=None, track=None):
+            go.wait(10)          # fetched: its jobs are listed and queued
+            track("dependency-audit", "queued")
+            track("check", "queued")
+            track("dependency-audit", "started")
+            track("dependency-audit", "ended")
+            listed.set()
+            done.wait(10)        # check still waits its turn
+            track("check", "started")
+            track("check", "ended")
+            return True
+        ci_local.run_commit = run_commit
+        beats = []
+        now = [1000.0]
+
+        class Gh:
+            def backoff_seconds(self):
+                return 0.0
+
+            def heads(self, full):
+                return [{"sha": "b" * 40, "ref": "pull/7", "fork": False}]
+
+        def sleep(pause):
+            beats.append(json.loads(self.beat.read_text()))
+            if len(beats) == 1:
+                go.set()
+                listed.wait(10)
+            now[0] += pause
+        state = ci_local.State(Path(self.tmp.name) / "s.json")
+        alarm = ci_local.TokenAlarm(Path(self.tmp.name) / "alarm.json", inbox=lambda *a: {})
+        t = threading.Thread(target=ci_local.serve, args=({"rally": "x/rally"}, Gh(), state),
+                             kwargs=dict(alarm=alarm, sleep=sleep, polls=3, heartbeat=self.beat,
+                                         clock=lambda: now[0]))
+        t.start()
+        # serve waits for its jobs on the way out: let the run finish once the polls are done.
+        while t.is_alive() and len(beats) < 2:
+            time.sleep(0.01)
+        done.set()
+        t.join(10)
+        self.assertFalse(t.is_alive())
+        first, second = beats[0], beats[1]
+        self.assertEqual(first["at"], 1000)
+        self.assertEqual(first["next_poll_at"], 1060)
+        self.assertEqual(first["heads"], 1)
+        # Found, its jobs not listed yet: the head itself is what's queued.
+        self.assertEqual(first["queued"], 1)
+        self.assertEqual(first["oldest_queued"],
+                         {"head": key, "job": None, "ref": "pull/7", "since": 1000})
+        # Its short job ran and ended; its check hasn't started, and is named, since the head was
+        # found.
+        self.assertEqual(second["queued"], 1)
+        self.assertEqual(second["heads"], 1)
+        self.assertEqual(second["oldest_queued"],
+                         {"head": key, "job": "check", "ref": "pull/7", "since": 1000})
+        self.assertEqual(second["next_poll_at"], second["at"] + 60)
+
+    def test_run_commit_tracks_each_job_queued_started_and_ended(self):
+        cfg = ci_local.RepoConfig(workflows=[], jobs={
+            "dependency-audit": ci_local.Job("dependency-audit", run="true"),
+            "check": ci_local.Job("check", run="true"),
+            "all": ci_local.Job("all", needs=["dependency-audit", "check"]),
+        })
+        saved = {n: getattr(ci_local, n) for n in
+                 ("mirror", "fetch", "predates_local_ci", "read_config_at", "drift_at", "run_job")}
+        self.addCleanup(lambda: [setattr(ci_local, n, f) for n, f in saved.items()])
+        ci_local.mirror = lambda name, full: Path(self.tmp.name)
+        ci_local.fetch = lambda path, sha: None
+        ci_local.predates_local_ci = lambda src, sha: False
+        ci_local.read_config_at = lambda src, sha: cfg
+        ci_local.drift_at = lambda src, sha, public=None: []
+
+        def run_job(name, sha, job, src, stop, ref="main", drop=None, order=None, started=None):
+            if job.name == "check":
+                raise ci_local.Superseded("superseded by " + "c" * 12)   # never started
+            started()
+            return True, "passed"
+        ci_local.run_job = run_job
+        tracked = []
+        ci_local.run_commit("rally", "x/rally", "b" * 40, None, threading.Event(),
+                            track=lambda job, event: tracked.append((job, event)))
+        by_job = {}
+        for job, event in tracked:
+            by_job.setdefault(job, []).append(event)
+        self.assertEqual(by_job, {"dependency-audit": ["queued", "started", "ended"],
+                                  "check": ["queued", "ended"]})
+
+    def test_a_backoff_says_when_the_next_poll_is_due(self):
+        class Gh:
+            remaining = 12
+
+            def backoff_seconds(self):
+                return 1800.0
+
+            def heads(self, full):
+                return []
+        beats = []
+        state = ci_local.State(Path(self.tmp.name) / "s.json")
+        alarm = ci_local.TokenAlarm(Path(self.tmp.name) / "alarm.json", inbox=lambda *a: {})
+        ci_local.serve({"rally": "x/rally"}, Gh(), state, alarm=alarm, polls=1,
+                       sleep=lambda _: beats.append(json.loads(self.beat.read_text())),
+                       heartbeat=self.beat, clock=lambda: 5000.0)
+        # Written before the long sleep, so the watchdog doesn't count the backoff as a stall.
+        self.assertEqual(beats[0]["next_poll_at"], 5000 + 1800)
 
 
 if __name__ == "__main__":
