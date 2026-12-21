@@ -46,6 +46,7 @@ Records that end the rollback window, because a binary older than the one named 
 | `batch start` or `batch end` (a `batch_start` or `batch_end`) | not yet deployed | RAL-157 |
 | a write's idempotency key (`source.request`), once `--request-keys` is on | not yet deployed | RAL-224 |
 | a submit's `diff`, once `--submit-diffs` is on | not yet deployed | RAL-226 |
+| a `merge` with `on_behalf` (`rally merge --on-behalf`) | not yet deployed | RAL-262 |
 
 Before rolling back to a binary older than the story that added one, check that none has been written.
 
