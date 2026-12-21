@@ -1104,6 +1104,165 @@ class PruneTargetsTests(unittest.TestCase):
         self.assertAlmostEqual(ci_local.last_used(stamp.parent), time.time(), delta=5)
 
 
+class SlotOrderTests(unittest.TestCase):
+    """RAL-260: slots go in order, main first, not to whoever looks first; a job waiting for a slot
+    holds no target lock."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(dir=_SCRATCH)
+        self.logged = []
+        self.patches = [mock.patch.object(ci_local, "ROOT", Path(self.tmp.name)),
+                        mock.patch.object(ci_local, "slot_count", lambda play: 2),
+                        mock.patch.object(ci_local, "playing", lambda: False),
+                        mock.patch.object(ci_local, "mem_available_kb", lambda: 1 << 40),
+                        mock.patch.object(ci_local, "log",
+                                          lambda *parts: self.logged.append(" ".join(map(str, parts)))),
+                        mock.patch.object(ci_local, "TARGETS", ci_local.TargetQueue())]
+        if hasattr(ci_local, "SlotQueue"):
+            self.patches.append(mock.patch.object(ci_local, "SLOTS", ci_local.SlotQueue()))
+        for m in self.patches:
+            m.start()
+        self.stop = threading.Event()
+
+    def tearDown(self):
+        self.stop.set()
+        for m in reversed(self.patches):
+            m.stop()
+        self.tmp.cleanup()
+
+    def _until(self, cond, secs=10):
+        deadline = time.time() + secs
+        while not cond() and time.time() < deadline:
+            time.sleep(0.01)
+        return cond()
+
+    def test_two_busy_directories_dont_hand_their_slots_to_their_own_successors(self):
+        """Today's starvation, 12-21: rally/check's and marshal/conformance's chains held both
+        slots, each job's successor in the same directory taking the slot it gave back, while
+        marshal/check waited from 10:52:59 to past 11:06. Here a third directory's job, waiting
+        while the two chains hold both slots, has the third slot given out."""
+        starts, lock = [], threading.Lock()
+
+        def chain(repo, job, n):
+            for _ in range(n):
+                with ci_local.TARGETS.turn(repo, job, "main", None, self.stop), \
+                        ci_local.Slot(self.stop):
+                    with lock:
+                        starts.append(f"{repo}/{job}")
+                    time.sleep(0.1)
+        chains = [threading.Thread(target=chain, args=("rally", "check", 6)),
+                  threading.Thread(target=chain, args=("marshal", "conformance", 6))]
+        for t in chains:
+            t.start()
+        self.assertTrue(self._until(lambda: len(starts) >= 2))
+        starved = threading.Thread(target=chain, args=("marshal", "check", 1))
+        starved.start()
+        for t in chains + [starved]:
+            t.join(20)
+        self.assertLessEqual(starts.index("marshal/check"), 3, starts)
+
+    def test_main_first_then_first_come(self):
+        held = [ci_local.Slot(self.stop).__enter__() for _ in range(2)]
+        got = []
+
+        def wait(label, ref):
+            with ci_local.Slot(self.stop, ref):
+                got.append(label)
+        threads = []
+        for label, ref in (("pr-early", "pull/8"), ("pr-late", "pull/9"), ("main", "main")):
+            t = threading.Thread(target=wait, args=(label, ref))
+            t.start()
+            threads.append(t)
+            self.assertTrue(self._until(lambda: ci_local.SLOTS.depth() == len(threads)))
+        held[0].__exit__(None, None, None)
+        for t in threads:
+            t.join(10)
+        held[1].__exit__(None, None, None)
+        self.assertEqual(got, ["main", "pr-early", "pr-late"])
+
+    def test_a_job_waiting_for_a_slot_holds_no_target_lock(self):
+        held = [ci_local.Slot(self.stop).__enter__() for _ in range(2)]
+        ran = threading.Event()
+
+        def job():
+            with ci_local.TARGETS.turn("marshal", "check", "main", None, self.stop), \
+                    ci_local.slot_then_target("marshal", "check", self.stop):
+                ran.set()
+        t = threading.Thread(target=job)
+        t.start()
+        self.assertTrue(self._until(lambda: ci_local.SLOTS.depth() == 1))
+        fd = ci_local.target_free(ci_local.ROOT, "marshal", "check")
+        self.assertIsNotNone(fd, "waiting for a slot, it holds the turn but not the file lock")
+        os.close(fd)
+        held[0].__exit__(None, None, None)
+        t.join(10)
+        held[1].__exit__(None, None, None)
+        self.assertTrue(ran.is_set())
+
+    def test_a_head_dropped_while_waiting_for_a_slot_never_starts(self):
+        """12-21, 11:10: #187's old head, dropped at 10:54:32 while its check held its turn and
+        waited for a slot, ran when slots opened. Now it leaves with Superseded, slot and turn
+        given back."""
+        held = [ci_local.Slot(self.stop).__enter__() for _ in range(2)]
+        drop, got = ci_local.Drop(), []
+
+        def job():
+            try:
+                with ci_local.TARGETS.turn("marshal", "check", "pull/187", drop, self.stop), \
+                        ci_local.slot_then_target("marshal", "check", self.stop, "pull/187", drop):
+                    got.append("ran")
+            except ci_local.Superseded as e:
+                got.append(f"dropped: {e}")
+        t = threading.Thread(target=job)
+        t.start()
+        self.assertTrue(self._until(lambda: ci_local.SLOTS.depth() == 1))
+        drop.drop("superseded by bbbbbbbbbbbb")
+        t.join(10)
+        self.assertEqual(got, ["dropped: superseded by bbbbbbbbbbbb"])
+        self.assertEqual(ci_local.SLOTS.depth(), 0)
+        for s in held:
+            s.__exit__(None, None, None)
+        with ci_local.TARGETS.turn("marshal", "check", "main", None, self.stop), \
+                ci_local.slot_then_target("marshal", "check", self.stop) as (slot, fd):
+            pass                                    # its turn and target were given back
+
+    def test_a_head_dropped_as_it_wins_its_slot_gives_it_back(self):
+        drop = ci_local.Drop()
+        real = ci_local.target_free
+
+        def free_then_drop(*a):
+            drop.drop("superseded by cccccccccccc")
+            return real(*a)
+        with mock.patch.object(ci_local, "target_free", free_then_drop):
+            with self.assertRaises(ci_local.Superseded):
+                with ci_local.slot_then_target("marshal", "check", self.stop, "pull/187", drop):
+                    self.fail("a dropped head started")
+        both = [ci_local.Slot(self.stop).__enter__() for _ in range(2)]     # slot given back
+        for s in both:
+            s.__exit__(None, None, None)
+        fd = ci_local.target_free(ci_local.ROOT, "marshal", "check")       # and the lock
+        self.assertIsNotNone(fd)
+        os.close(fd)
+
+    def test_a_target_held_outside_the_queue_gives_the_slot_back_while_it_waits(self):
+        outside = ci_local.target_free(ci_local.ROOT, "marshal", "check")    # a leaked child, say
+        ran = threading.Event()
+
+        def job():
+            with ci_local.slot_then_target("marshal", "check", self.stop) as (slot, fd):
+                ran.set()
+        t = threading.Thread(target=job)
+        t.start()
+        self.assertTrue(self._until(lambda: any("has the target directory" in l for l in self.logged)))
+        both = [ci_local.Slot(self.stop).__enter__() for _ in range(2)]     # both free meanwhile
+        for s in both:
+            s.__exit__(None, None, None)
+        self.assertFalse(ran.is_set())
+        os.close(outside)
+        t.join(15)
+        self.assertTrue(ran.is_set())
+
+
 class PruneArtifactsTests(unittest.TestCase):
     """RAL-256: inside a target, the units of a crate rebuilt since, unwritten for `days`, are
     removed, and nothing else. Every call names its own temp root."""

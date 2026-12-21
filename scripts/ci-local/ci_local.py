@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import contextlib
 import fcntl
 import itertools
 import json
@@ -562,43 +563,90 @@ def slot_count(play: bool) -> int:
         return DEFAULT_SLOTS
 
 
-class Slot:
-    """One of N machine-wide job slots, as dsm-heavy's: a lock file each."""
+class SlotQueue:
+    """Who takes the next free slot (RAL-260): main's runs first, then pull requests, each first-come
+    by when it began to wait for a slot. Before it, a waiter looked every 5 s, and when a job ended
+    the next job of the same target directory got its turn and took the freed slot in the same
+    second, so with 2 slots two busy directories handed their slots on to their own successors and
+    every other job waited (12-21, 10:52 to 11:06: no marshal/check started with 20 queued). Only the
+    first waiter may take a slot, and a slot given back wakes the waiters at once. The slot files
+    are still locked, for runs outside this process."""
 
-    def __init__(self, stop: threading.Event | None = None):
+    def __init__(self):
+        self.cond = threading.Condition()
+        self.waiting: list[tuple[int, int]] = []
+        self.seq = itertools.count()
+
+    def depth(self) -> int:
+        with self.cond:
+            return len(self.waiting)
+
+
+SLOTS = SlotQueue()
+
+
+class Slot:
+    """One of N machine-wide job slots, as dsm-heavy's: a lock file each, handed out in order
+    ([`SlotQueue`])."""
+
+    def __init__(self, stop: threading.Event | None = None, ref: str = "main",
+                 drop: Drop | None = None):
         self.stop = stop or threading.Event()
+        self.ref = ref
+        self.drop = drop
         self.fd = None
         self.number = 0
 
-    def __enter__(self):
+    def _take(self) -> bool:
         locks = ROOT / "locks"
         locks.mkdir(parents=True, exist_ok=True)
+        for i in range(1, slot_count(playing()) + 1):
+            fd = os.open(locks / f"slot.{i}.lock", os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                os.close(fd)
+                continue
+            self.fd, self.number = fd, i
+            return True
+        return False
+
+    def __enter__(self):
+        queue = SLOTS
+        me = (0 if self.ref == "main" else 1, next(queue.seq))
         announced = False
-        while not self.stop.is_set():
-            play = playing()
-            if mem_available_kb() >= MEM_FLOOR_KB:
-                for i in range(1, slot_count(play) + 1):
-                    fd = os.open(locks / f"slot.{i}.lock", os.O_CREAT | os.O_RDWR, 0o600)
-                    try:
-                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    except BlockingIOError:
-                        os.close(fd)
-                        continue
-                    self.fd, self.number = fd, i
-                    return self
-                why = "all slots busy"
-            else:
-                why = "MemAvailable under 6 GB"
-            if not announced:
-                log(f"waiting for a slot: {why}")
-                announced = True
-            self.stop.wait(5)
+        with queue.cond:
+            queue.waiting.append(me)
+            try:
+                while not self.stop.is_set():
+                    if self.drop is not None and self.drop.is_set():
+                        raise Superseded(self.drop.reason)      # leaves the queue
+                    if min(queue.waiting) != me:
+                        why = "an earlier job is first"
+                    elif mem_available_kb() < MEM_FLOOR_KB:
+                        why = "MemAvailable under 6 GB"
+                    elif self._take():
+                        return self
+                    else:
+                        why = "all slots busy"
+                    if not announced:
+                        log(f"waiting for a slot: {why}")
+                        announced = True
+                    # A slot given back here notifies; one given back outside this process, a
+                    # stop, or memory freed doesn't: look again every 5 s.
+                    queue.cond.wait(5)
+            finally:
+                queue.waiting.remove(me)
+                queue.cond.notify_all()
         raise InterruptedError("stopping")
 
     def __exit__(self, *exc):
         if self.fd is not None:
             fcntl.flock(self.fd, fcntl.LOCK_UN)
             os.close(self.fd)
+            self.fd = None
+            with SLOTS.cond:
+                SLOTS.cond.notify_all()
 
 
 # --- Running a commit ------------------------------------------------------------------------
@@ -776,6 +824,40 @@ class TargetLock(RunLock):
 
     def waiting_for(self) -> str:
         return f"another commit's run of {self.path.stem[7:]} has the target directory"
+
+
+@contextlib.contextmanager
+def slot_then_target(name: str, job: str, stop: threading.Event, ref: str = "main",
+                     drop: Drop | None = None):
+    """A slot, then the target directory's file lock (RAL-260), for a job that already has its
+    directory's turn ([`TargetQueue`]). The file lock is taken after the slot, so a job waiting for
+    a slot holds no target lock and the artifact prune can work in it meanwhile; the turn already
+    keeps this process's runs of a directory one at a time. If something outside the queue holds
+    the lock (a run by hand, or a process a run left behind), the slot is given back while it waits,
+    and it queues for a slot again once the lock is free. Yields (slot, the lock's fd); the fd is
+    closed, never unlocked, as `RunLock` does, so the job's processes keep it until they end.
+
+    A head dropped while its job waited for a slot (`drop`, RAL-247) gives the slot and the turn back
+    with `Superseded` and never starts: the drop is looked at while it waits and once more after the
+    slot and lock are won (12-21, 11:10: #187's old head, dropped at 10:54:32, ran its check ahead of
+    main's when slots opened, because a job with its turn never looked at its drop again)."""
+    while True:
+        slot = Slot(stop, ref, drop).__enter__()
+        fd = target_free(ROOT, name, job)
+        if fd is not None:
+            break
+        slot.__exit__(None, None, None)
+        with TargetLock(name, job, stop):       # waits, saying why, until it's free
+            pass
+    if drop is not None and drop.is_set():
+        os.close(fd)
+        slot.__exit__(None, None, None)
+        raise Superseded(drop.reason)
+    try:
+        yield slot, fd
+    finally:
+        os.close(fd)
+        slot.__exit__(None, None, None)
 
 
 def mark_target_used(name: str, job: str) -> None:
@@ -1089,11 +1171,11 @@ def run_job(name: str, sha: str, job: Job, src: Path, stop: threading.Event, ref
     logfile = logdir / f"{job.name}.log"
     work = ROOT / "work" / name / f"{sha[:12]}-{job.name}"
     tmp = short_tmp(name, sha, job.name)
-    # The target lock before a slot, so a run waiting for the directory holds no slot meanwhile;
-    # its turn at the directory first, in order (RAL-247).
+    # Its turn at the directory first, in order (RAL-247), so a run waiting for the directory holds
+    # no slot meanwhile; then a slot in order, then the directory's file lock (RAL-260).
     with RunLock(name, sha, job.name, stop) as run_lock, \
             TARGETS.turn(name, job.name, ref, drop, stop, order), \
-            TargetLock(name, job.name, stop) as target_lock, Slot(stop) as slot:
+            slot_then_target(name, job.name, stop, ref, drop) as (slot, target_fd):
         if started is not None:     # its turn and a slot: it's running now, not queued
             started()
         mark_target_used(name, job.name)
@@ -1117,7 +1199,7 @@ def run_job(name: str, sha: str, job: Job, src: Path, stop: threading.Event, ref
             out.flush()
             rc = subprocess.run(cmd, cwd=work, env=job_env(name, job, tmp, sha=sha), stdout=out,
                                 stderr=subprocess.STDOUT,
-                                pass_fds=(run_lock.fd, target_lock.fd)).returncode
+                                pass_fds=(run_lock.fd, target_fd)).returncode
             secs = int(time.time() - started)
             out.write(f"\n# exit {rc} after {secs}s\n")
         shutil.rmtree(tmp, ignore_errors=True)

@@ -223,6 +223,16 @@ later ones (RAL-247). Now:
   such job's status is closed as `error`, "not run: superseded by <head>" (or "... is no longer open"),
   never left pending, and so is an aggregate that needed it. A job already running finishes. A commit that
   is still some head (main's, or another pull request's) is kept.
+- **Slots go in order too** (RAL-260): main's runs first, then pull requests, each first-come by when it
+  began to wait for a slot, and a slot given back wakes the waiters at once. Before, a waiter looked every
+  5 s, and the next job of the directory whose job had just ended took the freed slot in the same second:
+  on 12-21 two busy directories' chains kept both slots to themselves and no marshal/check started for 13
+  minutes with 20 queued.
+- **A job takes its directory's turn, then a slot, then the directory's file lock**, so a job waiting for a
+  slot holds no target lock, and the artifact prune can work in its directory meanwhile. If the lock is
+  held outside the queue (a run by hand, or a process a run left behind), the job gives its slot back
+  while it waits, and queues for one again when the lock is free. A head dropped while its job waits for
+  a slot gives the slot and its turn back and never starts.
 - A job's status says "queued on Murph" while it waits and "running on Murph" once it has its turn and a
   slot.
 - **The journal says each change in how many jobs are waiting**, with how many per directory
