@@ -92,8 +92,8 @@ fn git_text(dir: &Path, args: &[&str]) -> Option<String> {
         .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
 }
 
-/// The checkout at `dir`, if its `origin` is `repo` (or any repository, when `repo` is `None`):
-/// fetch the default branch, then ask whether `commit` is an ancestor of it.
+/// The checkout at `dir`, if a remote of it is `repo` (or, when `repo` is `None`, by `rally head`'s
+/// rule, RAL-250): fetch the default branch, then ask whether `commit` is an ancestor of it.
 pub fn local(dir: &Path, repo: Option<&str>, commit: &str) -> Answer {
     let (head, branch) = fetched_default(dir, repo)?;
     let status = git(dir, &["merge-base", "--is-ancestor", commit, &head])
@@ -114,34 +114,73 @@ pub fn local(dir: &Path, repo: Option<&str>, commit: &str) -> Answer {
     }
 }
 
-/// The checkout at `dir`'s default branch, as `origin/<branch>` and `<branch>`, fetched, if its
-/// `origin` is `repo` (or any repository, when `repo` is `None`).
+/// The checkout at `dir`'s default branch, as `<remote>/<branch>` and `<branch>`, fetched, from
+/// the remote that is `repo` (or `rally head`'s remote, when `repo` is `None`).
 fn fetched_default(dir: &Path, repo: Option<&str>) -> Result<(String, String), String> {
-    let (head, branch) = default_of(dir, repo)?;
-    crate::web::run_with_timeout(git(dir, &["fetch", "-q", "origin", &branch]), FETCH_LIMIT)
-        .map_err(|e| format!("fetching origin/{branch} failed ({e})"))?;
+    let (remote, head, branch) = default_of(dir, repo)?;
+    crate::web::run_with_timeout(git(dir, &["fetch", "-q", &remote, &branch]), FETCH_LIMIT)
+        .map_err(|e| format!("fetching {remote}/{branch} failed ({e})"))?;
     Ok((head, branch))
 }
 
-/// [`fetched_default`] without the fetch.
-fn default_of(dir: &Path, repo: Option<&str>) -> Result<(String, String), String> {
-    // As configured, before any `insteadOf`, which names the repository the remote stands for.
-    let url = git_text(dir, &["config", "--get", "remote.origin.url"])
-        .ok_or("this folder isn't a git checkout with an origin")?;
-    let origin = repo_of_remote(&url).ok_or("this checkout's origin isn't on GitHub")?;
-    if let Some(repo) = repo
-        && !origin.eq_ignore_ascii_case(repo)
-    {
-        return Err(format!("this checkout is {origin}, not {repo}"));
+/// A remote's GitHub repository, as configured, before any `insteadOf`, which names the repository
+/// the remote stands for.
+fn remote_repo(dir: &Path, remote: &str) -> Option<String> {
+    repo_of_remote(&git_text(
+        dir,
+        &["config", "--get", &format!("remote.{remote}.url")],
+    )?)
+}
+
+/// Which remote of the checkout at `dir` to read (RAL-250). With `repo`: the remote whose URL is
+/// that repository, `origin` first if several are; teams name it `origin` or `castor`. Without:
+/// `rally head`'s rule (the branch's upstream, else the one Castor-o7 remote, else `origin`).
+fn remote_for(dir: &Path, repo: Option<&str>) -> Result<String, String> {
+    let Some(repo) = repo else {
+        let branch = git_text(dir, &["rev-parse", "--abbrev-ref", "HEAD"])
+            .ok_or("this folder isn't a git checkout")?;
+        return crate::head::choose_remote(dir, &branch, None);
+    };
+    let remotes = git_text(dir, &["remote"]).ok_or("this folder isn't a git checkout")?;
+    let mut matching: Vec<&str> = remotes
+        .lines()
+        .filter(|remote| remote_repo(dir, remote).is_some_and(|r| r.eq_ignore_ascii_case(repo)))
+        .collect();
+    matching.sort_by_key(|remote| *remote != "origin");
+    match matching.first() {
+        Some(remote) => Ok((*remote).to_owned()),
+        None if remotes.trim().is_empty() => Err("this checkout has no remote".to_owned()),
+        None => Err(format!("no remote of this checkout is {repo}")),
     }
-    // The default branch as origin says it; `origin/HEAD` is set by a clone.
+}
+
+/// [`fetched_default`] without the fetch: the remote, `<remote>/<branch>` and `<branch>`.
+fn default_of(dir: &Path, repo: Option<&str>) -> Result<(String, String, String), String> {
+    let remote = remote_for(dir, repo)?;
+    if remote_repo(dir, &remote).is_none() {
+        return Err(format!("this checkout's {remote} isn't on GitHub"));
+    }
+    // The default branch as the remote says it: `<remote>/HEAD`, which a clone sets and
+    // `git remote set-head <remote> --auto` sets for a remote added later.
     let head = git_text(
         dir,
-        &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
+        &[
+            "symbolic-ref",
+            "--short",
+            &format!("refs/remotes/{remote}/HEAD"),
+        ],
     )
-    .ok_or("this checkout doesn't know origin's default branch")?;
-    let branch = head.strip_prefix("origin/").unwrap_or(&head).to_owned();
-    Ok((head, branch))
+    .ok_or_else(|| {
+        format!(
+            "this checkout doesn't know {remote}'s default branch (`git remote set-head {remote} \
+             --auto` sets it)"
+        )
+    })?;
+    let branch = head
+        .strip_prefix(&format!("{remote}/"))
+        .unwrap_or(&head)
+        .to_owned();
+    Ok((remote, head, branch))
 }
 
 /// How far back "lately" reaches, for lines the default branch added (RAL-226).
@@ -426,10 +465,111 @@ mod tests {
             Ok(Reach::NotOnDefault { .. })
         ));
         let elsewhere = local(&work, Some("o/other"), &pushed).unwrap_err();
-        assert!(elsewhere.contains("not o/other"), "{elsewhere}");
+        assert!(
+            elsewhere.contains("no remote of this checkout is o/other"),
+            "{elsewhere}"
+        );
         let unknown = local(&work, Some("o/r"), &"f".repeat(40)).unwrap_err();
         assert!(unknown.contains("doesn't have"), "{unknown}");
         assert!(local(dir.path(), None, &pushed).is_err(), "not a checkout");
+    }
+
+    /// RAL-250: a team's checkout whose Castor-o7 remote is named `castor`, beside an `upstream`
+    /// for another repository, is read through `castor`: by the evidence's repository, or by
+    /// `rally head`'s rule without one. It used to say "this folder isn't a git checkout with an
+    /// origin".
+    #[test]
+    fn a_remote_named_other_than_origin_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = |at: &Path, args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(at)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        let bare = dir.path().join("bare.git");
+        let work = dir.path().join("work");
+        run(
+            dir.path(),
+            &["init", "-q", "--bare", "-b", "main", bare.to_str().unwrap()],
+        );
+        run(
+            dir.path(),
+            &["init", "-q", "-b", "main", work.to_str().unwrap()],
+        );
+        run(
+            &work,
+            &[
+                "config",
+                &format!("url.{}.insteadOf", bare.display()),
+                "https://github.com/Castor-o7/marshal",
+            ],
+        );
+        run(
+            &work,
+            &[
+                "remote",
+                "add",
+                "castor",
+                "https://github.com/Castor-o7/marshal",
+            ],
+        );
+        run(
+            &work,
+            &[
+                "remote",
+                "add",
+                "upstream",
+                "https://github.com/someone/marshal",
+            ],
+        );
+        run(&work, &["commit", "-q", "--allow-empty", "-m", "one"]);
+        let pushed = run(&work, &["rev-parse", "HEAD"]);
+        run(&work, &["push", "-q", "castor", "main"]);
+        run(&work, &["remote", "set-head", "castor", "main"]);
+        // A story branch with no upstream, as teams cut them.
+        run(&work, &["checkout", "-q", "-b", "mar-1/story"]);
+        std::fs::write(work.join("a.txt"), "a\n").unwrap();
+        run(&work, &["add", "a.txt"]);
+        run(&work, &["commit", "-q", "-m", "story"]);
+        let story = run(&work, &["rev-parse", "HEAD"]);
+
+        assert_eq!(
+            remote_for(&work, Some("castor-o7/MARSHAL")).as_deref(),
+            Ok("castor")
+        );
+        assert_eq!(
+            remote_for(&work, None).as_deref(),
+            Ok("castor"),
+            "rally head's rule"
+        );
+        assert!(matches!(
+            local(&work, Some("Castor-o7/marshal"), &pushed),
+            Ok(Reach::OnDefault { .. })
+        ));
+        assert!(matches!(
+            local(&work, None, &story),
+            Ok(Reach::NotOnDefault { .. })
+        ));
+        let diff = submit_diff(&work, "Castor-o7/marshal", &story).unwrap();
+        assert_eq!(
+            (diff.branch.as_str(), diff.added, diff.deleted),
+            ("main", 1, 0)
+        );
+        let other = local(&work, Some("o/r"), &pushed).unwrap_err();
+        assert_eq!(other, "no remote of this checkout is o/r");
     }
 
     /// RAL-226: a branch rebuilt on a newer main by a soft reset deletes what landed meanwhile,
@@ -548,7 +688,7 @@ mod tests {
         assert!(
             submit_diff(&work, "o/other", &tidy)
                 .unwrap_err()
-                .contains("not o/other")
+                .contains("no remote of this checkout is o/other")
         );
         assert!(
             submit_diff(&work, "o/r", &"f".repeat(40))

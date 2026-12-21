@@ -810,15 +810,44 @@ def dir_size(path: Path) -> int:
     return total
 
 
+def stamped_at(path: Path) -> float | None:
+    """When a job last took this target directory, by its stamp (RAL-248); None when it has none,
+    a target from before the stamp, whose age is unknown (RAL-254)."""
+    try:
+        return (path / USED_STAMP).stat().st_mtime
+    except OSError:
+        return None
+
+
+def newest_mtime(path: Path, depth: int = 2) -> float:
+    """The newest mtime of `path` and its entries `depth` levels down, not following links
+    (RAL-254). A cargo target's top folder keeps its creation time while builds write under it
+    (on 12-18 marshal/conformance's said 11-11, its debug/ files 17:19 that day), so the top
+    folder alone dates a target in daily use as long unused; two levels reach debug/deps,
+    .fingerprint and the like, which each build touches."""
+    newest = 0.0
+    level = [path]
+    for _ in range(depth + 1):
+        below = []
+        for entry in level:
+            try:
+                st = entry.lstat()
+            except OSError:
+                continue
+            newest = max(newest, st.st_mtime)
+            if entry.is_dir() and not entry.is_symlink():
+                try:
+                    below += list(entry.iterdir())
+                except OSError:
+                    pass
+        level = below
+    return newest
+
+
 def last_used(path: Path) -> float:
-    """When a job last took this target directory: its stamp, else the directory's own mtime (a
-    directory from before RAL-248)."""
-    for candidate in (path / USED_STAMP, path):
-        try:
-            return candidate.stat().st_mtime
-        except OSError:
-            pass
-    return 0.0
+    """A target's age for ordering: its stamp, else the newest mtime under it (RAL-254)."""
+    at = stamped_at(path)
+    return at if at is not None else newest_mtime(path)
 
 
 def target_free(root: Path, name: str, job: str):
@@ -862,8 +891,13 @@ def prune_targets(root: Path, repos: dict[str, str], remove: bool = False,
 
     In this order, each skipping a directory a run holds:
     1. a repository no longer in repos.toml: all its targets;
-    2. a target no job has taken in TARGET_IDLE_DAYS;
+    2. a target no job has taken in TARGET_IDLE_DAYS, by its stamp;
     3. while the rest are over the cap (TARGET_CAP_FILE, in GB), the least recently used.
+
+    A target without a stamp (from before RAL-248) is of unknown age (RAL-254): it's never removed
+    as idle on sight. A prune that removes stamps it as used now, so its idle days count from there;
+    a report only names it, under "unstamped". In the over-cap order its age is the newest mtime
+    under it ([`newest_mtime`]).
     `root` is passed in, never read from a module global a caller could forget to change (RAL-248:
     a test that didn't pruned the live root). Without `remove` it only reports what it would
     remove: the runner removes only with --prune-targets. A script's delete isn't seen by Claude
@@ -886,7 +920,9 @@ def prune_targets(root: Path, repos: dict[str, str], remove: bool = False,
                             if j.is_dir()]
     sizes = {(n, j): dir_size(p) for n, j, p in targets}
     cap = int(target_cap_gb() * 1e9)
-    done: dict[str, list[str]] = {"retired": [], "idle": [], "over_cap": [], "held": []}
+    done: dict[str, list[str]] = {"retired": [], "idle": [], "over_cap": [], "held": [],
+                                  "unstamped": []}
+    unstamped = {(n, j) for n, j, p in targets if stamped_at(p) is None}
 
     reasons = {"retired": "not in repos.toml", "idle": f"unused {TARGET_IDLE_DAYS} days",
                "over_cap": "least recently used, over the cap"}
@@ -903,7 +939,18 @@ def prune_targets(root: Path, repos: dict[str, str], remove: bool = False,
         if n not in repos:
             drop(n, j, "retired")
     for n, j, p in targets:
-        if (n, j) in sizes and now - last_used(p) > TARGET_IDLE_DAYS * 86400:
+        if (n, j) not in sizes or (n, j) not in unstamped:
+            continue
+        done["unstamped"].append(f"{n}/{j}")
+        if remove:
+            # Unknown age: used now, as far as the prune can tell, so its idle days start here.
+            try:
+                (p / USED_STAMP).touch()
+            except OSError as e:
+                log(f"targets: couldn't stamp {n}/{j}: {e}")
+    for n, j, p in targets:
+        if ((n, j) in sizes and (n, j) not in unstamped
+                and now - last_used(p) > TARGET_IDLE_DAYS * 86400):
             drop(n, j, "idle")
     for n, j, p in sorted((t for t in targets if (t[0], t[1]) in sizes),
                           key=lambda t: last_used(t[2])):
@@ -918,11 +965,15 @@ def prune_targets(root: Path, repos: dict[str, str], remove: bool = False,
     done["total_gb"] = round(sum(sizes.values()) / 1e9, 1)
     done["cap_gb"] = round(cap / 1e9, 1)
     removed = done["retired"] + done["idle"] + done["over_cap"]
-    if removed or done["held"]:
+    if removed or done["held"] or done["unstamped"]:
         parts = [f"{label} {', '.join(done[key])}" for key, label in
                  (("retired", "dropped retired"), ("idle", f"dropped unused {TARGET_IDLE_DAYS}d"),
                   ("over_cap", "dropped over the cap"), ("held", "kept, in use")) if done[key]]
-        log(f"targets: {'' if remove else 'report only, would have '}{'; '.join(parts)}; "
+        acted = f"{'' if remove else 'report only, would have '}{'; '.join(parts)}; " if parts \
+            else ("" if remove else "report only; ")
+        unknown = (f"no stamp, age unknown, so not idle: {', '.join(done['unstamped'])}"
+                   f"{' (stamped now)' if remove else ''}; " if done["unstamped"] else "")
+        log(f"targets: {acted}{unknown}"
             f"{'now' if remove else 'would leave'} {done['total_gb']} G of a {done['cap_gb']} G cap")
     return done
 

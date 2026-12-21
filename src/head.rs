@@ -34,7 +34,11 @@ fn repo_of(dir: &Path, remote: &str) -> Option<String> {
 /// Which remote to read: `--remote`; else the branch's upstream; else the one remote that's a
 /// Castor-o7 repository (teams name it `origin` or `castor`), refusing if there are two; else
 /// `origin`.
-fn choose_remote(dir: &Path, branch: &str, named: Option<&str>) -> Result<String, String> {
+pub(crate) fn choose_remote(
+    dir: &Path,
+    branch: &str,
+    named: Option<&str>,
+) -> Result<String, String> {
     if let Some(remote) = named {
         return Ok(remote.to_owned());
     }

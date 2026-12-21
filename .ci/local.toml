@@ -27,6 +27,7 @@ if [ -n "${CI_LOCAL_SHA:-}" ]; then
   grep -aq "$CI_LOCAL_SHA" "$CARGO_TARGET_DIR/debug/rally" || { echo "ci: $CARGO_TARGET_DIR/debug/rally isn't built from $CI_LOCAL_SHA"; exit 1; }
   echo "ci: the tested rally is built from $CI_LOCAL_SHA"
 fi
+# ci-local's own tests; the hosted check job runs the same command (RAL-255).
 python3 -m unittest discover -s scripts/ci-local
 PATH="$CI_PG_BIN:$PATH" scripts/murph/test_db_backup.sh
 """

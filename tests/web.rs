@@ -3907,9 +3907,10 @@ fn the_roster_puts_live_sessions_first_and_folds_stale_ones_away() {
     };
     let roster = serde_json::json!({"sessions": [
         row("older-live", 11, true, 600_000, "idle"),
-        row("ghost-unbound", 12, false, 1_000, "busy"),
+        // Leftovers: no hook for longer than RAL-253's 10 minutes, so nothing backs them.
+        row("ghost-unbound", 12, false, 1_200_000, "busy"),
         row("newer-live", 13, true, 5_000, "busy"),
-        row("ghost-no-pid", 0, true, 2_000, "idle"),
+        row("ghost-no-pid", 0, true, 1_800_000, "idle"),
     ]})
     .to_string();
     let viewer = start_after_with(
