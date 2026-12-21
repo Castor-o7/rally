@@ -15,6 +15,8 @@ project names or session nicknames in `sessions` that are that team's sessions o
 
 | Row | When it holds | Prompt |
 |---|---|---|
+| `usage_limited` | Every session of the team is `wake: limited` (MAR-165): its last turn ended on its usage limit and it hasn't run since. Gives the claims, `until_ms` and the reset as a time of day in UTC, never a countdown, when known (RAL-258) | Nothing to do before the reset; in place of `cant_be_woken_with_claim` |
+| `past_limit_reset` | As `usage_limited`, but its known reset has passed and it's still parked: nothing resumes a session parked on its limit by itself, and a message waits unread until it runs (RAL-258). An unknown reset is never past | The operator's: ask them to prompt it. In place of `usage_limited` |
 | `cant_be_woken_with_claim` | The team holds a claimed or sent-back story, and none of its sessions shows a way to wake it (`wake: none`), or it has no session on the roster | Agent may be gone: ask, then reassign |
 | `missed_check_in` | Its sessions are all idle and one can be woken, and every claim has gone without a record for `--quiet-after` | Possibly stuck: ask the team |
 | `declared_blocked` | Its declared state is `blocked`, or it raised an open blocker | Real blocker: help or escalate |

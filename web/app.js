@@ -1742,7 +1742,12 @@ function rosterStatus(session, now) {
   }
   span.append(labelled("declared", ...activity));
   if (session.wake) {
-    span.append(el("br"), el("span", "muted", [labelled(session.wake_label || "declared", "wake: " + session.wake)]));
+    // A session parked on its usage limit says when it resets, as a time of day (RAL-258).
+    const limit = session.connection && session.connection.usage_limited;
+    const resets = session.wake === "limited" && limit && limit.until
+      ? ", resets " + new Date(limit.until).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hourCycle: "h23" })
+      : "";
+    span.append(el("br"), el("span", "muted", [labelled(session.wake_label || "declared", "wake: " + session.wake + resets)]));
   }
   const connection = session.connection;
   if (connection) {

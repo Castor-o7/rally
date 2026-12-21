@@ -194,7 +194,11 @@ pub fn stale_at(row: &Value, now_ms: i64) -> Option<String> {
         .iter()
         .filter_map(|field| row["declared"][*field].as_i64())
         .max();
-    if crate::marshal::reach(false, false, last_hook_at, now_ms) == crate::marshal::Reach::Hooked {
+    // A session parked on its usage limit (RAL-258) is waiting on its reset, not a leftover.
+    let limited = row["recorded"]["usage_limited"].is_object();
+    if crate::marshal::reach(false, false, last_hook_at, limited, now_ms)
+        > crate::marshal::Reach::Stale
+    {
         return None;
     }
     for (block, label) in [("recorded", "recorded"), ("observed", "observed")] {
