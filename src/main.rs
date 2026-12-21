@@ -50,9 +50,9 @@ struct Cli {
     #[arg(long, requires = "entered_at_ms")]
     entered_by: Option<String>,
     /// Record a claim, release, submit, amend, shelve or team state for a team that isn't the name
-    /// you declare, on purpose (RAL-215). The record keeps that it was on the team's behalf.
-    /// Without it, those are refused for any team but your own, or one your session is a
-    /// confirmed restart of.
+    /// you declare, or the merge of a story another team holds, on purpose (RAL-215, RAL-262). The
+    /// record keeps that it was on the team's behalf. Without it, those are refused for any team
+    /// but your own, or one your session is a confirmed restart of.
     #[arg(long, global = true)]
     on_behalf: bool,
     /// The idempotency key for this write (RAL-224), to retry one whose outcome was unknown: the
@@ -6217,10 +6217,11 @@ fn run(cli: Cli) -> Result<String, Box<dyn std::error::Error>> {
         let change = body["change"].as_str().unwrap_or_default();
         if !matches!(
             change,
-            "claim" | "release" | "submit" | "shelve" | "team_state"
+            "claim" | "release" | "submit" | "shelve" | "team_state" | "merge"
         ) {
             return Err(
-                "--on-behalf is for claim, release, submit, amend, shelve and team-state".into(),
+                "--on-behalf is for claim, release, submit, amend, shelve, team-state and merge"
+                    .into(),
             );
         }
         body["on_behalf"] = json!(true);

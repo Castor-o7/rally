@@ -2391,6 +2391,24 @@ fn on_behalf_is_kept_and_only_for_a_teams_own_changes() {
         shown["detail"]["history"][1]["change"]["on_behalf"], true,
         "{shown}"
     );
+    // RAL-262: and for a merge of a story another team holds.
+    ok(
+        &db,
+        "w",
+        &[
+            "merge",
+            "RAL-3",
+            "--commit",
+            "0123456789abcdef0123456789abcdef01234567",
+            "--unconfirmed",
+            "--on-behalf",
+        ],
+    );
+    let shown = ok(&db, "x", &["show", "RAL-3"]);
+    assert_eq!(
+        shown["detail"]["history"][2]["change"]["on_behalf"], true,
+        "{shown}"
+    );
 }
 
 /// RAL-220: `rally merge` records a commit only when it's on the repository's default branch.

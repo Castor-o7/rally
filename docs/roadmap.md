@@ -1930,6 +1930,15 @@ principles named were durable, accurate and reactive. Found in rally 0x7 by plus
   minutes in each. Note: Rally decodes the roster with `marshal-entities` 0.60.2, so Castor-only fields such as
   `last_heard_at` are dropped; moving that pin to a Castor commit would bring Marshal's myko fork beside Rally's
   crates.io myko, so a Castor-only field is read beside the crate (as `marshal_rooms` does) instead.
+- [ ] **RAL-262: `rally merge` takes `--on-behalf`, for a team that has stopped.** From the watchman (12-21, issues
+  log 1.74): petite-alder stopped at its usage limit with RAL-261 verified, another team landed it, and `rally
+  merge --on-behalf` was refused as a flag for claim, release, submit, amend, shelve and team-state only, so the
+  merge had no recordable path but the holding team's. Done when: the service takes a merge of a story another
+  team holds only from that team, its confirmed restart (RAL-215's rule, no wider), or a record that says
+  `on_behalf`, which the history keeps; the refusal is a 403 naming `--on-behalf`; `rally merge` passes the flag;
+  a story nobody holds is anyone's to merge as before, and merges already in the ledger replay unchanged; tested
+  in the ledger, through the service and from the command line, with `read-merged` on a merge made on behalf;
+  docs/service.md, docs/trust.md and docs/watchman.md say so. Ships with a later service roll, not deploy 3.
 - [ ] **RAL-259: A watchdog says when the local CI runner stops or sticks.** From the watchman (12-21): on Josh's
   word the local runner's `local/*` statuses are what lets a pull request merge on rally and marshal, and nothing
   noticed if it stopped (only a cockpit lamp) or kept running but stopped getting anywhere. A refused token already
