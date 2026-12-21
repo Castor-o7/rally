@@ -7,7 +7,8 @@
 //! RAL-251: a story's entry is now a file of its own, `docs/roadmap.d/<ID>.md`, so two pull
 //! requests never touch the same file (GitHub's merge button doesn't union the one roadmap). The
 //! entries are read assembled, file and folder, as every reader reads them; a story file holds the
-//! one entry it's named for; and a story after RAL-251 isn't appended to docs/roadmap.md.
+//! one entry it's named for; and a story reserved after this merged isn't appended to
+//! docs/roadmap.md.
 
 use std::collections::BTreeMap;
 
@@ -25,8 +26,11 @@ fn repeated(roadmap: &str) -> BTreeMap<String, usize> {
 }
 
 /// The last story whose entry may be appended to docs/roadmap.md itself: every later one is a
-/// file under docs/roadmap.d (RAL-251).
-const LAST_IN_THE_FILE: u64 = 251;
+/// file under docs/roadmap.d (RAL-251). It's the highest story reserved when RAL-251 merged, not
+/// RAL-251 itself: the stories reserved before it (RAL-252 to 258) were written to append to the
+/// file, and some merged first, so their entries stay where they are, blame dates and all, and an
+/// open pull request among them needs no change.
+const LAST_IN_THE_FILE: u64 = 258;
 
 const ROADMAP: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/docs/roadmap.md");
 const STORIES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/docs/roadmap.d");
@@ -82,7 +86,8 @@ fn each_story_file_holds_its_own_entry() {
     }
 }
 
-/// RAL-251: a story after RAL-251 has its entry in docs/roadmap.d, not appended to the file.
+/// RAL-251: a story after LAST_IN_THE_FILE has its entry in docs/roadmap.d, not appended to the
+/// file.
 #[test]
 fn a_new_story_is_not_appended_to_the_file() {
     let file = std::fs::read_to_string(ROADMAP).unwrap();
