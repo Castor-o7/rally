@@ -12,6 +12,7 @@ import textwrap
 import threading
 import time
 import unittest
+from unittest import mock
 import urllib.error
 from email.message import Message
 from pathlib import Path
@@ -1157,6 +1158,9 @@ class PruneArtifactsTests(unittest.TestCase):
         elsewhere = self.unit(other, "rally", "rally", "6" * 16, 10)
         self.unit(other, "rally", "rally", "7" * 16, 0)
         (t / "debug" / "marshal-shim").write_text("uplifted")                    # not a unit: kept
+        inc = t / "debug" / "incremental" / "marshal_shim-1ab2cd3ef4gh5"      # left alone
+        inc.mkdir(parents=True)
+        os.utime(inc, (self.now - 10 * 86400,) * 2)
         done = ci_local.prune_artifacts(self.root, self.REPOS, now=self.now)
         self.assertFalse(done["removed"])
         self.assertEqual(done["targets"]["marshal/check"]["units"], 2, done)
@@ -1171,8 +1175,30 @@ class PruneArtifactsTests(unittest.TestCase):
                          ".fingerprint/ folder under the package's")
         self.assertTrue(all(p.exists() for p in new + recent + quiet))
         self.assertTrue((t / "debug" / "marshal-shim").exists())
+        self.assertTrue(inc.exists(), "incremental/ isn't judged: its names aren't a unit's hash")
+        self.assertEqual(done["targets"]["marshal/check"]["failed"], 0)
         self.assertEqual(ci_local.prune_artifacts(self.root, self.REPOS, remove=True, now=self.now)["targets"], {},
                          "nothing left to remove")
+
+    def test_a_unit_that_isnt_removed_is_failed_not_counted(self):
+        t = self.target()
+        stuck = self.unit(t, "marshal_shim", "marshal-shim", "1" * 16, 10)
+        gone = self.unit(t, "marshal_shim", "marshal-shim", "2" * 16, 10)
+        self.unit(t, "marshal_shim", "marshal-shim", "3" * 16, 0)
+        real = os.unlink
+
+        def unlink(path, *args, **kwargs):
+            if kwargs.get("dir_fd") is None and os.fspath(path) == os.fspath(stuck[0]):
+                raise PermissionError(13, "Permission denied", os.fspath(path))
+            return real(path, *args, **kwargs)
+        with mock.patch("os.unlink", unlink):
+            done = ci_local.prune_artifacts(self.root, self.REPOS, remove=True, now=self.now)
+        got = done["targets"]["marshal/check"]
+        self.assertEqual((got["units"], got["failed"]), (1, 1), done)
+        self.assertTrue(stuck[0].exists())
+        self.assertFalse(any(p.exists() for p in gone))
+        self.assertIn("marshal/check: removed 1 superseded unit(s)", self.logged[-1])
+        self.assertIn("; 1 failed, left for the next prune", self.logged[-1])
 
     def test_a_target_a_run_holds_is_skipped_and_said(self):
         t = self.target()

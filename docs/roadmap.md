@@ -1940,11 +1940,12 @@ principles named were durable, accurate and reactive. Found in rally 0x7 by plus
   as wholes, but inside one nothing is removed: each commit builds its crates again under new hashes, and on
   12-18 marshal/check held 21 to 33 hashes of each crate, 68 G in `debug/deps` alone. Started by
   chipper-chipmunk, finished by rugged-gull. Done when: inside each target of a repository in `repos.toml`,
-  a cargo unit (`<crate>-<hash>`: its `deps/` files and its `.fingerprint/`, `build/` and `incremental/`
+  a cargo unit (`<crate>-<hash>`: its `deps/` files and its `.fingerprint/` and `build/`
   folders, judged and removed whole although `deps/` names it by crate and the rest by package) is removed
   when nothing has written it in 3 days and its crate has a unit written within them; a crate with nothing
   written lately is left whole, as possibly in use; each target only under its target lock, skipped and said
-  while a run holds it; report-only unless `serve --prune-artifacts`, and `ci_local.py artifacts [--remove]
+  while a run holds it; a unit counted as removed only once it's gone, and one that couldn't be said as
+  failed; report-only unless `serve --prune-artifacts`, and `ci_local.py artifacts [--remove]
   [--days N]` on demand; the root passed in; the tests' delete guard covers files as well as folders; and a
   report against the live root before submit.
 - [ ] **RAL-257: The restore check proves what it claims.** From rugged-gull's read of its first run

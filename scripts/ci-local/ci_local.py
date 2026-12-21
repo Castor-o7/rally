@@ -1292,6 +1292,8 @@ class State:
 
 # An artifact cargo names for its unit: `<name>-<16 hex>`, with an extension in deps/ (`.d`,
 # `.rlib`, `.rmeta`, `.so`, or none for a binary), a directory in .fingerprint/ and build/.
+# incremental/ is left alone: its names are `<crate>-<base36>`, not a unit's hash, and it's small
+# (4K in marshal/check on 12-21).
 _UNIT = re.compile(r"^(.+)-([0-9a-f]{16})(\.[A-Za-z0-9.]+)?$")
 _LIB_EXTS = (".rlib", ".rmeta", ".so", ".dylib", ".a", ".dll", ".lib")
 
@@ -1332,8 +1334,8 @@ def _entry_size(path: Path) -> int:
 
 def superseded_artifacts(target: Path, now: float, days: float) -> list[tuple[str, list[Path], int]]:
     """The artifacts in `target` that a newer build of the same crate has superseded (RAL-256):
-    each unit (`<crate>-<hash>`, its files in deps/ and its directories in .fingerprint/,
-    build/ and incremental/) that nothing has written in `days`, of a crate that has a unit
+    each unit (`<crate>-<hash>`, its files in deps/ and its directories in .fingerprint/ and
+    build/) that nothing has written in `days`, of a crate that has a unit
     written within `days`. As (unit, its paths, bytes).
 
     Each commit of a repository builds its own crates again under new hashes, and cargo never
@@ -1347,7 +1349,7 @@ def superseded_artifacts(target: Path, now: float, days: float) -> list[tuple[st
     horizon = days * 86400
     for profile in _profiles(target):
         units: dict[tuple[str, str], list[Path]] = {}
-        for sub in ("deps", ".fingerprint", "build", "incremental"):
+        for sub in ("deps", ".fingerprint", "build"):
             d = profile / sub
             if not d.is_dir():
                 continue
@@ -1371,8 +1373,10 @@ def prune_artifacts(root: Path, repos: dict[str, str], remove: bool = False,
     RAL-256), each target only while the prune holds its target lock, so never during a run; a
     target a run holds is skipped and said. `root` is passed in, never read from the module, and
     without `remove` it only reports, as RAL-248's prune does. One log line per target it would
-    remove from (or did), with the count and size, not a line per file. Returns per target
-    `{"units": n, "gb": size}`, and "held"."""
+    remove from (or did), with the count and size, not a line per file. Only a unit whose every
+    path is gone counts as removed; one that isn't is counted as failed, said on the line, and
+    left for the next prune. Returns per target `{"units": n, "gb": size}`, with `"failed": n`
+    when removing, and "held"."""
     now = time.time() if now is None else now
     done: dict = {"targets": {}, "held": [], "removed": remove}
     if not repos:
@@ -1396,21 +1400,32 @@ def prune_artifacts(root: Path, repos: dict[str, str], remove: bool = False,
                 found = superseded_artifacts(job_dir, now, days)
                 if not found:
                     continue
-                size = sum(n for _, _, n in found)
-                if remove:
-                    for _, paths, _ in found:
-                        for p in paths:
-                            if p.is_dir() and not p.is_symlink():
-                                shutil.rmtree(p, ignore_errors=True)
-                            else:
-                                try:
-                                    os.unlink(p)
-                                except OSError:
-                                    pass
-                done["targets"][label] = {"units": len(found), "gb": round(size / 1e9, 1)}
-                log(f"artifacts: {label}: {'removed' if remove else 'would remove'} {len(found)} "
-                    f"superseded unit(s), {size / 1e9:.1f} G, unwritten {days:g} days, of crates "
-                    f"rebuilt since{'' if remove else '; report only'}")
+                if not remove:
+                    size = sum(n for _, _, n in found)
+                    done["targets"][label] = {"units": len(found), "gb": round(size / 1e9, 1)}
+                    log(f"artifacts: {label}: would remove {len(found)} superseded unit(s), "
+                        f"{size / 1e9:.1f} G, unwritten {days:g} days, of crates rebuilt since; "
+                        f"report only")
+                    continue
+                units, size, failed = 0, 0, 0
+                for _, paths, n in found:
+                    for p in paths:
+                        if p.is_dir() and not p.is_symlink():
+                            shutil.rmtree(p, ignore_errors=True)
+                        else:
+                            try:
+                                os.unlink(p)
+                            except OSError:
+                                pass
+                    if any(os.path.lexists(p) for p in paths):
+                        failed += 1         # counted only once it's gone
+                    else:
+                        units, size = units + 1, size + n
+                done["targets"][label] = {"units": units, "gb": round(size / 1e9, 1),
+                                          "failed": failed}
+                log(f"artifacts: {label}: removed {units} superseded unit(s), {size / 1e9:.1f} G, "
+                    f"unwritten {days:g} days, of crates rebuilt since"
+                    f"{f'; {failed} failed, left for the next prune' if failed else ''}")
             finally:
                 os.close(fd)
     if done["held"]:
