@@ -41,6 +41,7 @@ assert not str(ci_local.ROOT).startswith(str(Path.home() / ".cache" / "ci")), ci
 _ALLOWED = (os.path.realpath(_SCRATCH), os.path.realpath(tempfile.gettempdir()))
 _OUTSIDE: list[str] = []
 _real_rmtree, _real_rmdir = shutil.rmtree, os.rmdir
+_real_unlink, _real_remove = os.unlink, os.remove
 
 
 def _check(path) -> None:
@@ -65,12 +66,25 @@ def _guarded_rmdir(path, *args, **kwargs):
     return _real_rmdir(path, *args, **kwargs)
 
 
+def _guarded(real):
+    """RAL-256: a file's removal too, since the artifact prune unlinks files."""
+    def unlink(path, *args, **kwargs):
+        if kwargs.get("dir_fd") is None:
+            _check(path)
+            if _OUTSIDE and _OUTSIDE[-1] == os.path.realpath(os.fspath(path)):
+                return None
+        return real(path, *args, **kwargs)
+    return unlink
+
+
 shutil.rmtree = _guarded_rmtree
 os.rmdir = _guarded_rmdir
+os.unlink, os.remove = _guarded(_real_unlink), _guarded(_real_remove)
 
 
 def tearDownModule():
     shutil.rmtree, os.rmdir = _real_rmtree, _real_rmdir
+    os.unlink, os.remove = _real_unlink, _real_remove
     if _OUTSIDE:
         raise AssertionError(f"tests removed directories outside their temp dirs: {_OUTSIDE}")
 
@@ -87,6 +101,22 @@ class DeleteGuardTests(unittest.TestCase):
         inside = Path(_SCRATCH) / "probe"
         inside.mkdir()
         shutil.rmtree(inside)
+        self.assertFalse(inside.exists())
+        self.assertEqual(_OUTSIDE, before)
+
+    def test_a_file_removed_outside_is_caught_and_not_done(self):
+        """RAL-256: the artifact prune unlinks files, so unlink is guarded too."""
+        outside = Path.home() / ".cache" / "ci-local-guard-probe-file-not-made"
+        before = list(_OUTSIDE)
+        try:
+            os.unlink(outside)
+        except FileNotFoundError:
+            pass
+        self.assertEqual(_OUTSIDE[len(before):], [os.path.realpath(outside)])
+        del _OUTSIDE[len(before):]
+        inside = Path(_SCRATCH) / "probe-file"
+        inside.write_text("x")
+        os.unlink(inside)
         self.assertFalse(inside.exists())
         self.assertEqual(_OUTSIDE, before)
 
@@ -1231,6 +1261,151 @@ class SlotOrderTests(unittest.TestCase):
         os.close(outside)
         t.join(15)
         self.assertTrue(ran.is_set())
+
+
+class PruneArtifactsTests(unittest.TestCase):
+    """RAL-256: inside a target, the units of a crate rebuilt since, unwritten for `days`, are
+    removed, and nothing else. Every call names its own temp root."""
+
+    REPOS = {"marshal": "x/marshal", "rally": "x/rally"}
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(dir=_SCRATCH)
+        self.root = Path(self.tmp.name) / "ci"
+        self.old = ci_local.log
+        self.logged = []
+        ci_local.log = lambda *parts: self.logged.append(" ".join(map(str, parts)))
+        self.now = time.time()
+
+    def tearDown(self):
+        ci_local.log = self.old
+        self.tmp.cleanup()
+
+    def unit(self, target, crate, package, digest, days_ago, lib=False, profile="debug"):
+        """One cargo unit as cargo lays it out: its deps/ file (a test binary, or a library's
+        `lib<crate>-<h>.rlib` and `.rmeta`), its `.d`, its .fingerprint/ folder under the package's
+        name, all written `days_ago`."""
+        p = target / profile
+        made = []
+        for sub in ("deps", ".fingerprint"):
+            (p / sub).mkdir(parents=True, exist_ok=True)
+        names = [f"lib{crate}-{digest}.rlib", f"lib{crate}-{digest}.rmeta"] if lib else [f"{crate}-{digest}"]
+        for n in names + [f"{crate}-{digest}.d"]:
+            f = p / "deps" / n
+            f.write_bytes(os.urandom(4096))
+            made.append(f)
+        fp = p / ".fingerprint" / f"{package}-{digest}"
+        fp.mkdir()
+        (fp / "output").write_text("x")
+        made += [fp / "output", fp]
+        at = self.now - days_ago * 86400
+        for m in made:
+            os.utime(m, (at, at))
+        return made
+
+    def target(self, name="marshal", job="check"):
+        return self.root / "target" / name / job
+
+    def test_old_hashes_of_a_rebuilt_crate_go_and_the_rest_stays(self):
+        t = self.target()
+        old = self.unit(t, "marshal_shim", "marshal-shim", "1" * 16, 10)
+        older = self.unit(t, "marshal_shim", "marshal-shim", "2" * 16, 20, lib=True)
+        new = self.unit(t, "marshal_shim", "marshal-shim", "3" * 16, 0)
+        recent = self.unit(t, "marshal_shim", "marshal-shim", "4" * 16, 2)      # within 3 days: kept
+        quiet = self.unit(t, "serde", "serde", "5" * 16, 40, lib=True)        # never rebuilt: in use
+        other = self.target("rally", "check")
+        elsewhere = self.unit(other, "rally", "rally", "6" * 16, 10)
+        self.unit(other, "rally", "rally", "7" * 16, 0)
+        (t / "debug" / "marshal-shim").write_text("uplifted")                    # not a unit: kept
+        inc = t / "debug" / "incremental" / "marshal_shim-1ab2cd3ef4gh5"      # left alone
+        inc.mkdir(parents=True)
+        os.utime(inc, (self.now - 10 * 86400,) * 2)
+        done = ci_local.prune_artifacts(self.root, self.REPOS, now=self.now)
+        self.assertFalse(done["removed"])
+        self.assertEqual(done["targets"]["marshal/check"]["units"], 2, done)
+        self.assertEqual(done["targets"]["rally/check"]["units"], 1, done)
+        self.assertTrue(all(p.exists() for p in old + older + elsewhere), "a report removes nothing")
+        self.assertIn("marshal/check: would remove 2 superseded unit(s)", "\n".join(self.logged))
+        self.assertTrue(any(l.endswith("; report only") for l in self.logged))
+        done = ci_local.prune_artifacts(self.root, self.REPOS, remove=True, now=self.now)
+        self.assertTrue(done["removed"])
+        self.assertFalse(any(p.exists() for p in old + older + elsewhere),
+                         "each unit goes whole: its deps/ files under the crate's name and its "
+                         ".fingerprint/ folder under the package's")
+        self.assertTrue(all(p.exists() for p in new + recent + quiet))
+        self.assertTrue((t / "debug" / "marshal-shim").exists())
+        self.assertTrue(inc.exists(), "incremental/ isn't judged: its names aren't a unit's hash")
+        self.assertEqual(done["targets"]["marshal/check"]["failed"], 0)
+        self.assertEqual(ci_local.prune_artifacts(self.root, self.REPOS, remove=True, now=self.now)["targets"], {},
+                         "nothing left to remove")
+
+    def test_a_unit_that_isnt_removed_is_failed_not_counted(self):
+        t = self.target()
+        stuck = self.unit(t, "marshal_shim", "marshal-shim", "1" * 16, 10)
+        gone = self.unit(t, "marshal_shim", "marshal-shim", "2" * 16, 10)
+        self.unit(t, "marshal_shim", "marshal-shim", "3" * 16, 0)
+        real = os.unlink
+
+        def unlink(path, *args, **kwargs):
+            if kwargs.get("dir_fd") is None and os.fspath(path) == os.fspath(stuck[0]):
+                raise PermissionError(13, "Permission denied", os.fspath(path))
+            return real(path, *args, **kwargs)
+        with mock.patch("os.unlink", unlink):
+            done = ci_local.prune_artifacts(self.root, self.REPOS, remove=True, now=self.now)
+        got = done["targets"]["marshal/check"]
+        self.assertEqual((got["units"], got["failed"]), (1, 1), done)
+        self.assertTrue(stuck[0].exists())
+        self.assertFalse(any(p.exists() for p in gone))
+        self.assertIn("marshal/check: removed 1 superseded unit(s)", self.logged[-1])
+        self.assertIn("; 1 failed, left for the next prune", self.logged[-1])
+
+    def test_a_target_a_run_holds_is_skipped_and_said(self):
+        t = self.target()
+        old = self.unit(t, "marshal_shim", "marshal-shim", "1" * 16, 10)
+        self.unit(t, "marshal_shim", "marshal-shim", "3" * 16, 0)
+        fd = ci_local.target_free(self.root, "marshal", "check")
+        try:
+            done = ci_local.prune_artifacts(self.root, self.REPOS, remove=True, now=self.now)
+        finally:
+            os.close(fd)
+        self.assertEqual((done["held"], done["targets"]), (["marshal/check"], {}))
+        self.assertTrue(all(p.exists() for p in old))
+        self.assertIn("artifacts: kept, in use: marshal/check", self.logged[-1])
+
+    def test_a_retired_repository_and_other_profiles(self):
+        """A repository not in repos.toml is RAL-248's prune's to remove whole; a release/ or
+        <triple>/debug/ profile is pruned like debug/."""
+        gone = self.unit(self.target("muster", "check"), "muster", "muster", "1" * 16, 10)
+        self.unit(self.target("muster", "check"), "muster", "muster", "2" * 16, 0)
+        t = self.target()
+        rel = self.unit(t, "marshal_daemon", "marshal-daemon", "1" * 16, 9, profile="release")
+        self.unit(t, "marshal_daemon", "marshal-daemon", "2" * 16, 0, profile="release")
+        wasm = self.unit(t, "marshal_ui", "marshal-ui", "1" * 16, 9, lib=True,
+                         profile="wasm32-unknown-unknown/debug")
+        self.unit(t, "marshal_ui", "marshal-ui", "2" * 16, 0, lib=True, profile="wasm32-unknown-unknown/debug")
+        ci_local.prune_artifacts(self.root, self.REPOS, remove=True, now=self.now)
+        self.assertTrue(all(p.exists() for p in gone))
+        self.assertFalse(any(p.exists() for p in rel + wasm))
+
+    def test_no_repositories_prunes_nothing(self):
+        t = self.target()
+        old = self.unit(t, "marshal_shim", "marshal-shim", "1" * 16, 10)
+        self.unit(t, "marshal_shim", "marshal-shim", "3" * 16, 0)
+        done = ci_local.prune_artifacts(self.root, {}, remove=True, now=self.now)
+        self.assertEqual(done["targets"], {})
+        self.assertTrue(all(p.exists() for p in old))
+        self.assertIn("no repositories configured", self.logged[-1])
+
+    def test_the_names_cargo_gives_a_unit(self):
+        u = ci_local._unit_of
+        self.assertEqual(u("deps", "libadler2-0123456789abcdef.rlib"), ("adler2", "0123456789abcdef"))
+        self.assertEqual(u("deps", "marshal_shim-0123456789abcdef"), ("marshal_shim", "0123456789abcdef"))
+        self.assertEqual(u(".fingerprint", "marshal-shim-0123456789abcdef"), ("marshal_shim", "0123456789abcdef"))
+        self.assertEqual(u("deps", "libc-0123456789abcdef.d"), ("libc", "0123456789abcdef"),
+                         "a .d keeps its name: only a library's own files carry the lib prefix")
+        self.assertEqual(u("deps", "liblibc-0123456789abcdef.rlib"), ("libc", "0123456789abcdef"))
+        self.assertIsNone(u("deps", "marshal-shim"))
+        self.assertIsNone(u("incremental", "marshal_shim-1ab2cd3ef4gh5"))
 
 
 class QueueTests(unittest.TestCase):
