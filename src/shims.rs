@@ -171,11 +171,30 @@ fn is_rally(command: &str) -> bool {
 /// that nothing live backs: one it records as bound to no connection (a hook registered it, or its
 /// shim went), or one whose declared pid is 0. Such rows are hook-only leftovers, not teams. A row
 /// whose wait the daemon holds now is never stale: a hook is waiting on it, so it's live.
+///
+/// RAL-253: nor is one a hook reached in the last 10 minutes
+/// ([`crate::marshal::HOOK_ACTIVE_WITHIN_MS`], by its `last_activity_at` or `last_tool_at`): a
+/// harness without a shim, or one whose shim hasn't attached yet, is reached at its next hook.
 pub fn stale(row: &Value) -> Option<String> {
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64);
+    stale_at(row, now_ms)
+}
+
+/// [`stale`] as of `now_ms`.
+pub fn stale_at(row: &Value, now_ms: i64) -> Option<String> {
     if ["recorded", "observed"]
         .iter()
         .any(|block| row[*block]["waiting"] == Value::Bool(true))
     {
+        return None;
+    }
+    let last_hook_at = ["last_activity_at", "last_tool_at"]
+        .iter()
+        .filter_map(|field| row["declared"][*field].as_i64())
+        .max();
+    if crate::marshal::reach(false, false, last_hook_at, now_ms) == crate::marshal::Reach::Hooked {
         return None;
     }
     for (block, label) in [("recorded", "recorded"), ("observed", "observed")] {
@@ -318,6 +337,23 @@ mod tests {
         assert_eq!(stale(&waiting), None);
         // A roster that says neither, as a shim's might, isn't called stale.
         assert_eq!(stale(&serde_json::json!({"nickname": "x"})), None);
+    }
+
+    /// RAL-253: an unbound row, pid 0, that a hook reached 9 minutes ago isn't stale; at 11
+    /// minutes it is. Either hook stamp counts.
+    #[test]
+    fn a_row_a_hook_reached_lately_isnt_stale() {
+        let now = 100 * 60_000;
+        let hooked = |field: &str, ago_min: i64| {
+            serde_json::json!({"declared": {"pid": 0, field: now - ago_min * 60_000},
+                               "recorded": {"bound_to_connection": false}})
+        };
+        assert_eq!(stale_at(&hooked("last_activity_at", 9), now), None);
+        assert_eq!(stale_at(&hooked("last_tool_at", 9), now), None);
+        assert_eq!(
+            stale_at(&hooked("last_activity_at", 11), now).as_deref(),
+            Some("bound to no connection [recorded]")
+        );
     }
 
     #[test]

@@ -1920,6 +1920,16 @@ principles named were durable, accurate and reactive. Found in rally 0x7 by plus
   a digest pass work against a scratch `--tls` daemon (an ignored e2e test in tests/marshal.rs, run in a netns);
   plain mode works as before, its token sent only to this host (`marshal-tls`'s `carries_bearer`); and a wrong or
   missing pin fails with a message naming the file to fix.
+- [ ] **RAL-253: A recently hook-active session is in the rally's room and reached by `rally wake`.** The RAL-233
+  follow-up on the watchman's triage: a session only its hooks registered (a harness without a shim, or a shim not
+  yet attached) had no shim binding and no wait, so it was stale, left out of the open rally's room and not reached
+  by name, though Marshal surfaces room mail at its next hook (MAR-134). Done when: such a row counts as reached if a
+  hook reached the daemon within 10 minutes (Marshal's MAR-139 window, from `last_activity_at` and `last_tool_at`),
+  in one rule (`marshal::reach`) used by the room's membership, `recipient` and `shims::stale`; a live row holding a
+  name wins over one only hooked lately, and two at the same reach are ambiguous and left out; tested at 9 and 11
+  minutes in each. Note: Rally decodes the roster with `marshal-entities` 0.60.2, so Castor-only fields such as
+  `last_heard_at` are dropped; moving that pin to a Castor commit would bring Marshal's myko fork beside Rally's
+  crates.io myko, so a Castor-only field is read beside the crate (as `marshal_rooms` does) instead.
 - [ ] **RAL-254: An unstamped ci-local target is of unknown age: never pruned as idle on sight, stamped, and named
   in the report.** From the read-only report on the live root (12-18): with no `.ci-local-used` stamp yet, RAL-248
   dated a target by its top folder's mtime, which a cargo target keeps from its creation, so it would have removed
@@ -1933,3 +1943,24 @@ principles named were durable, accurate and reactive. Found in rally 0x7 by plus
   the live root it guards against. Done when: the hosted `check` job runs `python3 -m unittest discover -s
   scripts/ci-local`, the same command as `.ci/local.toml`'s (so `ci-config` stays in step), with the systemd e2e
   skipping itself there; and the tests make their `~/.cache` scratch root on a machine that has no `~/.cache` yet.
+- [ ] **RAL-257: The restore check proves what it claims.** From rugged-gull's read of its first run
+  (12-20): "success" meant the tables came back, not that the ledger is whole. Rally's ledger wasn't
+  replayed from the restore, no daemon was started on Marshal's, and counts were compared with
+  nothing. Done when db-backup reads each dump back and records what it held in `meta.json` (each
+  table's rows, and for Rally's ledger its last record and hash), with `meta.json` under the sums;
+  and restore-check, on the restore in its scratch cluster:
+  - fails on a count that differs from the dump's (a table the dump held empty passes, 0 = 0);
+  - has the installed `rally` check the restored database read-only, chaining and replaying every
+    record to that record and hash, and compares the hash with Rally's own backup's copy of it;
+  - starts the installed `marshal-daemon` on the restored Marshal database (loopback, free ports,
+    its own home and state) and reads its roster once;
+  - writes its status on failure too: `ok`, what was proven, what failed and the last success;
+  - fails unless each proof ran or was left out on purpose (`EXPECT_LEDGER=none`, `MARSHAL_DB=none`),
+    and lists on success what it proved (`proven`) and what it left out and why (`skipped`, with an
+    empty `RALLY_BACKUP_DIR` among them). From soaring-oasis's second read: a renamed Marshal
+    database, or the ledger's dropped from `DBS`, had passed `ok` over a proof that never ran.
+
+  The docs say the replay proves the restore is the dump, and only the second copy ties it to the
+  live ledger; the real restore gains a version check before the services start. A run from before
+  this fails rather than passing unproven. Tested on scratch clusters only, with
+  a real rally ledger, stand-ins for Marshal's binaries, and the real ones on Murph.

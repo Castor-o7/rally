@@ -188,11 +188,14 @@ runs past the window. Reaching the page from a phone is a separate matter, RAL-3
   it called and when. Nothing here proves a session is alive. The operator's address isn't sent to the page.
   Live sessions come first, the most recently active first (RAL-202). A row nothing live backs is **stale**:
   the daemon records it as bound to no connection, or its declared pid is 0, and the daemon holds no wait for
-  it (a hook-only leftover). Stale rows fold under one "N stale sessions" line, closed until clicked, each
+  it, and no hook of it has reached the daemon in the last 10 minutes (a hook-only leftover). A session only its
+  hooks registered (a harness with no shim, or a shim not yet attached) that hooked within 10 minutes is live
+  (RAL-253): Marshal's own window for a session still hooking, from its `last_activity_at` and `last_tool_at`. Stale rows fold under one "N stale sessions" line, closed until clicked, each
   saying why with its fact's label, and never "connected N ago". A live row that was never bound reads "on the
   roster since" instead. A stale row's "busy" never shows under "Now". `rally stalls`, `wake` and `brief` use
   the same rule (`shims::stale`): a stale row is never taken for a team's live session, and their reports
-  count them as `stale_sessions`.
+  count them as `stale_sessions`. So do `rally wake`'s send and the rally's room under `--rally-rooms`
+  (`marshal::reach`), where a live row holding a name wins over one only hooked lately.
 - **Evidence** (RAL-27), under the ledger's figures, lists each story in review or verified with its latest
   submission: the evidence the team gave, labelled declared, and Rally's own check of that submission
   (whether the commit exists, names the story, and what its CI says, or why it wasn't checked), labelled

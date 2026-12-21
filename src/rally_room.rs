@@ -10,13 +10,16 @@
 //! Who is in: the rally's members as the viewer has them ([`crate::web::rally_members`]: listed,
 //! added, removed, and successors of a restarted session), each reached through its live roster
 //! row the way a direct message is ([`crate::marshal::recipient`]'s rule: bound to a shim's
-//! connection, or waiting now). Never a service row, never a stale one. A name that no live row
-//! holds is left out; a name more than one live row holds is ambiguous and also left out, and
-//! both are said, so the room never holds a guess.
+//! connection, or waiting now; failing one, a session a hook reached in the last 10 minutes,
+//! RAL-253, which gets the room's broadcast at its next hook). Never a service row, never a stale
+//! one. A name that no such row holds is left out; a name more than one row holds at its best reach
+//! is ambiguous and also left out, and both are said, so the room never holds a guess.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Value, json};
+
+use crate::marshal::Reach;
 
 /// The prefix Marshal reserves for these rooms, so no agent's own `join_room` can make one.
 pub const PREFIX: &str = "rally:";
@@ -43,8 +46,8 @@ pub fn room_id(seq: u64) -> String {
 pub struct Row {
     pub session_id: String,
     pub nickname: String,
-    /// Bound to a shim's connection with a real pid, or holding a wait the daemon has now.
-    pub live: bool,
+    /// How it can be reached ([`crate::marshal::reach`]): live, a hook lately (RAL-253), or stale.
+    pub reach: crate::marshal::Reach,
     /// One of Rally's own `service` rows, never a team.
     pub service: bool,
 }
@@ -71,7 +74,7 @@ pub fn wanted(open: &Value, rows: &[Row]) -> Wanted {
     // Successors are detected only against who is on the roster now, as the viewer has it.
     let on_roster: BTreeSet<String> = teams
         .iter()
-        .filter(|row| row.live)
+        .filter(|row| row.reach > Reach::Stale)
         .map(|row| fold(&row.nickname))
         .collect();
     let members = crate::web::rally_members(open, Some(&on_roster));
@@ -81,7 +84,18 @@ pub fn wanted(open: &Value, rows: &[Row]) -> Wanted {
             .iter()
             .filter(|row| fold(&row.nickname) == *name)
             .collect();
-        let live: Vec<&&Row> = named.iter().copied().filter(|row| row.live).collect();
+        // The best-reached rows holding the name: a live one wins over one only hooked lately
+        // (RAL-253), and either over a stale one.
+        let best = named
+            .iter()
+            .map(|row| row.reach)
+            .max()
+            .unwrap_or(Reach::Stale);
+        let live: Vec<&&Row> = named
+            .iter()
+            .copied()
+            .filter(|row| best > Reach::Stale && row.reach == best)
+            .collect();
         match live.as_slice() {
             [one] => {
                 out.sessions.insert(one.session_id.clone());
@@ -89,7 +103,8 @@ pub fn wanted(open: &Value, rows: &[Row]) -> Wanted {
             [] if !named.is_empty() => {
                 out.left_out.insert(
                     name.clone(),
-                    "only a stale row (no shim bound, no wait) holds the name".to_owned(),
+                    "only a stale row (no shim bound, no wait, no hook in 10 minutes) holds the name"
+                        .to_owned(),
                 );
             }
             [] => {
@@ -229,7 +244,7 @@ mod tests {
         Row {
             session_id: id.to_owned(),
             nickname: nickname.to_owned(),
-            live: true,
+            reach: Reach::Live,
             service: false,
         }
     }
@@ -399,11 +414,32 @@ mod tests {
         assert!(got.left_out.is_empty());
     }
 
+    /// RAL-253: a session only its hooks registered, with a hook in the last 10 minutes, is in;
+    /// a live row holding the same name wins over it; two such rows are ambiguous.
+    #[test]
+    fn a_recently_hooked_session_is_in_and_a_live_one_wins_over_it() {
+        let hooked = |id: &str, name: &str| Row {
+            reach: Reach::Hooked,
+            ..row(id, name)
+        };
+        let rows = [
+            hooked("h-1", "hooks-only"),
+            hooked("h-old", "restarted"),
+            row("s-new", "restarted"),
+            hooked("h-2", "two-hooked"),
+            hooked("h-3", "two-hooked"),
+        ];
+        let got = wanted(&open(&["hooks-only", "restarted", "two-hooked"]), &rows);
+        assert_eq!(got.sessions, ["h-1", "s-new"].map(String::from).into());
+        assert_eq!(got.left_out.len(), 1, "{:?}", got.left_out);
+        assert!(got.left_out["two-hooked"].contains("ambiguous"));
+    }
+
     #[test]
     fn a_stale_missing_or_ambiguous_name_is_left_out_and_said() {
         let rows = [
             Row {
-                live: false,
+                reach: Reach::Stale,
                 ..row("s-old", "stale-one")
             },
             row("s-1", "twice"),
