@@ -51,6 +51,8 @@ TARGET_IDLE_DAYS = 14
 PRUNE_EVERY = 3600              # seconds between prunes while serving
 USED_STAMP = ".ci-local-used"   # touched in a target directory each time a job takes it
 POLL_SECONDS = 60
+# RAL-259: written by rename at the end of every poll, for the watchdog (ci_local_watchdog.py).
+HEARTBEAT = Path(os.environ.get("CI_LOCAL_HEARTBEAT", ROOT / "heartbeat.json"))
 # Below this many requests left in the hour, the poller sleeps until GitHub's reset time.
 RATE_FLOOR = 300
 # While GitHub refuses the token (RAL-236), the poller tries again after twice the last wait,
@@ -1178,9 +1180,10 @@ def predates_local_ci(src: Path, sha: str) -> bool:
 def run_commit(name: str, full: str, sha: str, gh: GitHub | None,
                stop: threading.Event | None = None, only: list[str] | None = None,
                ref: str = "main", drop: Drop | None = None,
-               order: int | None = None) -> bool | None:
+               order: int | None = None, on_start=None) -> bool | None:
     """Runs every job for one commit, posting statuses when `gh` is given. True when all passed;
-    None when the commit predates local CI, and nothing was run or posted."""
+    None when the commit predates local CI, and nothing was run or posted. `on_start` is called
+    as each job starts running (RAL-259: the head is no longer only queued)."""
     stop = stop or threading.Event()
 
     def post(context: str, state: str, desc: str) -> None:
@@ -1223,11 +1226,15 @@ def run_commit(name: str, full: str, sha: str, gh: GitHub | None,
     results: dict[str, bool] = {}
     dropped: set[str] = set()
 
+    def started(job: Job) -> None:
+        post(f"local/{job.name}", "pending", "running on Murph")
+        if on_start is not None:
+            on_start()
+
     def one(job: Job) -> None:
         try:
             ok, summary = run_job(name, sha, job, src, stop, ref, drop, order,
-                                  started=lambda: post(f"local/{job.name}", "pending",
-                                                       "running on Murph"))
+                                  started=lambda: started(job))
         except Superseded as e:
             # Never left pending: a job that won't run says so (RAL-247).
             post(f"local/{job.name}", "error", f"not run: {e}")
@@ -1289,11 +1296,37 @@ class State:
             tmp.replace(self.path)
 
 
+def write_heartbeat(path: Path, at: float, next_poll_at: float, queued: dict[str, tuple[str, float]],
+                    running: int) -> None:
+    """RAL-259: what the watchdog reads to tell a stuck runner from a quiet one. `queued` is each
+    head found but with no job started yet, as key -> (ref, when found); `running` counts the heads
+    being worked on, queued ones included. Written by rename, so it's never read half-written."""
+    oldest = min(queued.items(), key=lambda kv: kv[1][1], default=None)
+    beat = {
+        "at": int(at),
+        "next_poll_at": int(next_poll_at),
+        "pid": os.getpid(),
+        "heads": running,
+        "queued": len(queued),
+        "oldest_queued": None if oldest is None else
+            {"head": oldest[0], "ref": oldest[1][0], "since": int(oldest[1][1])},
+    }
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(beat, indent=1) + "\n")
+        tmp.replace(path)
+    except OSError as e:
+        log(f"heartbeat: couldn't write {path}: {e}")
+
+
 def serve(repos: dict[str, str], gh: GitHub, state: State, once: bool = False,
           prune_root: Path | None = None, prune_remove: bool = False,
-          alarm: TokenAlarm | None = None, sleep=time.sleep, polls: int | None = None) -> None:
+          alarm: TokenAlarm | None = None, sleep=time.sleep, polls: int | None = None,
+          heartbeat: Path | None = None, clock=time.time) -> None:
     """Polls until stopped. `once` is one pass that then waits for its jobs; `polls` (for tests)
-    stops after that many passes."""
+    stops after that many passes. Each pass ends by writing `heartbeat` (RAL-259)."""
+    heartbeat = heartbeat or HEARTBEAT
     alarm = alarm or TokenAlarm()
     forbidden: set[str] = set()     # repositories last answered with a plain 403, said once
     limited = False                 # a 403 rate limit said and not yet lifted
@@ -1302,6 +1335,7 @@ def serve(repos: dict[str, str], gh: GitHub, state: State, once: bool = False,
     # TARGETS, which decides the order, so the pool is wide enough never to hold one back itself.
     running: dict[str, tuple[str, str, Drop]] = {}
     found = itertools.count()       # the order heads were found in: first-come within a class
+    queued: dict[str, tuple[str, float]] = {}   # found, no job started yet: key -> (ref, since)
     pool = concurrent.futures.ThreadPoolExecutor(max_workers=64)
     log(f"ci-local watching {', '.join(repos.values())} every {POLL_SECONDS}s; "
         f"slots from {SLOTS_FILE} (default {DEFAULT_SLOTS}); logs under {ROOT}")
@@ -1318,7 +1352,8 @@ def serve(repos: dict[str, str], gh: GitHub, state: State, once: bool = False,
 
     def work(name: str, full: str, sha: str, key: str, ref: str, drop: Drop, order: int) -> None:
         try:
-            ok = run_commit(name, full, sha, gh, stop, ref=ref, drop=drop, order=order)
+            ok = run_commit(name, full, sha, gh, stop, ref=ref, drop=drop, order=order,
+                            on_start=lambda: queued.pop(key, None))
             if drop.is_set():
                 state.mark(key, f"dropped: {drop.reason}")
             else:
@@ -1329,6 +1364,7 @@ def serve(repos: dict[str, str], gh: GitHub, state: State, once: bool = False,
             log(f"{key}: {e!r}")
             state.mark(key, f"error: {e}")
         finally:
+            queued.pop(key, None)
             running.pop(key, None)
 
     try:
@@ -1337,6 +1373,7 @@ def serve(repos: dict[str, str], gh: GitHub, state: State, once: bool = False,
             if wait:
                 log(f"rate limit: {gh.remaining} requests left; backing off {int(wait)}s "
                     f"until GitHub's reset")
+                write_heartbeat(heartbeat, clock(), clock() + wait, dict(queued), len(running))
                 sleep(wait)
                 log("rate limit: resuming")
             if time.time() - pruned_at >= PRUNE_EVERY:
@@ -1414,11 +1451,13 @@ def serve(repos: dict[str, str], gh: GitHub, state: State, once: bool = False,
                     log(f"{key} ({h['ref']}): queued")
                     drop = Drop()
                     running[key] = (name, h["ref"], drop)
+                    queued[key] = (h["ref"], clock())
                     pool.submit(work, name, full, h["sha"], key, h["ref"], drop, next(found))
             if repos and len(barred) == len(repos):
                 # Every repository forbidden: that's the token, whatever the code says.
                 pause = alarm.refused("every repository",
                                       RuntimeError("HTTP 403 on every repository"))
+            write_heartbeat(heartbeat, clock(), clock() + pause, dict(queued), len(running))
             if once:
                 break
             if polls is not None:

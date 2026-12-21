@@ -1,0 +1,15 @@
+# ci-local-watchdog (RAL-259): is the local CI runner up, polling, and getting through its queue?
+# See docs/ci-local.md, "When the runner stops". Reads and reports only: never restarts the runner.
+# Install (Josh; agents can't write unit files), from a merged main:
+#   install -D -m 644 -t ~/.local/share/ci-local scripts/ci-local/ci_local_watchdog.py && install -D -m 644 -t ~/.config/systemd/user deploy/murph/ci-local-watchdog.{service,timer} && systemctl --user daemon-reload && systemctl --user enable --now ci-local-watchdog.timer
+[Unit]
+Description=Check the local CI runner is up, polling and moving its queue (RAL-259)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I %h/.local/share/ci-local/ci_local_watchdog.py
+# rally (the inbox) and marshal-shim (the message to the watchman).
+Environment=PATH=%h/.local/bin:%h/.cargo/bin:/usr/local/bin:/usr/bin
+# Exit 1 means the item is up; the inbox item says so, the unit needn't show as failed.
+SuccessExitStatus=1
+Nice=10

@@ -239,6 +239,36 @@ the poller does, said once, not once a poll:
 
 The `rally` it runs is the one on the unit's `PATH`, or `CI_LOCAL_RALLY`.
 
+## When the runner stops (RAL-259)
+
+Since 12-21 the `local/*` statuses gate merges on rally and marshal, so a runner that has stopped, or
+is running but stuck, holds every merge. A watchdog checks it every 5 minutes, from its own timer,
+and reads only: it never restarts the runner.
+
+- **The heartbeat.** At the end of every poll, and before a rate-limit backoff, the runner writes
+  `heartbeat.json` under its root (`~/.cache/ci`, or `CI_LOCAL_HEARTBEAT`) by rename: when it
+  polled, when the next poll is due, how many heads it's working on, and the oldest head queued
+  with no job started yet, and since when.
+- **What's a problem**: `ci-local.service` isn't active; the heartbeat is missing, or its next poll
+  is more than `STALE_AFTER` (5 minutes) overdue; or a head has waited more than `QUEUE_LIMIT`
+  (2 hours) with no job started. A long backoff isn't a stall: the heartbeat says when the next
+  poll is due.
+- **One item, raised once.** While there's a problem it keeps one urgent action in the operator's
+  Rally inbox, under the team `ci-local-watchdog`, and tells the watchman through Marshal
+  (`marshal-shim tell`), once as it goes up and once as it clears. It closes its own item when the
+  problem clears, and only its own: the number is kept in
+  `~/.local/state/ci-local-watchdog/alarm.json`. It never touches the runner's token alarm. A
+  raise, close or message that fails is tried again on the next run.
+- **Status**: `~/.local/state/ci-local-watchdog/status.json`, in marshal-pin-check's shape
+  (`at_ms`, `ok`, `problems`, `alarms`), for the lamplighter's health report.
+- **Install (Josh)**, from a merged main, after the runner itself is updated (its heartbeat comes
+  with this change):
+  ```bash
+  install -D -m 644 -t ~/.local/share/ci-local scripts/ci-local/ci_local_watchdog.py && install -D -m 644 -t ~/.config/systemd/user deploy/murph/ci-local-watchdog.{service,timer} && systemctl --user daemon-reload && systemctl --user enable --now ci-local-watchdog.timer
+  ```
+
+Settings are environment variables, listed in `scripts/ci-local/ci_local_watchdog.py`.
+
 ## Releases, and the macOS and Windows jobs
 
 On the public repositories, the workflows run on their own as before, macOS and Windows jobs
