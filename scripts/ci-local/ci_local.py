@@ -49,6 +49,7 @@ TARGET_CAP_FILE = Path(os.environ.get("CI_LOCAL_TARGET_CAP_FILE",
 DEFAULT_TARGET_CAP_GB = 120
 TARGET_IDLE_DAYS = 14
 PRUNE_EVERY = 3600              # seconds between prunes while serving
+ARTIFACT_KEEP_DAYS = 3          # an artifact of a crate rebuilt since is kept this long (RAL-256)
 USED_STAMP = ".ci-local-used"   # touched in a target directory each time a job takes it
 POLL_SECONDS = 60
 # Below this many requests left in the hour, the poller sleeps until GitHub's reset time.
@@ -1289,8 +1290,137 @@ class State:
             tmp.replace(self.path)
 
 
+# An artifact cargo names for its unit: `<name>-<16 hex>`, with an extension in deps/ (`.d`,
+# `.rlib`, `.rmeta`, `.so`, or none for a binary), a directory in .fingerprint/ and build/.
+_UNIT = re.compile(r"^(.+)-([0-9a-f]{16})(\.[A-Za-z0-9.]+)?$")
+_LIB_EXTS = (".rlib", ".rmeta", ".so", ".dylib", ".a", ".dll", ".lib")
+
+
+def _unit_of(sub: str, entry_name: str) -> tuple[str, str] | None:
+    """A cargo artifact's (crate, hash), or None for a name cargo didn't make for a unit. A
+    library's file in deps/ carries a `lib` prefix its fingerprint doesn't (`libadler2-<h>.rlib`,
+    `.fingerprint/adler2-<h>`), so it's taken off for those. deps/ names a unit by its crate
+    (`marshal_shim-<h>`) and .fingerprint/ and build/ by its package (`marshal-shim-<h>`), so the
+    name is taken with `-` as `_`: one unit, judged and removed whole."""
+    m = _UNIT.match(entry_name)
+    if not m:
+        return None
+    name, digest, ext = m.group(1), m.group(2), m.group(3) or ""
+    if sub == "deps" and ext in _LIB_EXTS and name.startswith("lib"):
+        name = name[3:]
+    return name.replace("-", "_"), digest
+
+
+def _profiles(target: Path) -> list[Path]:
+    """The profile directories of a target that hold cargo's artifacts: debug/, release/,
+    <triple>/debug/ and the like, each with a deps/ directory."""
+    found = []
+    for p in (target, *target.glob("*"), *target.glob("*/*")):
+        if p.is_dir() and not p.is_symlink() and (p / "deps").is_dir():
+            found.append(p)
+    return found
+
+
+def _entry_size(path: Path) -> int:
+    try:
+        if path.is_dir() and not path.is_symlink():
+            return dir_size(path)
+        return path.lstat().st_blocks * 512
+    except OSError:
+        return 0
+
+
+def superseded_artifacts(target: Path, now: float, days: float) -> list[tuple[str, list[Path], int]]:
+    """The artifacts in `target` that a newer build of the same crate has superseded (RAL-256):
+    each unit (`<crate>-<hash>`, its files in deps/ and its directories in .fingerprint/,
+    build/ and incremental/) that nothing has written in `days`, of a crate that has a unit
+    written within `days`. As (unit, its paths, bytes).
+
+    Each commit of a repository builds its own crates again under new hashes, and cargo never
+    removes the old ones: on 12-18 marshal/check held 21 to 33 hashes of each of its crates,
+    68 G in debug/deps. Modified time stands for use, since the disk is mounted noatime: a
+    unit that is fresh in every run but never rebuilt (a dependency that hasn't changed) keeps
+    an old time, so a crate with nothing written lately is left whole, as possibly in use.
+    Removing a unit that was still in use costs its rebuild, never a wrong result: cargo
+    rebuilds whatever its fingerprint or output is missing."""
+    out = []
+    horizon = days * 86400
+    for profile in _profiles(target):
+        units: dict[tuple[str, str], list[Path]] = {}
+        for sub in ("deps", ".fingerprint", "build", "incremental"):
+            d = profile / sub
+            if not d.is_dir():
+                continue
+            for e in d.iterdir():
+                key = _unit_of(sub, e.name)
+                if key:
+                    units.setdefault(key, []).append(e)
+        written = {k: max(newest_mtime(p, depth=1) for p in ps) for k, ps in units.items()}
+        latest: dict[str, float] = {}
+        for (crate, _), at in written.items():
+            latest[crate] = max(latest.get(crate, 0.0), at)
+        for (crate, digest), paths in sorted(units.items()):
+            if now - written[(crate, digest)] > horizon and now - latest[crate] <= horizon:
+                out.append((f"{crate}-{digest}", paths, sum(_entry_size(p) for p in paths)))
+    return out
+
+
+def prune_artifacts(root: Path, repos: dict[str, str], remove: bool = False,
+                    now: float | None = None, days: float = ARTIFACT_KEEP_DAYS) -> dict:
+    """Removes superseded artifacts inside each target directory of `root` ([`superseded_artifacts`],
+    RAL-256), each target only while the prune holds its target lock, so never during a run; a
+    target a run holds is skipped and said. `root` is passed in, never read from the module, and
+    without `remove` it only reports, as RAL-248's prune does. One log line per target it would
+    remove from (or did), with the count and size, not a line per file. Returns per target
+    `{"units": n, "gb": size}`, and "held"."""
+    now = time.time() if now is None else now
+    done: dict = {"targets": {}, "held": [], "removed": remove}
+    if not repos:
+        log("artifacts: no repositories configured; not pruning")
+        return done
+    base = root / "target"
+    if not base.is_dir():
+        return done
+    for repo_dir in sorted(base.iterdir()):
+        if not repo_dir.is_dir() or repo_dir.name not in repos:
+            continue        # a retired repository's targets are RAL-248's prune's to remove
+        for job_dir in sorted(repo_dir.iterdir()):
+            if not job_dir.is_dir():
+                continue
+            label = f"{repo_dir.name}/{job_dir.name}"
+            fd = target_free(root, repo_dir.name, job_dir.name)
+            if fd is None:
+                done["held"].append(label)
+                continue
+            try:
+                found = superseded_artifacts(job_dir, now, days)
+                if not found:
+                    continue
+                size = sum(n for _, _, n in found)
+                if remove:
+                    for _, paths, _ in found:
+                        for p in paths:
+                            if p.is_dir() and not p.is_symlink():
+                                shutil.rmtree(p, ignore_errors=True)
+                            else:
+                                try:
+                                    os.unlink(p)
+                                except OSError:
+                                    pass
+                done["targets"][label] = {"units": len(found), "gb": round(size / 1e9, 1)}
+                log(f"artifacts: {label}: {'removed' if remove else 'would remove'} {len(found)} "
+                    f"superseded unit(s), {size / 1e9:.1f} G, unwritten {days:g} days, of crates "
+                    f"rebuilt since{'' if remove else '; report only'}")
+            finally:
+                os.close(fd)
+    if done["held"]:
+        log(f"artifacts: kept, in use: {', '.join(done['held'])}")
+    return done
+
+
 def serve(repos: dict[str, str], gh: GitHub, state: State, once: bool = False,
           prune_root: Path | None = None, prune_remove: bool = False,
+          prune_artifacts_remove: bool = False,
           alarm: TokenAlarm | None = None, sleep=time.sleep, polls: int | None = None) -> None:
     """Polls until stopped. `once` is one pass that then waits for its jobs; `polls` (for tests)
     stops after that many passes."""
@@ -1315,6 +1445,10 @@ def serve(repos: dict[str, str], gh: GitHub, state: State, once: bool = False,
             prune_targets(prune_root, repos, remove=prune_remove)
         except Exception as e:
             log(f"targets: prune failed: {e!r}")
+        try:
+            prune_artifacts(prune_root, repos, remove=prune_artifacts_remove)
+        except Exception as e:
+            log(f"artifacts: prune failed: {e!r}")
 
     def work(name: str, full: str, sha: str, key: str, ref: str, drop: Drop, order: int) -> None:
         try:
@@ -1444,8 +1578,17 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--prune-targets", action="store_true",
                    help="remove target directories past the bound (RAL-248); without it, the "
                         "hourly prune only reports what it would remove")
+    s.add_argument("--prune-artifacts", action="store_true",
+                   help="remove superseded artifacts inside target directories (RAL-256); "
+                        "without it, the hourly prune only reports what it would remove")
     t = sub.add_parser("targets", help="report what the target prune would remove, now")
     t.add_argument("--remove", action="store_true", help="and remove it")
+    a = sub.add_parser("artifacts",
+                       help="report what the superseded-artifact prune would remove, now")
+    a.add_argument("--remove", action="store_true", help="and remove it")
+    a.add_argument("--days", type=float, default=ARTIFACT_KEEP_DAYS,
+                   help=f"unwritten this long, of a crate rebuilt since (default "
+                        f"{ARTIFACT_KEEP_DAYS})")
     r = sub.add_parser("run", help="run one commit's jobs by hand")
     r.add_argument("repo")
     r.add_argument("sha")
@@ -1469,6 +1612,10 @@ def main(argv: list[str] | None = None) -> int:
         done = prune_targets(ROOT, repos, remove=args.remove)
         print(json.dumps(done, indent=2))
         return 0
+    if args.cmd == "artifacts":
+        done = prune_artifacts(ROOT, repos, remove=args.remove, days=args.days)
+        print(json.dumps(done, indent=2))
+        return 0
     if args.cmd == "run":
         if args.repo not in repos:
             ap.error(f"unknown repo {args.repo}; known: {', '.join(repos)}")
@@ -1484,7 +1631,7 @@ def main(argv: list[str] | None = None) -> int:
               f"logs in {ROOT / args.repo / args.sha}")
         return 0 if ok else 1
     serve(repos, GitHub(token(posting=True)), State(), once=args.once, prune_root=ROOT,
-          prune_remove=args.prune_targets)
+          prune_remove=args.prune_targets, prune_artifacts_remove=args.prune_artifacts)
     return 0
 
 
