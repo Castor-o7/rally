@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import contextlib
 import fcntl
 import itertools
 import json
@@ -52,6 +53,8 @@ PRUNE_EVERY = 3600              # seconds between prunes while serving
 ARTIFACT_KEEP_DAYS = 3          # an artifact of a crate rebuilt since is kept this long (RAL-256)
 USED_STAMP = ".ci-local-used"   # touched in a target directory each time a job takes it
 POLL_SECONDS = 60
+# RAL-259: written by rename at the end of every poll, for the watchdog (ci_local_watchdog.py).
+HEARTBEAT = Path(os.environ.get("CI_LOCAL_HEARTBEAT", ROOT / "heartbeat.json"))
 # Below this many requests left in the hour, the poller sleeps until GitHub's reset time.
 RATE_FLOOR = 300
 # While GitHub refuses the token (RAL-236), the poller tries again after twice the last wait,
@@ -562,43 +565,90 @@ def slot_count(play: bool) -> int:
         return DEFAULT_SLOTS
 
 
-class Slot:
-    """One of N machine-wide job slots, as dsm-heavy's: a lock file each."""
+class SlotQueue:
+    """Who takes the next free slot (RAL-260): main's runs first, then pull requests, each first-come
+    by when it began to wait for a slot. Before it, a waiter looked every 5 s, and when a job ended
+    the next job of the same target directory got its turn and took the freed slot in the same
+    second, so with 2 slots two busy directories handed their slots on to their own successors and
+    every other job waited (12-21, 10:52 to 11:06: no marshal/check started with 20 queued). Only the
+    first waiter may take a slot, and a slot given back wakes the waiters at once. The slot files
+    are still locked, for runs outside this process."""
 
-    def __init__(self, stop: threading.Event | None = None):
+    def __init__(self):
+        self.cond = threading.Condition()
+        self.waiting: list[tuple[int, int]] = []
+        self.seq = itertools.count()
+
+    def depth(self) -> int:
+        with self.cond:
+            return len(self.waiting)
+
+
+SLOTS = SlotQueue()
+
+
+class Slot:
+    """One of N machine-wide job slots, as dsm-heavy's: a lock file each, handed out in order
+    ([`SlotQueue`])."""
+
+    def __init__(self, stop: threading.Event | None = None, ref: str = "main",
+                 drop: Drop | None = None):
         self.stop = stop or threading.Event()
+        self.ref = ref
+        self.drop = drop
         self.fd = None
         self.number = 0
 
-    def __enter__(self):
+    def _take(self) -> bool:
         locks = ROOT / "locks"
         locks.mkdir(parents=True, exist_ok=True)
+        for i in range(1, slot_count(playing()) + 1):
+            fd = os.open(locks / f"slot.{i}.lock", os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                os.close(fd)
+                continue
+            self.fd, self.number = fd, i
+            return True
+        return False
+
+    def __enter__(self):
+        queue = SLOTS
+        me = (0 if self.ref == "main" else 1, next(queue.seq))
         announced = False
-        while not self.stop.is_set():
-            play = playing()
-            if mem_available_kb() >= MEM_FLOOR_KB:
-                for i in range(1, slot_count(play) + 1):
-                    fd = os.open(locks / f"slot.{i}.lock", os.O_CREAT | os.O_RDWR, 0o600)
-                    try:
-                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    except BlockingIOError:
-                        os.close(fd)
-                        continue
-                    self.fd, self.number = fd, i
-                    return self
-                why = "all slots busy"
-            else:
-                why = "MemAvailable under 6 GB"
-            if not announced:
-                log(f"waiting for a slot: {why}")
-                announced = True
-            self.stop.wait(5)
+        with queue.cond:
+            queue.waiting.append(me)
+            try:
+                while not self.stop.is_set():
+                    if self.drop is not None and self.drop.is_set():
+                        raise Superseded(self.drop.reason)      # leaves the queue
+                    if min(queue.waiting) != me:
+                        why = "an earlier job is first"
+                    elif mem_available_kb() < MEM_FLOOR_KB:
+                        why = "MemAvailable under 6 GB"
+                    elif self._take():
+                        return self
+                    else:
+                        why = "all slots busy"
+                    if not announced:
+                        log(f"waiting for a slot: {why}")
+                        announced = True
+                    # A slot given back here notifies; one given back outside this process, a
+                    # stop, or memory freed doesn't: look again every 5 s.
+                    queue.cond.wait(5)
+            finally:
+                queue.waiting.remove(me)
+                queue.cond.notify_all()
         raise InterruptedError("stopping")
 
     def __exit__(self, *exc):
         if self.fd is not None:
             fcntl.flock(self.fd, fcntl.LOCK_UN)
             os.close(self.fd)
+            self.fd = None
+            with SLOTS.cond:
+                SLOTS.cond.notify_all()
 
 
 # --- Running a commit ------------------------------------------------------------------------
@@ -776,6 +826,40 @@ class TargetLock(RunLock):
 
     def waiting_for(self) -> str:
         return f"another commit's run of {self.path.stem[7:]} has the target directory"
+
+
+@contextlib.contextmanager
+def slot_then_target(name: str, job: str, stop: threading.Event, ref: str = "main",
+                     drop: Drop | None = None):
+    """A slot, then the target directory's file lock (RAL-260), for a job that already has its
+    directory's turn ([`TargetQueue`]). The file lock is taken after the slot, so a job waiting for
+    a slot holds no target lock and the artifact prune can work in it meanwhile; the turn already
+    keeps this process's runs of a directory one at a time. If something outside the queue holds
+    the lock (a run by hand, or a process a run left behind), the slot is given back while it waits,
+    and it queues for a slot again once the lock is free. Yields (slot, the lock's fd); the fd is
+    closed, never unlocked, as `RunLock` does, so the job's processes keep it until they end.
+
+    A head dropped while its job waited for a slot (`drop`, RAL-247) gives the slot and the turn back
+    with `Superseded` and never starts: the drop is looked at while it waits and once more after the
+    slot and lock are won (12-21, 11:10: #187's old head, dropped at 10:54:32, ran its check ahead of
+    main's when slots opened, because a job with its turn never looked at its drop again)."""
+    while True:
+        slot = Slot(stop, ref, drop).__enter__()
+        fd = target_free(ROOT, name, job)
+        if fd is not None:
+            break
+        slot.__exit__(None, None, None)
+        with TargetLock(name, job, stop):       # waits, saying why, until it's free
+            pass
+    if drop is not None and drop.is_set():
+        os.close(fd)
+        slot.__exit__(None, None, None)
+        raise Superseded(drop.reason)
+    try:
+        yield slot, fd
+    finally:
+        os.close(fd)
+        slot.__exit__(None, None, None)
 
 
 def mark_target_used(name: str, job: str) -> None:
@@ -1089,11 +1173,11 @@ def run_job(name: str, sha: str, job: Job, src: Path, stop: threading.Event, ref
     logfile = logdir / f"{job.name}.log"
     work = ROOT / "work" / name / f"{sha[:12]}-{job.name}"
     tmp = short_tmp(name, sha, job.name)
-    # The target lock before a slot, so a run waiting for the directory holds no slot meanwhile;
-    # its turn at the directory first, in order (RAL-247).
+    # Its turn at the directory first, in order (RAL-247), so a run waiting for the directory holds
+    # no slot meanwhile; then a slot in order, then the directory's file lock (RAL-260).
     with RunLock(name, sha, job.name, stop) as run_lock, \
             TARGETS.turn(name, job.name, ref, drop, stop, order), \
-            TargetLock(name, job.name, stop) as target_lock, Slot(stop) as slot:
+            slot_then_target(name, job.name, stop, ref, drop) as (slot, target_fd):
         if started is not None:     # its turn and a slot: it's running now, not queued
             started()
         mark_target_used(name, job.name)
@@ -1117,7 +1201,7 @@ def run_job(name: str, sha: str, job: Job, src: Path, stop: threading.Event, ref
             out.flush()
             rc = subprocess.run(cmd, cwd=work, env=job_env(name, job, tmp, sha=sha), stdout=out,
                                 stderr=subprocess.STDOUT,
-                                pass_fds=(run_lock.fd, target_lock.fd)).returncode
+                                pass_fds=(run_lock.fd, target_fd)).returncode
             secs = int(time.time() - started)
             out.write(f"\n# exit {rc} after {secs}s\n")
         shutil.rmtree(tmp, ignore_errors=True)
@@ -1179,9 +1263,11 @@ def predates_local_ci(src: Path, sha: str) -> bool:
 def run_commit(name: str, full: str, sha: str, gh: GitHub | None,
                stop: threading.Event | None = None, only: list[str] | None = None,
                ref: str = "main", drop: Drop | None = None,
-               order: int | None = None) -> bool | None:
+               order: int | None = None, track=None) -> bool | None:
     """Runs every job for one commit, posting statuses when `gh` is given. True when all passed;
-    None when the commit predates local CI, and nothing was run or posted."""
+    None when the commit predates local CI, and nothing was run or posted. `track(job, event)` is
+    told each job's "queued", "started" and "ended" (RAL-259: the watchdog's queue is per job, since
+    a head's short job can start while its check starves)."""
     stop = stop or threading.Event()
 
     def post(context: str, state: str, desc: str) -> None:
@@ -1221,14 +1307,28 @@ def run_commit(name: str, full: str, sha: str, gh: GitHub | None,
         jobs += [cfg.jobs[n] for n in a.needs if cfg.jobs[n] not in jobs]
     for j in jobs + aggregates:
         post(f"local/{j.name}", "pending", "queued on Murph")
+    for j in jobs:      # an aggregate never runs itself: it's settled when its jobs end
+        if track is not None:
+            track(j.name, "queued")
     results: dict[str, bool] = {}
     dropped: set[str] = set()
 
+    def started(job: Job) -> None:
+        post(f"local/{job.name}", "pending", "running on Murph")
+        if track is not None:
+            track(job.name, "started")
+
     def one(job: Job) -> None:
         try:
+            one_job(job)
+        finally:
+            if track is not None:
+                track(job.name, "ended")
+
+    def one_job(job: Job) -> None:
+        try:
             ok, summary = run_job(name, sha, job, src, stop, ref, drop, order,
-                                  started=lambda: post(f"local/{job.name}", "pending",
-                                                       "running on Murph"))
+                                  started=lambda: started(job))
         except Superseded as e:
             # Never left pending: a job that won't run says so (RAL-247).
             post(f"local/{job.name}", "error", f"not run: {e}")
@@ -1290,6 +1390,35 @@ class State:
             tmp.replace(self.path)
 
 
+QUEUED_HEAD = "*"   # a head found whose jobs aren't listed yet (it's being fetched)
+
+
+def write_heartbeat(path: Path, at: float, next_poll_at: float,
+                    queued: dict[tuple[str, str], tuple[str, float]], running: int) -> None:
+    """RAL-259: what the watchdog reads to tell a stuck runner from a quiet one. `queued` is each job
+    that hasn't started, as (head key, job) -> (ref, when its head was found), the job QUEUED_HEAD
+    standing for a head whose jobs aren't listed yet; `running` counts the heads being worked on,
+    queued ones included. Written by rename, so it's never read half-written."""
+    oldest = min(queued.items(), key=lambda kv: kv[1][1], default=None)
+    beat = {
+        "at": int(at),
+        "next_poll_at": int(next_poll_at),
+        "pid": os.getpid(),
+        "heads": running,
+        "queued": len(queued),
+        "oldest_queued": None if oldest is None else
+            {"head": oldest[0][0], "job": None if oldest[0][1] == QUEUED_HEAD else oldest[0][1],
+             "ref": oldest[1][0], "since": int(oldest[1][1])},
+    }
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(beat, indent=1) + "\n")
+        tmp.replace(path)
+    except OSError as e:
+        log(f"heartbeat: couldn't write {path}: {e}")
+
+
 # An artifact cargo names for its unit: `<name>-<16 hex>`, with an extension in deps/ (`.d`,
 # `.rlib`, `.rmeta`, `.so`, or none for a binary), a directory in .fingerprint/ and build/.
 # incremental/ is left alone: its names are `<crate>-<base36>`, not a unit's hash, and it's small
@@ -1332,11 +1461,50 @@ def _entry_size(path: Path) -> int:
         return 0
 
 
-def superseded_artifacts(target: Path, now: float, days: float) -> list[tuple[str, list[Path], int]]:
+# A registry crate's source as its dep-info names it: `.../registry/src/<index>/<package>-<version>/`.
+_REGISTRY_SRC = re.compile(r"/registry/src/[^/]+/[^/]+?-(\d+\.\d+\.\d+[^/\s]*)/")
+
+
+def _unit_version(paths: list[Path]) -> str | None:
+    """Which build of a crate a unit is (RAL-261), from its dep-info (`deps/<crate>-<h>.d`, or the
+    `.d` in its build/ folder): a registry crate's version (`1.0.109`); "" for one of the
+    repository's own crates, whose sources are named relative to the workspace and whose hash
+    changes with each checkout; None when it can't be read (no dep-info, as for a build script's
+    run, or a git dependency), and then the unit is left alone."""
+    files = []
+    for p in paths:
+        if p.suffix == ".d" and p.parent.name == "deps":
+            files.append(p)
+        elif p.parent.name == "build" and p.is_dir() and not p.is_symlink():
+            files += sorted(p.glob("*.d"))
+    for f in files:
+        try:
+            first = f.read_text(errors="replace").split("\n", 1)[0]
+        except OSError:
+            continue
+        sources = first.split(": ", 1)[1].split() if ": " in first else []
+        if not sources:
+            continue
+        m = _REGISTRY_SRC.search(sources[0])
+        if m:
+            return m.group(1)
+        if not sources[0].startswith("/"):
+            return ""
+    return None
+
+
+def superseded_artifacts(target: Path, now: float, days: float,
+                         unread: list[str] | None = None) -> list[tuple[str, list[Path], int]]:
     """The artifacts in `target` that a newer build of the same crate has superseded (RAL-256):
     each unit (`<crate>-<hash>`, its files in deps/ and its directories in .fingerprint/ and
     build/) that nothing has written in `days`, of a crate that has a unit
     written within `days`. As (unit, its paths, bytes).
+
+    "The same crate" is its name and version (RAL-261): a lock can hold syn 1.0.109, 2.0.119 and
+    3.0.2 at once (Marshal's main on 12-21), and a fresh 3.x supersedes no 2.x. The version is
+    read from the unit's dep-info ([`_unit_version`]); a unit whose version can't be read is left
+    alone, and named in `unread` if it's unwritten in `days`. The repository's own crates are
+    judged by name alone, as before.
 
     Each commit of a repository builds its own crates again under new hashes, and cargo never
     removes the old ones: on 12-18 marshal/check held 21 to 33 hashes of each of its crates,
@@ -1358,11 +1526,20 @@ def superseded_artifacts(target: Path, now: float, days: float) -> list[tuple[st
                 if key:
                     units.setdefault(key, []).append(e)
         written = {k: max(newest_mtime(p, depth=1) for p in ps) for k, ps in units.items()}
-        latest: dict[str, float] = {}
-        for (crate, _), at in written.items():
-            latest[crate] = max(latest.get(crate, 0.0), at)
+        version = {k: _unit_version(ps) for k, ps in units.items()}
+        latest: dict[tuple[str, str], float] = {}
+        for (crate, digest), at in written.items():
+            v = version[(crate, digest)]
+            if v is not None:
+                latest[(crate, v)] = max(latest.get((crate, v), 0.0), at)
         for (crate, digest), paths in sorted(units.items()):
-            if now - written[(crate, digest)] > horizon and now - latest[crate] <= horizon:
+            if now - written[(crate, digest)] <= horizon:
+                continue
+            v = version[(crate, digest)]
+            if v is None:
+                if unread is not None:
+                    unread.append(f"{crate}-{digest}")
+            elif now - latest[(crate, v)] <= horizon:
                 out.append((f"{crate}-{digest}", paths, sum(_entry_size(p) for p in paths)))
     return out
 
@@ -1397,15 +1574,21 @@ def prune_artifacts(root: Path, repos: dict[str, str], remove: bool = False,
                 done["held"].append(label)
                 continue
             try:
-                found = superseded_artifacts(job_dir, now, days)
+                unread: list[str] = []
+                found = superseded_artifacts(job_dir, now, days, unread)
+                left = f"; {len(unread)} left alone, version unread" if unread else ""
                 if not found:
+                    if unread:
+                        done["targets"][label] = {"units": 0, "gb": 0.0, "unread": len(unread)}
+                        log(f"artifacts: {label}: nothing superseded{left}")
                     continue
                 if not remove:
                     size = sum(n for _, _, n in found)
-                    done["targets"][label] = {"units": len(found), "gb": round(size / 1e9, 1)}
+                    done["targets"][label] = {"units": len(found), "gb": round(size / 1e9, 1),
+                                              "unread": len(unread)}
                     log(f"artifacts: {label}: would remove {len(found)} superseded unit(s), "
-                        f"{size / 1e9:.1f} G, unwritten {days:g} days, of crates rebuilt since; "
-                        f"report only")
+                        f"{size / 1e9:.1f} G, unwritten {days:g} days, of crates rebuilt since"
+                        f"{left}; report only")
                     continue
                 units, size, failed = 0, 0, 0
                 for _, paths, n in found:
@@ -1422,10 +1605,10 @@ def prune_artifacts(root: Path, repos: dict[str, str], remove: bool = False,
                     else:
                         units, size = units + 1, size + n
                 done["targets"][label] = {"units": units, "gb": round(size / 1e9, 1),
-                                          "failed": failed}
+                                          "failed": failed, "unread": len(unread)}
                 log(f"artifacts: {label}: removed {units} superseded unit(s), {size / 1e9:.1f} G, "
                     f"unwritten {days:g} days, of crates rebuilt since"
-                    f"{f'; {failed} failed, left for the next prune' if failed else ''}")
+                    f"{f'; {failed} failed, left for the next prune' if failed else ''}{left}")
             finally:
                 os.close(fd)
     if done["held"]:
@@ -1436,9 +1619,11 @@ def prune_artifacts(root: Path, repos: dict[str, str], remove: bool = False,
 def serve(repos: dict[str, str], gh: GitHub, state: State, once: bool = False,
           prune_root: Path | None = None, prune_remove: bool = False,
           prune_artifacts_remove: bool = False,
-          alarm: TokenAlarm | None = None, sleep=time.sleep, polls: int | None = None) -> None:
+          alarm: TokenAlarm | None = None, sleep=time.sleep, polls: int | None = None,
+          heartbeat: Path | None = None, clock=time.time) -> None:
     """Polls until stopped. `once` is one pass that then waits for its jobs; `polls` (for tests)
-    stops after that many passes."""
+    stops after that many passes. Each pass ends by writing `heartbeat` (RAL-259)."""
+    heartbeat = heartbeat or HEARTBEAT
     alarm = alarm or TokenAlarm()
     forbidden: set[str] = set()     # repositories last answered with a plain 403, said once
     limited = False                 # a 403 rate limit said and not yet lifted
@@ -1447,6 +1632,8 @@ def serve(repos: dict[str, str], gh: GitHub, state: State, once: bool = False,
     # TARGETS, which decides the order, so the pool is wide enough never to hold one back itself.
     running: dict[str, tuple[str, str, Drop]] = {}
     found = itertools.count()       # the order heads were found in: first-come within a class
+    # Each job not started yet (RAL-259): (key, job) -> (ref, when its head was found).
+    queued: dict[tuple[str, str], tuple[str, float]] = {}
     pool = concurrent.futures.ThreadPoolExecutor(max_workers=64)
     log(f"ci-local watching {', '.join(repos.values())} every {POLL_SECONDS}s; "
         f"slots from {SLOTS_FILE} (default {DEFAULT_SLOTS}); logs under {ROOT}")
@@ -1465,9 +1652,20 @@ def serve(repos: dict[str, str], gh: GitHub, state: State, once: bool = False,
         except Exception as e:
             log(f"artifacts: prune failed: {e!r}")
 
-    def work(name: str, full: str, sha: str, key: str, ref: str, drop: Drop, order: int) -> None:
+    def tracker(key: str, ref: str, found_at: float):
+        def track(job: str, event: str) -> None:
+            if event == "queued":
+                queued.pop((key, QUEUED_HEAD), None)
+                queued[(key, job)] = (ref, found_at)
+            else:
+                queued.pop((key, job), None)
+        return track
+
+    def work(name: str, full: str, sha: str, key: str, ref: str, drop: Drop, order: int,
+             found_at: float) -> None:
         try:
-            ok = run_commit(name, full, sha, gh, stop, ref=ref, drop=drop, order=order)
+            ok = run_commit(name, full, sha, gh, stop, ref=ref, drop=drop, order=order,
+                            track=tracker(key, ref, found_at))
             if drop.is_set():
                 state.mark(key, f"dropped: {drop.reason}")
             else:
@@ -1478,6 +1676,8 @@ def serve(repos: dict[str, str], gh: GitHub, state: State, once: bool = False,
             log(f"{key}: {e!r}")
             state.mark(key, f"error: {e}")
         finally:
+            for k in [k for k in list(queued) if k[0] == key]:
+                queued.pop(k, None)
             running.pop(key, None)
 
     try:
@@ -1486,6 +1686,7 @@ def serve(repos: dict[str, str], gh: GitHub, state: State, once: bool = False,
             if wait:
                 log(f"rate limit: {gh.remaining} requests left; backing off {int(wait)}s "
                     f"until GitHub's reset")
+                write_heartbeat(heartbeat, clock(), clock() + wait, dict(queued), len(running))
                 sleep(wait)
                 log("rate limit: resuming")
             if time.time() - pruned_at >= PRUNE_EVERY:
@@ -1563,11 +1764,15 @@ def serve(repos: dict[str, str], gh: GitHub, state: State, once: bool = False,
                     log(f"{key} ({h['ref']}): queued")
                     drop = Drop()
                     running[key] = (name, h["ref"], drop)
-                    pool.submit(work, name, full, h["sha"], key, h["ref"], drop, next(found))
+                    found_at = clock()
+                    queued[(key, QUEUED_HEAD)] = (h["ref"], found_at)
+                    pool.submit(work, name, full, h["sha"], key, h["ref"], drop, next(found),
+                                found_at)
             if repos and len(barred) == len(repos):
                 # Every repository forbidden: that's the token, whatever the code says.
                 pause = alarm.refused("every repository",
                                       RuntimeError("HTTP 403 on every repository"))
+            write_heartbeat(heartbeat, clock(), clock() + pause, dict(queued), len(running))
             if once:
                 break
             if polls is not None:

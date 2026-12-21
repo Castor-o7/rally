@@ -188,7 +188,20 @@ folders are named `<crate>-<base36>`, not by a unit's hash, and it's small (4K i
 A unit goes when **nothing has written it in 3 days and its crate has a unit written within them**: a newer
 build of the same crate has replaced it. A crate with nothing written lately is left whole, because a
 dependency that hasn't changed is never rewritten yet is used by every build (the disk is mounted
-`noatime`, so the written time is all there is). If a unit still in use is removed, the cost is a rebuild,
+`noatime`, so the written time is all there is).
+
+**The same crate is its name and version** (RAL-261). A lock can hold several versions of a crate at once
+(Marshal's main on 12-21: syn 1.0.109, 2.0.119 and 3.0.2), and a fresh 3.x replaces no 2.x: judged by name
+alone, the prune listed every old syn 2.x and 1.x that main still used, a near-cold rebuild the next run. The
+version is read from the unit's dep-info (`deps/<crate>-<h>.d`, or the `.d` in its `build/` folder), from the
+registry path of its sources (`.../registry/src/<index>/syn-2.0.119/...`). The repository's own crates, whose
+sources are named relative to the workspace, are judged by name, as their hash changes with each checkout. A
+unit whose version can't be read (a build script's run, which has no dep-info, or a git dependency) is left
+alone, and the line counts them: `...; N left alone, version unread`. On 12-21 this took marshal/check's
+report from 596 units, 22.0 G, to 342 units, 21.0 G, with 464 left alone (3.2 G, 2.8 G of it the git
+dependency `autosocket`).
+
+If a unit still in use is removed, the cost is a rebuild,
 never a wrong result: cargo rebuilds whatever its fingerprint or output is missing. Each target is pruned
 only under its target lock, as above: one a run holds is skipped, and the line says "kept, in use". A
 unit counts as removed only once all of it is gone; one that couldn't be removed is said on the line as
@@ -223,6 +236,16 @@ later ones (RAL-247). Now:
   such job's status is closed as `error`, "not run: superseded by <head>" (or "... is no longer open"),
   never left pending, and so is an aggregate that needed it. A job already running finishes. A commit that
   is still some head (main's, or another pull request's) is kept.
+- **Slots go in order too** (RAL-260): main's runs first, then pull requests, each first-come by when it
+  began to wait for a slot, and a slot given back wakes the waiters at once. Before, a waiter looked every
+  5 s, and the next job of the directory whose job had just ended took the freed slot in the same second:
+  on 12-21 two busy directories' chains kept both slots to themselves and no marshal/check started for 13
+  minutes with 20 queued.
+- **A job takes its directory's turn, then a slot, then the directory's file lock**, so a job waiting for a
+  slot holds no target lock, and the artifact prune can work in its directory meanwhile. If the lock is
+  held outside the queue (a run by hand, or a process a run left behind), the job gives its slot back
+  while it waits, and queues for one again when the lock is free. A head dropped while its job waits for
+  a slot gives the slot and its turn back and never starts.
 - A job's status says "queued on Murph" while it waits and "running on Murph" once it has its turn and a
   slot.
 - **The journal says each change in how many jobs are waiting**, with how many per directory
@@ -274,6 +297,43 @@ the poller does, said once, not once a poll:
 - **It logs changes, not polls**: refused, the alarm raised or closed, answered again.
 
 The `rally` it runs is the one on the unit's `PATH`, or `CI_LOCAL_RALLY`.
+
+## When the runner stops (RAL-259)
+
+Since 12-21 the `local/*` statuses gate merges on rally and marshal, so a runner that has stopped, or
+is running but stuck, holds every merge. A watchdog checks it every 5 minutes, from its own timer,
+and reads only: it never restarts the runner.
+
+- **The heartbeat.** At the end of every poll, and before a rate-limit backoff, the runner writes
+  `heartbeat.json` under its root (`~/.cache/ci`, or `CI_LOCAL_HEARTBEAT`) by rename: when it
+  polled, when the next poll is due, how many heads it's working on, and the job that has waited
+  longest without starting: its head, its name, and when its head was found. It's per job, not per
+  head: on 12-21 marshal main's one-second `dependency-audit` ran at once while its `check` waited
+  from 10:53 to past 11:16, and a per-head queue would have called that head started.
+- **What's a problem**: `ci-local.service` isn't active; the heartbeat is missing, or its next poll
+  is more than `STALE_AFTER` (5 minutes) overdue; or a job has waited more than `QUEUE_LIMIT`
+  (45 minutes; a check takes about 5, and a full queue on 12-21 about 25) without starting. A long backoff isn't a stall: the heartbeat says when the next
+  poll is due.
+- **One item, raised once.** While there's a problem it keeps one urgent action in the operator's
+  Rally inbox, under the team `ci-local-watchdog`, and tells the watchman through Marshal
+  (`marshal-shim tell`), once as it goes up and once as it clears. It closes its own item when the
+  problem clears, and only its own: the number is kept in
+  `~/.local/state/ci-local-watchdog/alarm.json`. It never touches the runner's token alarm. A
+  raise, close or message that fails is tried again on the next run.
+- **Who the watchman is** is read at each run, never written into the unit, since nicknames change
+  at every restart: as `rally digest` does, the designated name (`rally designation`) is followed
+  through the open rally's `--succeeds` session records to a nickname on Marshal's roster (`rally
+  roster`). The inbox item never depends on it: when none resolves, or the message fails, the item's
+  note says so, and the message is tried again on the next run. `WATCHMAN` overrides it.
+- **Status**: `~/.local/state/ci-local-watchdog/status.json`, in marshal-pin-check's shape
+  (`at_ms`, `ok`, `problems`, `alarms`), for the lamplighter's health report.
+- **Install (Josh)**, from a merged main, after the runner itself is updated (its heartbeat comes
+  with this change):
+  ```bash
+  install -D -m 644 -t ~/.local/share/ci-local scripts/ci-local/ci_local_watchdog.py && install -D -m 644 -t ~/.config/systemd/user deploy/murph/ci-local-watchdog.{service,timer} && systemctl --user daemon-reload && systemctl --user enable --now ci-local-watchdog.timer
+  ```
+
+Settings are environment variables, listed in `scripts/ci-local/ci_local_watchdog.py`.
 
 ## Releases, and the macOS and Windows jobs
 

@@ -30,9 +30,11 @@ atexit.register(shutil.rmtree, _SCRATCH, True)
 os.environ["CI_LOCAL_ROOT"] = os.path.join(_SCRATCH, "ci")
 os.environ["CI_LOCAL_SLOTS_FILE"] = os.path.join(_SCRATCH, "slots")
 os.environ["CI_LOCAL_TARGET_CAP_FILE"] = os.path.join(_SCRATCH, "target-cap")
+os.environ.pop("CI_LOCAL_HEARTBEAT", None)      # RAL-259: under the scratch ROOT, never the live one
 import ci_local  # noqa: E402
 
 assert not str(ci_local.ROOT).startswith(str(Path.home() / ".cache" / "ci")), ci_local.ROOT
+assert ci_local.HEARTBEAT.parent == ci_local.ROOT, ci_local.HEARTBEAT
 
 
 # RAL-248: every directory any test here removes, through shutil.rmtree or os.rmdir, must be inside
@@ -1104,6 +1106,165 @@ class PruneTargetsTests(unittest.TestCase):
         self.assertAlmostEqual(ci_local.last_used(stamp.parent), time.time(), delta=5)
 
 
+class SlotOrderTests(unittest.TestCase):
+    """RAL-260: slots go in order, main first, not to whoever looks first; a job waiting for a slot
+    holds no target lock."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(dir=_SCRATCH)
+        self.logged = []
+        self.patches = [mock.patch.object(ci_local, "ROOT", Path(self.tmp.name)),
+                        mock.patch.object(ci_local, "slot_count", lambda play: 2),
+                        mock.patch.object(ci_local, "playing", lambda: False),
+                        mock.patch.object(ci_local, "mem_available_kb", lambda: 1 << 40),
+                        mock.patch.object(ci_local, "log",
+                                          lambda *parts: self.logged.append(" ".join(map(str, parts)))),
+                        mock.patch.object(ci_local, "TARGETS", ci_local.TargetQueue())]
+        if hasattr(ci_local, "SlotQueue"):
+            self.patches.append(mock.patch.object(ci_local, "SLOTS", ci_local.SlotQueue()))
+        for m in self.patches:
+            m.start()
+        self.stop = threading.Event()
+
+    def tearDown(self):
+        self.stop.set()
+        for m in reversed(self.patches):
+            m.stop()
+        self.tmp.cleanup()
+
+    def _until(self, cond, secs=10):
+        deadline = time.time() + secs
+        while not cond() and time.time() < deadline:
+            time.sleep(0.01)
+        return cond()
+
+    def test_two_busy_directories_dont_hand_their_slots_to_their_own_successors(self):
+        """Today's starvation, 12-21: rally/check's and marshal/conformance's chains held both
+        slots, each job's successor in the same directory taking the slot it gave back, while
+        marshal/check waited from 10:52:59 to past 11:06. Here a third directory's job, waiting
+        while the two chains hold both slots, has the third slot given out."""
+        starts, lock = [], threading.Lock()
+
+        def chain(repo, job, n):
+            for _ in range(n):
+                with ci_local.TARGETS.turn(repo, job, "main", None, self.stop), \
+                        ci_local.Slot(self.stop):
+                    with lock:
+                        starts.append(f"{repo}/{job}")
+                    time.sleep(0.1)
+        chains = [threading.Thread(target=chain, args=("rally", "check", 6)),
+                  threading.Thread(target=chain, args=("marshal", "conformance", 6))]
+        for t in chains:
+            t.start()
+        self.assertTrue(self._until(lambda: len(starts) >= 2))
+        starved = threading.Thread(target=chain, args=("marshal", "check", 1))
+        starved.start()
+        for t in chains + [starved]:
+            t.join(20)
+        self.assertLessEqual(starts.index("marshal/check"), 3, starts)
+
+    def test_main_first_then_first_come(self):
+        held = [ci_local.Slot(self.stop).__enter__() for _ in range(2)]
+        got = []
+
+        def wait(label, ref):
+            with ci_local.Slot(self.stop, ref):
+                got.append(label)
+        threads = []
+        for label, ref in (("pr-early", "pull/8"), ("pr-late", "pull/9"), ("main", "main")):
+            t = threading.Thread(target=wait, args=(label, ref))
+            t.start()
+            threads.append(t)
+            self.assertTrue(self._until(lambda: ci_local.SLOTS.depth() == len(threads)))
+        held[0].__exit__(None, None, None)
+        for t in threads:
+            t.join(10)
+        held[1].__exit__(None, None, None)
+        self.assertEqual(got, ["main", "pr-early", "pr-late"])
+
+    def test_a_job_waiting_for_a_slot_holds_no_target_lock(self):
+        held = [ci_local.Slot(self.stop).__enter__() for _ in range(2)]
+        ran = threading.Event()
+
+        def job():
+            with ci_local.TARGETS.turn("marshal", "check", "main", None, self.stop), \
+                    ci_local.slot_then_target("marshal", "check", self.stop):
+                ran.set()
+        t = threading.Thread(target=job)
+        t.start()
+        self.assertTrue(self._until(lambda: ci_local.SLOTS.depth() == 1))
+        fd = ci_local.target_free(ci_local.ROOT, "marshal", "check")
+        self.assertIsNotNone(fd, "waiting for a slot, it holds the turn but not the file lock")
+        os.close(fd)
+        held[0].__exit__(None, None, None)
+        t.join(10)
+        held[1].__exit__(None, None, None)
+        self.assertTrue(ran.is_set())
+
+    def test_a_head_dropped_while_waiting_for_a_slot_never_starts(self):
+        """12-21, 11:10: #187's old head, dropped at 10:54:32 while its check held its turn and
+        waited for a slot, ran when slots opened. Now it leaves with Superseded, slot and turn
+        given back."""
+        held = [ci_local.Slot(self.stop).__enter__() for _ in range(2)]
+        drop, got = ci_local.Drop(), []
+
+        def job():
+            try:
+                with ci_local.TARGETS.turn("marshal", "check", "pull/187", drop, self.stop), \
+                        ci_local.slot_then_target("marshal", "check", self.stop, "pull/187", drop):
+                    got.append("ran")
+            except ci_local.Superseded as e:
+                got.append(f"dropped: {e}")
+        t = threading.Thread(target=job)
+        t.start()
+        self.assertTrue(self._until(lambda: ci_local.SLOTS.depth() == 1))
+        drop.drop("superseded by bbbbbbbbbbbb")
+        t.join(10)
+        self.assertEqual(got, ["dropped: superseded by bbbbbbbbbbbb"])
+        self.assertEqual(ci_local.SLOTS.depth(), 0)
+        for s in held:
+            s.__exit__(None, None, None)
+        with ci_local.TARGETS.turn("marshal", "check", "main", None, self.stop), \
+                ci_local.slot_then_target("marshal", "check", self.stop) as (slot, fd):
+            pass                                    # its turn and target were given back
+
+    def test_a_head_dropped_as_it_wins_its_slot_gives_it_back(self):
+        drop = ci_local.Drop()
+        real = ci_local.target_free
+
+        def free_then_drop(*a):
+            drop.drop("superseded by cccccccccccc")
+            return real(*a)
+        with mock.patch.object(ci_local, "target_free", free_then_drop):
+            with self.assertRaises(ci_local.Superseded):
+                with ci_local.slot_then_target("marshal", "check", self.stop, "pull/187", drop):
+                    self.fail("a dropped head started")
+        both = [ci_local.Slot(self.stop).__enter__() for _ in range(2)]     # slot given back
+        for s in both:
+            s.__exit__(None, None, None)
+        fd = ci_local.target_free(ci_local.ROOT, "marshal", "check")       # and the lock
+        self.assertIsNotNone(fd)
+        os.close(fd)
+
+    def test_a_target_held_outside_the_queue_gives_the_slot_back_while_it_waits(self):
+        outside = ci_local.target_free(ci_local.ROOT, "marshal", "check")    # a leaked child, say
+        ran = threading.Event()
+
+        def job():
+            with ci_local.slot_then_target("marshal", "check", self.stop) as (slot, fd):
+                ran.set()
+        t = threading.Thread(target=job)
+        t.start()
+        self.assertTrue(self._until(lambda: any("has the target directory" in l for l in self.logged)))
+        both = [ci_local.Slot(self.stop).__enter__() for _ in range(2)]     # both free meanwhile
+        for s in both:
+            s.__exit__(None, None, None)
+        self.assertFalse(ran.is_set())
+        os.close(outside)
+        t.join(15)
+        self.assertTrue(ran.is_set())
+
+
 class PruneArtifactsTests(unittest.TestCase):
     """RAL-256: inside a target, the units of a crate rebuilt since, unwritten for `days`, are
     removed, and nothing else. Every call names its own temp root."""
@@ -1122,19 +1283,27 @@ class PruneArtifactsTests(unittest.TestCase):
         ci_local.log = self.old
         self.tmp.cleanup()
 
-    def unit(self, target, crate, package, digest, days_ago, lib=False, profile="debug"):
+    def unit(self, target, crate, package, digest, days_ago, lib=False, profile="debug",
+             version=None, dep_info=None):
         """One cargo unit as cargo lays it out: its deps/ file (a test binary, or a library's
         `lib<crate>-<h>.rlib` and `.rmeta`), its `.d`, its .fingerprint/ folder under the package's
-        name, all written `days_ago`."""
+        name, all written `days_ago`. The `.d` names the sources as cargo does: a registry crate's
+        by absolute path with its version, the repository's own (no `version`) relative to the
+        workspace; `dep_info` writes that text instead."""
         p = target / profile
         made = []
         for sub in ("deps", ".fingerprint"):
             (p / sub).mkdir(parents=True, exist_ok=True)
         names = [f"lib{crate}-{digest}.rlib", f"lib{crate}-{digest}.rmeta"] if lib else [f"{crate}-{digest}"]
-        for n in names + [f"{crate}-{digest}.d"]:
+        for n in names:
             f = p / "deps" / n
             f.write_bytes(os.urandom(4096))
             made.append(f)
+        d = p / "deps" / f"{crate}-{digest}.d"
+        src = (f"/home/u/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/{package}-{version}/src/lib.rs"
+               if version else f"crates/{package}/src/lib.rs")
+        d.write_text(dep_info if dep_info is not None else f"{d}: {src}\n\n{src}:\n")
+        made.append(d)
         fp = p / ".fingerprint" / f"{package}-{digest}"
         fp.mkdir()
         (fp / "output").write_text("x")
@@ -1199,6 +1368,41 @@ class PruneArtifactsTests(unittest.TestCase):
         self.assertFalse(any(p.exists() for p in gone))
         self.assertIn("marshal/check: removed 1 superseded unit(s)", self.logged[-1])
         self.assertIn("; 1 failed, left for the next prune", self.logged[-1])
+
+    def test_a_crate_is_judged_by_name_and_version(self):
+        """RAL-261, Marshal main's lock on 12-21: syn 1.0.109, 2.0.119 and 3.0.2, getrandom 0.3.4 and
+        0.4.3. A fresh 3.x supersedes old 3.x units and never a 2.x or 1.x that main still uses."""
+        t = self.target()
+        syn1 = self.unit(t, "syn", "syn", "1" * 16, 40, lib=True, version="1.0.109")
+        syn2 = self.unit(t, "syn", "syn", "2" * 16, 40, lib=True, version="2.0.119")
+        syn3_old = self.unit(t, "syn", "syn", "3" * 16, 40, lib=True, version="3.0.2")
+        syn3 = self.unit(t, "syn", "syn", "4" * 16, 0, lib=True, version="3.0.2")
+        gr3 = self.unit(t, "getrandom", "getrandom", "5" * 16, 40, lib=True, version="0.3.4")
+        gr4_old = self.unit(t, "getrandom", "getrandom", "6" * 16, 40, lib=True, version="0.4.3")
+        gr4 = self.unit(t, "getrandom", "getrandom", "7" * 16, 1, lib=True, version="0.4.3")
+        done = ci_local.prune_artifacts(self.root, self.REPOS, remove=True, now=self.now)
+        self.assertEqual(done["targets"]["marshal/check"]["units"], 2, done)
+        self.assertFalse(any(p.exists() for p in syn3_old + gr4_old))
+        self.assertTrue(all(p.exists() for p in syn1 + syn2 + syn3 + gr3 + gr4),
+                        "an old 2.x or 1.x is another crate's build, not superseded by a 3.x")
+
+    def test_a_unit_whose_version_cant_be_read_is_left_alone_and_said(self):
+        t = self.target()
+        new = self.unit(t, "syn", "syn", "1" * 16, 0, lib=True, version="2.0.119")
+        garbled = self.unit(t, "syn", "syn", "2" * 16, 40, lib=True, dep_info="\x00\x01 not dep-info")
+        gitdep = self.unit(t, "autosocket", "autosocket", "3" * 16, 40, dep_info=(
+            "x: /home/u/.cargo/git/checkouts/autosocket-0a1b2c3d/4e5f6a7/src/lib.rs\n"))
+        self.unit(t, "autosocket", "autosocket", "4" * 16, 0, dep_info=(
+            "x: /home/u/.cargo/git/checkouts/autosocket-0a1b2c3d/9e9e9e9/src/lib.rs\n"))
+        run = t / "debug" / "build" / "syn-5555555555555555"        # a build script's run: no .d
+        run.mkdir(parents=True)
+        (run / "output").write_text("cargo:rustc-cfg=x\n")
+        os.utime(run / "output", (self.now - 40 * 86400,) * 2)
+        os.utime(run, (self.now - 40 * 86400,) * 2)
+        done = ci_local.prune_artifacts(self.root, self.REPOS, remove=True, now=self.now)
+        self.assertEqual(done["targets"]["marshal/check"], {"units": 0, "gb": 0.0, "unread": 3}, done)
+        self.assertTrue(all(p.exists() for p in new + garbled + gitdep) and run.exists())
+        self.assertIn("artifacts: marshal/check: nothing superseded; 3 left alone, version unread", self.logged)
 
     def test_a_target_a_run_holds_is_skipped_and_said(self):
         t = self.target()
@@ -1385,7 +1589,8 @@ class FivePushesTests(unittest.TestCase):
         ci_local.TARGETS = ci_local.TargetQueue()
         ran, dropped = [], []
 
-        def run_commit(name, full, sha, gh, stop=None, only=None, ref="main", drop=None, order=None):
+        def run_commit(name, full, sha, gh, stop=None, only=None, ref="main", drop=None, order=None,
+                       track=None):
             # The real run_commit's queueing: one job, `check`, waiting its turn.
             try:
                 with ci_local.TARGETS.turn(name, "check", ref, drop, stop, order):
@@ -1504,6 +1709,131 @@ class EndToEndTests(unittest.TestCase):
             self.assertIn("fine", (logs / "good.log").read_text())
             self.assertIn("broken", (logs / "bad.log").read_text())
             self.assertIn("# exit 124", (logs / "slow.log").read_text())
+
+
+class HeartbeatTests(unittest.TestCase):
+    """RAL-259: each poll ends with a heartbeat saying when the next is due and what's queued."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.beat = Path(self.tmp.name) / "heartbeat.json"
+        old = ci_local.run_commit
+        self.addCleanup(setattr, ci_local, "run_commit", old)
+        old_log = ci_local.log
+        ci_local.log = lambda *parts: None
+        self.addCleanup(setattr, ci_local, "log", old_log)
+
+    def test_a_starving_check_is_named_though_its_head_s_short_job_ran(self):
+        # 12-21: marshal main's one-second dependency-audit ran at once while its check waited from
+        # 10:53 to past 11:16. The queue is per job, so the heartbeat names the check.
+        key = "rally@" + "b" * 40
+        go, listed, done = threading.Event(), threading.Event(), threading.Event()
+
+        def run_commit(name, full, sha, gh, stop=None, only=None, ref="main", drop=None,
+                       order=None, track=None):
+            go.wait(10)          # fetched: its jobs are listed and queued
+            track("dependency-audit", "queued")
+            track("check", "queued")
+            track("dependency-audit", "started")
+            track("dependency-audit", "ended")
+            listed.set()
+            done.wait(10)        # check still waits its turn
+            track("check", "started")
+            track("check", "ended")
+            return True
+        ci_local.run_commit = run_commit
+        beats = []
+        now = [1000.0]
+
+        class Gh:
+            def backoff_seconds(self):
+                return 0.0
+
+            def heads(self, full):
+                return [{"sha": "b" * 40, "ref": "pull/7", "fork": False}]
+
+        def sleep(pause):
+            beats.append(json.loads(self.beat.read_text()))
+            if len(beats) == 1:
+                go.set()
+                listed.wait(10)
+            now[0] += pause
+        state = ci_local.State(Path(self.tmp.name) / "s.json")
+        alarm = ci_local.TokenAlarm(Path(self.tmp.name) / "alarm.json", inbox=lambda *a: {})
+        t = threading.Thread(target=ci_local.serve, args=({"rally": "x/rally"}, Gh(), state),
+                             kwargs=dict(alarm=alarm, sleep=sleep, polls=3, heartbeat=self.beat,
+                                         clock=lambda: now[0]))
+        t.start()
+        # serve waits for its jobs on the way out: let the run finish once the polls are done.
+        while t.is_alive() and len(beats) < 2:
+            time.sleep(0.01)
+        done.set()
+        t.join(10)
+        self.assertFalse(t.is_alive())
+        first, second = beats[0], beats[1]
+        self.assertEqual(first["at"], 1000)
+        self.assertEqual(first["next_poll_at"], 1060)
+        self.assertEqual(first["heads"], 1)
+        # Found, its jobs not listed yet: the head itself is what's queued.
+        self.assertEqual(first["queued"], 1)
+        self.assertEqual(first["oldest_queued"],
+                         {"head": key, "job": None, "ref": "pull/7", "since": 1000})
+        # Its short job ran and ended; its check hasn't started, and is named, since the head was
+        # found.
+        self.assertEqual(second["queued"], 1)
+        self.assertEqual(second["heads"], 1)
+        self.assertEqual(second["oldest_queued"],
+                         {"head": key, "job": "check", "ref": "pull/7", "since": 1000})
+        self.assertEqual(second["next_poll_at"], second["at"] + 60)
+
+    def test_run_commit_tracks_each_job_queued_started_and_ended(self):
+        cfg = ci_local.RepoConfig(workflows=[], jobs={
+            "dependency-audit": ci_local.Job("dependency-audit", run="true"),
+            "check": ci_local.Job("check", run="true"),
+            "all": ci_local.Job("all", needs=["dependency-audit", "check"]),
+        })
+        saved = {n: getattr(ci_local, n) for n in
+                 ("mirror", "fetch", "predates_local_ci", "read_config_at", "drift_at", "run_job")}
+        self.addCleanup(lambda: [setattr(ci_local, n, f) for n, f in saved.items()])
+        ci_local.mirror = lambda name, full: Path(self.tmp.name)
+        ci_local.fetch = lambda path, sha: None
+        ci_local.predates_local_ci = lambda src, sha: False
+        ci_local.read_config_at = lambda src, sha: cfg
+        ci_local.drift_at = lambda src, sha, public=None: []
+
+        def run_job(name, sha, job, src, stop, ref="main", drop=None, order=None, started=None):
+            if job.name == "check":
+                raise ci_local.Superseded("superseded by " + "c" * 12)   # never started
+            started()
+            return True, "passed"
+        ci_local.run_job = run_job
+        tracked = []
+        ci_local.run_commit("rally", "x/rally", "b" * 40, None, threading.Event(),
+                            track=lambda job, event: tracked.append((job, event)))
+        by_job = {}
+        for job, event in tracked:
+            by_job.setdefault(job, []).append(event)
+        self.assertEqual(by_job, {"dependency-audit": ["queued", "started", "ended"],
+                                  "check": ["queued", "ended"]})
+
+    def test_a_backoff_says_when_the_next_poll_is_due(self):
+        class Gh:
+            remaining = 12
+
+            def backoff_seconds(self):
+                return 1800.0
+
+            def heads(self, full):
+                return []
+        beats = []
+        state = ci_local.State(Path(self.tmp.name) / "s.json")
+        alarm = ci_local.TokenAlarm(Path(self.tmp.name) / "alarm.json", inbox=lambda *a: {})
+        ci_local.serve({"rally": "x/rally"}, Gh(), state, alarm=alarm, polls=1,
+                       sleep=lambda _: beats.append(json.loads(self.beat.read_text())),
+                       heartbeat=self.beat, clock=lambda: 5000.0)
+        # Written before the long sleep, so the watchdog doesn't count the backoff as a stall.
+        self.assertEqual(beats[0]["next_poll_at"], 5000 + 1800)
 
 
 if __name__ == "__main__":

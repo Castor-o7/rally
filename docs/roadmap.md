@@ -1930,6 +1930,20 @@ principles named were durable, accurate and reactive. Found in rally 0x7 by plus
   minutes in each. Note: Rally decodes the roster with `marshal-entities` 0.60.2, so Castor-only fields such as
   `last_heard_at` are dropped; moving that pin to a Castor commit would bring Marshal's myko fork beside Rally's
   crates.io myko, so a Castor-only field is read beside the crate (as `marshal_rooms` does) instead.
+- [ ] **RAL-259: A watchdog says when the local CI runner stops or sticks.** From the watchman (12-21): on Josh's
+  word the local runner's `local/*` statuses are what lets a pull request merge on rally and marshal, and nothing
+  noticed if it stopped (only a cockpit lamp) or kept running but stopped getting anywhere. A refused token already
+  raises an item (RAL-236). Done when: `ci_local.py` writes a heartbeat by rename at the end of every poll (when,
+  when the next poll is due, how many heads it's working on, and the oldest job not started, by head and job
+  name, and since when: per job, since on 12-21 a head's one-second job ran while its check starved); `ci_local_watchdog.py`, from a 5-minute user timer on marshal-pin-check's pattern, finds a problem
+  when `ci-local.service` isn't active, the heartbeat is missing or its due poll is over `STALE_AFTER` late, or a
+  job has waited over `QUEUE_LIMIT` (45 minutes); while there is one it keeps one urgent action in the operator's inbox, raised
+  once and closed by the watchdog when it clears, and tells the watchman through Marshal once as it goes up and
+  once as it clears, finding it at run time as `rally digest` does (the designation, followed through the open
+  rally's `--succeeds` records to a nickname on the roster), the item's note saying when none resolves or the
+  message fails; it never closes the runner's token alarm; the service and timer are in `deploy/murph` with
+  the install line for Josh; tested for each problem, for not raising or telling twice, for a raise Rally can't
+  take, and for clearing.
 - [ ] **RAL-258: A team at its usage limit is said to be limited, with its reset, not "can't be woken".** From
   rugged-gull's usage-limited proposal and the cockpit states page (12-20): a session whose turn ends on the usage
   limit is parked (Marshal's MAR-165, `wake: limited`), and Rally called its team "can't be woken", "agent may be
@@ -1986,3 +2000,24 @@ principles named were durable, accurate and reactive. Found in rally 0x7 by plus
   live ledger; the real restore gains a version check before the services start. A run from before
   this fails rather than passing unproven. Tested on scratch clusters only, with
   a real rally ledger, stand-ins for Marshal's binaries, and the real ones on Murph.
+- [ ] **RAL-260: ci-local hands out slots in order, and a job waiting for a slot holds no target lock.** Found
+  by the lamplighter (12-21, 11:06): a job took its directory's turn, then its target lock, then waited for a
+  slot, looking every 5 s; when a job ended, the next job of the same directory got its turn and took the
+  freed slot in the same second. With 2 slots, rally/check's and marshal/conformance's chains handed their
+  slots on to their own successors, and no marshal/check started from 10:52:59 to 11:06 with 20 queued; and
+  every waiter held its target lock, so the artifact prune (RAL-256) read every target as in use. Done when:
+  slots go to waiters in order, main's runs first, then pull requests, each first-come by when it began to
+  wait for a slot, and a slot given back wakes the waiters at once; the target lock is taken after the slot,
+  the directory's turn still keeping its runs one at a time; a target held outside the queue (a run by hand,
+  or a process a run left behind) has the slot given back while it waits; a head dropped while its job waits
+  for a slot gives the slot and turn back and never starts (11:10: #187's old head, dropped at 10:54:32, ran
+  its check ahead of main's when slots opened); and a test of today's shape (two busy chains, 2 slots, a
+  third directory waiting) fails without the change.
+- [ ] **RAL-261: The artifact prune judges a registry crate by name and version.** From petite-alder's read of
+  the first live report (12-21): RAL-256 called a unit superseded when its crate *name* had a newer unit, but
+  Marshal main's lock holds syn 1.0.109, 2.0.119 and 3.0.2 and getrandom 0.3.4 and 0.4.3, so a fresh syn 3.x
+  listed every old 2.x and 1.x that main still used (23 units; a near-cold rebuild of marshal/check). Done
+  when: a registry unit is judged against units of its own name and version, read from the registry path in
+  its dep-info; the repository's own crates keep the rule by name; a unit whose version can't be read (a
+  build script's run, a git dependency) is left alone and counted on the line; tested with syn 1/2/3 and
+  getrandom 0.3/0.4 as main's lock has them and with unreadable dep-info; and the report rerun on Murph.
