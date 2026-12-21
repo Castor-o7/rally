@@ -27,10 +27,11 @@ fn repeated(roadmap: &str) -> BTreeMap<String, usize> {
 
 /// The last story whose entry may be appended to docs/roadmap.md itself: every later one is a
 /// file under docs/roadmap.d (RAL-251). It's the highest story reserved when RAL-251 merged, not
-/// RAL-251 itself: the stories reserved before it (RAL-252 to 258) were written to append to the
+/// RAL-251 itself: the stories reserved before it (RAL-252 to 262) were written to append to the
 /// file, and some merged first, so their entries stay where they are, blame dates and all, and an
-/// open pull request among them needs no change.
-const LAST_IN_THE_FILE: u64 = 258;
+/// open pull request among them needs no change. (258 when first written; RAL-259 to 262 were
+/// reserved and merged, appended to the file, while RAL-251 was held for the service roll.)
+const LAST_IN_THE_FILE: u64 = 262;
 
 const ROADMAP: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/docs/roadmap.md");
 const STORIES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/docs/roadmap.d");
