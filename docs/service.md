@@ -46,6 +46,7 @@ Records that end the rollback window, because a binary older than the one named 
 | `batch start` or `batch end` (a `batch_start` or `batch_end`) | not yet deployed | RAL-157 |
 | a write's idempotency key (`source.request`), once `--request-keys` is on | not yet deployed | RAL-224 |
 | a submit's `diff`, once `--submit-diffs` is on | not yet deployed | RAL-226 |
+| a `merge` with `on_behalf` (`rally merge --on-behalf`) | not yet deployed | RAL-262 |
 
 Before rolling back to a binary older than the story that added one, check that none has been written.
 
@@ -221,6 +222,12 @@ restart of the team's session (`rally rally-session add <new> --succeeds <old>`,
 or when the record says `"on_behalf": true` (`rally --on-behalf ...`), which the history keeps. A backfill is
 checked as whoever entered it. Names are declared, so this catches mistakes, not a session set on passing as
 another (docs/trust.md); `--db` writes on the host aren't checked, as for `--rally-openers`.
+
+A `merge` follows the same rule, by the team holding the story (RAL-262): a merge of a story another team holds
+is refused with a 403 naming `--on-behalf`, unless the name is that team's confirmed restart or the record says
+`"on_behalf": true` (`rally merge <STORY> --commit <sha> --on-behalf`), which the history keeps. That's the path
+for a merge landed for a team that has stopped, such as one at its usage limit. A story nobody holds is anyone's
+to merge, as before. Only new writes are checked: merges already in the ledger replay as they are.
 
 Rolling back past RAL-77 drops the check, so any credential can open a rally again; nothing it records needs a
 newer binary to read.

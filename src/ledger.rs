@@ -178,7 +178,8 @@ pub enum Change {
     },
     /// The story's work was merged at a commit (RAL-33). Merged is independent of Verified: it's
     /// allowed in any state and changes none. It names no merger, since every session shares one
-    /// GitHub account, so the record's source says only who recorded it.
+    /// GitHub account, so the record's source says only who recorded it. The team holding the
+    /// story records it, or someone else says it's on that team's behalf (RAL-262).
     Merge {
         story: String,
         commit: String,
@@ -186,6 +187,10 @@ pub enum Change {
         /// the commit is on the repository's default branch.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         unconfirmed: bool,
+        /// Recorded by someone other than the team holding the story, who says so (RAL-262, as
+        /// RAL-215).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        on_behalf: bool,
     },
     /// A reader records that they read the commit merged for a Verified story when it differs
     /// from the commits the verification in force covers (RAL-85), such as a head that took a merge
@@ -1303,6 +1308,13 @@ pub enum LedgerError {
         name: String,
         team: String,
     },
+    /// A new merge of a story another team holds, by a name that isn't that team nor a confirmed
+    /// restart of it, and that doesn't say it's on the team's behalf (RAL-262).
+    NotOwnMerge {
+        name: String,
+        team: String,
+        story: String,
+    },
     /// An evidence check that doesn't fit the story's submissions (RAL-5).
     InvalidEvidenceCheck(u64, &'static str),
     /// A submit of a story already in review, which an amendment does instead (RAL-71).
@@ -1420,7 +1432,8 @@ impl LedgerError {
             | Self::NotTheRequester { .. }
             | Self::NotTheSubmitter { .. }
             | Self::ReaderIsAuthor { .. }
-            | Self::NotOwnTeam { .. } => 403,
+            | Self::NotOwnTeam { .. }
+            | Self::NotOwnMerge { .. } => 403,
             _ => 409,
         }
     }
@@ -1559,6 +1572,12 @@ impl fmt::Display for LedgerError {
                 f,
                 "{name} is recording for team {team}: a team records for itself, so give --team \
                  {name}; to record for {team} on purpose, add --on-behalf, which the record keeps"
+            ),
+            Self::NotOwnMerge { name, team, story } => write!(
+                f,
+                "{name} is recording the merge of {story}, which team {team} holds: a team records \
+                 its own merges; to record it for {team} on purpose, add --on-behalf, which the \
+                 record keeps"
             ),
             Self::AnswerSource(why) => write!(f, "{why}"),
             Self::InvalidEvidenceCheck(seq, why) => {
@@ -2347,9 +2366,9 @@ impl Ledger {
         self.rallies.last().filter(|rally| rally.closed.is_none())
     }
 
-    /// A team records its own claims, releases, submits, shelves and state, unless the record says
-    /// it's on the team's behalf, or its name is a confirmed restart of the team's session in the
-    /// open rally (RAL-215). Declared names aren't proven, so this catches mistakes. The service
+    /// A team records its own claims, releases, submits, shelves and state, and the merges of the
+    /// stories it holds (RAL-262), unless the record says it's on the team's behalf, or its name is
+    /// a confirmed restart of the team's session in the open rally (RAL-215). Declared names aren't proven, so this catches mistakes. The service
     /// applies it to the writes it takes; like `--rally-openers`, it doesn't hold `--db` writes on
     /// the host, nor replay.
     pub fn check_own_team(&self, record: &Record) -> Result<(), LedgerError> {
@@ -2363,6 +2382,26 @@ impl Ledger {
             } => (entry.as_ref(), Some(entered_by.as_str())),
             change => (change, record.source().declared_name.as_deref()),
         };
+        // A merge is the holding team's (RAL-262). A story nobody holds, or one the ledger hasn't
+        // got, can be merged by anyone, as before.
+        if let (
+            Change::Merge {
+                story,
+                on_behalf: false,
+                ..
+            },
+            Some(name),
+        ) = (change, actor)
+            && let Some(team) = self.story(story).and_then(|s| s.team.as_deref())
+            && !same_name(name, team)
+            && !self.succeeds(name, team)
+        {
+            return Err(LedgerError::NotOwnMerge {
+                name: name.to_owned(),
+                team: team.to_owned(),
+                story: story.clone(),
+            });
+        }
         match (recorded_for(change), actor) {
             (Some((team, false)), Some(name))
                 if !same_name(name, team) && !self.succeeds(name, team) =>
@@ -6106,6 +6145,95 @@ mod tests {
         );
     }
 
+    /// RAL-262: the team holding a story records its merge, as today; another name is refused,
+    /// with the --on-behalf hint, unless it says it's on the team's behalf (kept in the record) or
+    /// the open rally confirms it as the team's restart. A story nobody holds is anyone's to
+    /// merge, and a merge recorded on behalf is read-merged as any other.
+    #[test]
+    fn a_merge_is_the_holding_team_s_or_says_on_behalf() {
+        let as_ = |name: &str, body: serde_json::Value| record(Kind::Declared, name, body);
+        let merge = json!({"change": "merge", "story": STORY, "commit": OTHER_COMMIT});
+        let mut ledger = ledger_with(&[ready(), claim(), submit(), verify()]);
+        assert_eq!(ledger.story(STORY).unwrap().team.as_deref(), Some("rally"));
+
+        // The holding team, as today.
+        assert_eq!(ledger.check_own_team(&as_("rally", merge.clone())), Ok(()));
+        assert_eq!(
+            ledger.check_own_team(&as_(" Rally ", merge.clone())),
+            Ok(()),
+            "folded"
+        );
+
+        // Anyone else is refused, and told the flag.
+        let refused = ledger
+            .check_own_team(&as_("magenta-wrasse", merge.clone()))
+            .unwrap_err();
+        assert_eq!(
+            refused,
+            LedgerError::NotOwnMerge {
+                name: "magenta-wrasse".into(),
+                team: "rally".into(),
+                story: STORY.into(),
+            }
+        );
+        assert_eq!(refused.status(), 403);
+        let said = refused.to_string();
+        assert!(said.contains("add --on-behalf"), "{said}");
+        assert!(
+            said.contains(STORY) && said.contains("team rally holds"),
+            "{said}"
+        );
+
+        // With the flag it's taken, and the record keeps it.
+        let mut on_behalf = merge.clone();
+        on_behalf["on_behalf"] = json!(true);
+        let recorded = as_("magenta-wrasse", on_behalf);
+        assert_eq!(ledger.check_own_team(&recorded), Ok(()));
+        apply_next(&mut ledger, &recorded).unwrap();
+        let story = ledger.story(STORY).unwrap();
+        assert_eq!(story.merged_commit.as_deref(), Some(OTHER_COMMIT));
+        assert_eq!(
+            story.history.last().unwrap().change,
+            Change::Merge {
+                story: STORY.into(),
+                commit: OTHER_COMMIT.into(),
+                unconfirmed: false,
+                on_behalf: true,
+            }
+        );
+        // Without the flag, the record says nothing of it, as before.
+        assert!(!serde_json::to_string(&merge).unwrap().contains("on_behalf"));
+
+        // Then the watchman's read of that merged commit works as for any merge.
+        let read = record(
+            Kind::Verified,
+            "watch",
+            json!({"change": "read_merged", "story": STORY, "commit": OTHER_COMMIT,
+                   "note": "a merge of main since", "team": "watchman"}),
+        );
+        apply_next(&mut ledger, &read).unwrap();
+
+        // A story nobody holds, or one the ledger hasn't got, is anyone's to merge.
+        let unheld = ledger_with(&[ready()]);
+        assert_eq!(
+            unheld.check_own_team(&as_("magenta-wrasse", merge.clone())),
+            Ok(())
+        );
+        let other = json!({"change": "merge", "story": "RAL-99", "commit": OTHER_COMMIT});
+        assert_eq!(ledger.check_own_team(&as_("magenta-wrasse", other)), Ok(()));
+
+        // The team's confirmed restart records as the team.
+        let by = |body: serde_json::Value| as_("lucid-stag", body);
+        let mut ledger = ledger_with(&[ready(), claim(), submit(), verify()]);
+        apply_next(
+            &mut ledger,
+            &by(json!({"change": "open_rally", "name": "0xF", "projects": ["RAL"]})),
+        )
+        .unwrap();
+        apply_next(&mut ledger, &by(json!({"change": "rally_session", "session": "magenta-wrasse", "succeeds": "rally", "note": "restarted"}))).unwrap();
+        assert_eq!(ledger.check_own_team(&as_("magenta-wrasse", merge)), Ok(()));
+    }
+
     /// RAL-135: a project is added to or removed from the open rally, and only an open one; the
     /// rally's projects change from that record, what it opened with is kept, and so is each change.
     #[test]
@@ -6462,6 +6590,7 @@ mod tests {
                     story: STORY.into(),
                     commit: OTHER_COMMIT.into(),
                     unconfirmed: false,
+                    on_behalf: false,
                 }
             );
         }

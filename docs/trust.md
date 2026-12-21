@@ -29,7 +29,7 @@ So, on Murph:
 | Only the operator or the watchman opens or closes a rally, changes its sessions, projects or legs, assigns or withdraws a story, or records a batch (RAL-77, RAL-110, RAL-135, RAL-212, RAL-130, RAL-214, RAL-157) | The service, by credential (`--rally-openers`) | Mistakes. Any session can pass `--config ~/.config/rally/josh.json`, and the record then reads as the operator's |
 | A read is labelled `watchman` only when it's made with the watchman's bound credential (RAL-53) | The service, by credential | Mistakes, for the same reason |
 | Nobody verifies their own story (RAL-6) | The ledger, by declared name | Mistakes, anywhere: names aren't proven |
-| A team records its own claims, submits, shelves and state, unless it says `--on-behalf` (RAL-215) | The service, by declared name | Mistakes, anywhere |
+| A team records its own claims, submits, shelves and state, and the merges of the stories it holds, unless it says `--on-behalf` (RAL-215, RAL-262) | The service, by declared name | Mistakes, anywhere |
 | Records are only appended, and `rally check` finds any removed or edited (RAL-3, RAL-14) | The database's triggers and the hash chain | A session going through the service. Writes with `--db` on the host aren't checked by the service, as no `--db` write is |
 
 When a session was about to write as another (issues log 1.5 and 1.28), what stopped it was the coding agent's
