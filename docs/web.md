@@ -158,7 +158,10 @@ runs past the window. Reaching the page from a phone is a separate matter, RAL-3
   file counts, outside code examples. Percentages round down. A roadmap that's read but has no checkboxes at
   all, such as DiscoSim's table, has no ticks to count, so its card shows **Progress from the ledger** instead
   (RAL-81): Verified of the stories the ledger tracks under its prefix, labelled as the ledger's. It isn't added
-  to the boxes across projects, which name the projects left out.
+  to the boxes across projects, which name the projects left out. A project whose repository was read and has no
+  file at the listed path says **No roadmap file**, with the repository, path and commit, and takes the same
+  ledger figure (RAL-267). That isn't a failed read, and has no warning; a file that was read before and is gone
+  keeps its last reading with one.
 - **Verified** comes only from the ledger, and is never worked out from ticks. It reads "not available
   yet" for a project with no stories in the ledger, and it covers only the stories the ledger tracks.
 - **Colours follow meaning** (RAL-91). Each Verified bar, and each Progress from the ledger, is one bar over

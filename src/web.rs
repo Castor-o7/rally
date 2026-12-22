@@ -409,7 +409,9 @@ pub fn progress(prefix: &str, roadmap: &Value, ledger: &Value) -> Value {
     let wanted = format!("{prefix}-");
     let mut value = json!({});
     let roadmap_stories = roadmap["stories"].as_array();
+    let no_roadmap = roadmap["no_roadmap"].as_str();
     value["roadmap"] = match roadmap_stories {
+        None if no_roadmap.is_some() => json!({"available": false, "none": no_roadmap}),
         None => json!({
             "available": false,
             "reason": roadmap["error"].as_str().unwrap_or("still reading it."),
@@ -461,8 +463,9 @@ pub fn progress(prefix: &str, roadmap: &Value, ledger: &Value) -> Value {
     // A roadmap read with no checkboxes, such as DiscoSim's table, has no ticks to count, so its
     // progress comes from the ledger's states instead (RAL-81): Verified of the stories the ledger
     // tracks under this prefix. Ticks and Verified mean different things, so it's labelled as the
-    // ledger's, and only stands in where there are no boxes at all.
-    let no_boxes = roadmap_stories.is_some() && roadmap["boxes"]["total"].as_u64() == Some(0);
+    // ledger's, and only stands in where there are no boxes at all, or no roadmap (RAL-267).
+    let no_boxes = no_roadmap.is_some()
+        || (roadmap_stories.is_some() && roadmap["boxes"]["total"].as_u64() == Some(0));
     if no_boxes && !tracked.is_empty() {
         let of = |state: &str| states.get(state).and_then(Value::as_u64).unwrap_or(0);
         let verified = of("verified");
@@ -1414,8 +1417,55 @@ pub fn behind_by(repo: &str, base: &str, head: &str) -> Result<u64, String> {
 }
 
 /// A project's roadmap from GitHub, as `(commit, text)`: the file, then its story files
-/// (RAL-251, [`crate::roadmap_d`]), read at the same commit.
+/// (RAL-251, [`crate::roadmap_d`]), read at the same commit. A repository without the file is an
+/// error here that says so; [`find_roadmap`] tells the two apart.
 pub fn read_roadmap(project: &Project) -> Result<(String, String), String> {
+    match find_roadmap(project)? {
+        (commit, Some(text)) => Ok((commit, text)),
+        (commit, None) => Err(no_roadmap_at(project, &commit)),
+    }
+}
+
+/// What's said of a project whose repository has no roadmap file at `commit` (RAL-267).
+fn no_roadmap_at(project: &Project, commit: &str) -> String {
+    let short = commit.get(..7).unwrap_or(commit);
+    format!("{} has no {} at {short}", project.repo, project.path)
+}
+
+/// Whether a file is in a repository at a commit, in one GraphQL request: `there`, `missing` only
+/// when the commit itself was found, and otherwise `unknown`.
+const FIND_FILE: &str = "query($owner:String!,$name:String!,$commit:String!,$file:String!)\
+{repository(owner:$owner,name:$name){commit:object(expression:$commit){oid} \
+file:object(expression:$file){oid}}}";
+
+/// Whether GitHub says `path` isn't in `repo` at `commit`. A question it couldn't answer is no.
+fn file_is_missing(repo: &str, commit: &str, path: &str) -> bool {
+    let Some((owner, name)) = repo.split_once('/') else {
+        return false;
+    };
+    run_gh(&[
+        "api",
+        "graphql",
+        "-f",
+        &format!("owner={owner}"),
+        "-f",
+        &format!("name={name}"),
+        "-f",
+        &format!("commit={commit}"),
+        "-f",
+        &format!("file={commit}:{path}"),
+        "-f",
+        &format!("query={FIND_FILE}"),
+        "--jq",
+        ".data.repository | if .commit == null then \"unknown\" elif .file == null then \"missing\" \
+         else \"there\" end",
+    ])
+    .is_ok_and(|answer| answer.trim() == "missing")
+}
+
+/// A project's roadmap as [`read_roadmap`] reads it, or no text when the repository was read and
+/// has no such file (RAL-267). Any other failure is an error.
+fn find_roadmap(project: &Project) -> Result<(String, Option<String>), String> {
     let commit = run_gh(&[
         "api",
         &format!("repos/{}/commits/HEAD", project.repo),
@@ -1427,13 +1477,20 @@ pub fn read_roadmap(project: &Project) -> Result<(String, String), String> {
         "repos/{}/contents/{}?ref={commit}",
         project.repo, project.path
     );
-    let text = run_gh(&["api", &contents, "-H", "Accept: application/vnd.github.raw"])?;
+    let text = match run_gh(&["api", &contents, "-H", "Accept: application/vnd.github.raw"]) {
+        Ok(text) => text,
+        Err(_) if file_is_missing(&project.repo, &commit, &project.path) => {
+            return Ok((commit, None));
+        }
+        Err(error) => return Err(error),
+    };
     let stories = read_story_files(
         &project.repo,
         &commit,
         &crate::roadmap_d::dir_of(&project.path),
     )?;
-    Ok((commit, crate::roadmap_d::assemble(&text, stories)))
+    let text = crate::roadmap_d::assemble(&text, stories);
+    Ok((commit, Some(text)))
 }
 
 /// The files of a folder with their text, through GraphQL in one request; a missing folder is
@@ -1682,6 +1739,20 @@ fn muster_summary(projects: &[Project], roadmaps: &[Value]) -> Value {
         .unwrap_or_else(|| json!({"reason": "The watchman's writeup hasn't been read yet."}))
 }
 
+/// Whether a project's last reading holds a roadmap.
+fn was_read(previous: Option<&Value>) -> bool {
+    previous.is_some_and(|row| row["stories"].is_array())
+}
+
+/// The reading of a roadmap that was read before and isn't there now (RAL-267). It may have been
+/// moved or deleted by mistake, so the last reading is kept with a warning, as after any failed
+/// read; a roadmap never read is only absent.
+fn gone(previous: &Value, reason: String) -> Value {
+    let mut kept = previous.clone();
+    kept["error"] = json!(reason);
+    kept
+}
+
 /// Reads every project's roadmap, day summary and merged PRs one after another, each `gh` call with its
 /// own 20-second limit. With a handful of projects that fits the five-minute cadence easily; if gh
 /// is slow for many projects at once, one refresh can run longer than that, and the page shows the age.
@@ -1689,9 +1760,11 @@ fn refresh_roadmaps(projects: &[Project], previous: &[Value]) -> Vec<Value> {
     projects
         .iter()
         .enumerate()
-        .map(|(index, project)| match read_roadmap(project) {
+        .map(|(index, project)| match find_roadmap(project) {
+            Ok((commit, None)) if was_read(previous.get(index)) => {
+                gone(&previous[index], no_roadmap_at(project, &commit))
+            }
             Ok((commit, text)) => {
-                let (boxes, sections) = parse_roadmap(&text);
                 let kept = |field: &str, error: String| {
                     let mut value = previous
                         .get(index)
@@ -1713,23 +1786,28 @@ fn refresh_roadmaps(projects: &[Project], previous: &[Value]) -> Vec<Value> {
                 });
                 let merged =
                     read_merged(&project.repo).unwrap_or_else(|error| kept("merged", error));
-                let blame = read_blame(&project.repo, &commit, &project.path)
-                    .unwrap_or_else(|error| kept("blame", error));
-                let mut stories = parse_stories(&text, &project.prefix);
-                // A kept blame from another commit would date the wrong lines.
-                if blame["commit"].as_str() == Some(commit.as_str()) {
-                    date_stories(&mut stories, &blame_ranges(&blame));
-                }
                 let mut row = json!({
-                    "boxes": boxes,
-                    "sections": sections,
-                    "stories": stories,
-                    "blame": blame,
                     "summary": summary,
                     "merged": merged,
                     "commit": commit,
                     "read_at_ms": now_ms(),
                 });
+                if let Some(text) = text {
+                    let (boxes, sections) = parse_roadmap(&text);
+                    let blame = read_blame(&project.repo, &commit, &project.path)
+                        .unwrap_or_else(|error| kept("blame", error));
+                    let mut stories = parse_stories(&text, &project.prefix);
+                    // A kept blame from another commit would date the wrong lines.
+                    if blame["commit"].as_str() == Some(commit.as_str()) {
+                        date_stories(&mut stories, &blame_ranges(&blame));
+                    }
+                    row["boxes"] = json!(boxes);
+                    row["sections"] = json!(sections);
+                    row["stories"] = json!(stories);
+                    row["blame"] = blame;
+                } else {
+                    row["no_roadmap"] = json!(no_roadmap_at(project, &commit));
+                }
                 if let Some(watchman_summary) = watchman_summary {
                     row["watchman_summary"] = watchman_summary;
                 }
@@ -3462,6 +3540,25 @@ mod tests {
     }
 
     #[test]
+    fn a_roadmap_that_vanished_keeps_its_last_reading_and_says_so() {
+        let read = json!({"stories": [{"id": "A-1"}], "read_at_ms": 3});
+        assert!(was_read(Some(&read)));
+        let row = gone(&read, "o/a has no r.md at 0123456".into());
+        assert_eq!(row["error"], "o/a has no r.md at 0123456");
+        assert_eq!(row["stories"][0]["id"], "A-1");
+        assert_eq!(row["read_at_ms"], 3, "its age still shows");
+        assert!(row.get("no_roadmap").is_none());
+        // Still gone at the next refresh: it goes on warning.
+        assert!(was_read(Some(&row)));
+        // One never read, or read and found absent, has nothing to keep.
+        assert!(!was_read(None));
+        assert!(!was_read(Some(
+            &json!({"no_roadmap": "o/a has no r.md at 0123456"})
+        )));
+        assert!(!was_read(Some(&json!({"error": "timed out"}))));
+    }
+
+    #[test]
     fn progress_says_what_couldnt_be_read_rather_than_showing_zeros() {
         let ledger = json!({"available": true, "as_of": 1, "stories": {}});
         let unread = progress("RAL", &json!({"error": "gh failed"}), &ledger);
@@ -3474,6 +3571,20 @@ mod tests {
             &ledger,
         );
         assert_eq!(stale["roadmap"]["last_read_failed"], "timed out");
+        // RAL-267: no roadmap file isn't a failed read, and the ledger's figure stands in.
+        let none = progress(
+            "WEB",
+            &json!({"no_roadmap": "o/site has no docs/roadmap.md at 0123456", "read_at_ms": 3}),
+            &json!({"available": true, "as_of": 1, "stories": {
+                "WEB-1": {"state": "verified"}, "WEB-2": {"state": "claimed"}}}),
+        );
+        assert_eq!(
+            none["roadmap"]["none"],
+            "o/site has no docs/roadmap.md at 0123456"
+        );
+        assert!(none["roadmap"].get("reason").is_none(), "{none}");
+        assert_eq!(none["from_ledger"]["verified"], 1);
+        assert_eq!(none["from_ledger"]["tracked"], 2);
         let no_ledger = progress(
             "RAL",
             &json!({"stories": []}),
