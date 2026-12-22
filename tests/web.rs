@@ -445,6 +445,60 @@ case "$*" in
 esac
 "#;
 
+/// A `gh` for RAL-267, whose repositories each lack a readable roadmap: `o/none` has no such file,
+/// `o/hidden` is a repository the token can't read, which GitHub also answers with a 404, and
+/// `o/down` can't say whether it has the file.
+const FAKE_GH_NO_ROADMAP: &str = r#"#!/bin/sh
+case "$*" in
+  *repos/o/hidden/*) echo "gh: Not Found (HTTP 404)" >&2; exit 1 ;;
+  *name=hidden*file=*) echo unknown ;;
+  *commits/HEAD*) echo 0123456789abcdef0123456789abcdef01234567 ;;
+  *name=down*file=*) exit 1 ;;
+  *file=*:r.md*) echo missing ;;
+  *contents/r.md*) exit 1 ;;
+  "pr list"*) printf '[{"number":7,"title":"A merge","mergedAt":"2026-11-03T00:00:00Z"}]' ;;
+  *) exit 1 ;;
+esac
+"#;
+
+/// The viewer's projects once `ready` holds for them.
+#[cfg(unix)]
+fn projects_when(viewer: &Viewer, ready: impl Fn(&Value) -> bool) -> Value {
+    let mut value = Value::Null;
+    for _ in 0..200 {
+        let (status, text) = get(viewer, "/api/status");
+        assert_eq!(status, 200);
+        value = serde_json::from_str(text.split_once("\r\n\r\n").unwrap().1).unwrap();
+        if ready(&value["projects"]) {
+            return value["projects"].take();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    panic!("never ready: {}", value["projects"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_repository_without_a_roadmap_file_isn_t_a_failed_read() {
+    let projects = r#"[
+        {"name": "None", "prefix": "NONE", "repo": "o/none", "path": "r.md", "tick_meaning": "m"},
+        {"name": "Down", "prefix": "DOWN", "repo": "o/down", "path": "r.md", "tick_meaning": "m"},
+        {"name": "Hidden", "prefix": "HID", "repo": "o/hidden", "path": "r.md", "tick_meaning": "m"}]"#;
+    let viewer = start_with(projects, Some(FAKE_GH_NO_ROADMAP));
+    let rows = projects_when(&viewer, |rows| {
+        rows[0]["read_at_ms"].is_number()
+            && rows[1]["error"].is_string()
+            && rows[2]["error"].is_string()
+    });
+    assert_eq!(rows[0]["no_roadmap"], "o/none has no r.md at 0123456");
+    assert!(rows[0].get("error").is_none(), "{rows}");
+    assert_eq!(rows[0]["merged"]["prs"][0]["title"], "A merge");
+    // A failure GitHub didn't explain, and a repository that can't be read, still warn.
+    for failed in [&rows[1], &rows[2]] {
+        assert!(failed.get("no_roadmap").is_none(), "{rows}");
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn a_project_page_s_summary_stories_and_pr_titles_arrive_only_as_json_data() {

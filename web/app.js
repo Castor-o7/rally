@@ -883,10 +883,11 @@ function renderRoadmaps(projects, now, rally, projectsFile) {
     }
     const source = el("p", "source muted");
     const stale = project.read_at_ms && now - project.read_at_ms > STALE_MS;
-    source.append(project.repo + " " + project.path
+    source.append((project.no_roadmap ? project.repo : project.repo + " " + project.path)
       + (project.commit ? " at " + project.commit.slice(0, 7) : "") + ", read ", ago(project.read_at_ms, now));
     card.append(source);
     if (stale) card.append(el("p", "warning", "⚠ This is out of date"));
+    if (project.no_roadmap) card.append(el("p", "muted", "No roadmap file: " + project.no_roadmap + "."));
     if (project.error) card.append(el("p", "warning", "⚠ Last read failed: " + project.error));
     root.append(card);
   }
@@ -1224,7 +1225,9 @@ function progressPanel(progress, untrusted, now) {
     panel.append(el("p", "muted", "Not read yet."));
     return panel;
   }
-  if (!progress.roadmap.available) {
+  if (progress.roadmap.none) {
+    panel.append(el("p", "muted", "No roadmap file: " + progress.roadmap.none + "."));
+  } else if (!progress.roadmap.available) {
     panel.append(el("p", "warning", "⚠ The roadmap couldn't be read: " + progress.roadmap.reason));
   } else if (progress.roadmap.last_read_failed) {
     panel.append(el("p", "warning", ["⚠ The last roadmap read failed (" + progress.roadmap.last_read_failed
@@ -1291,7 +1294,7 @@ function renderProject(status, prefix, now) {
   }
   const open = stories.filter((s) => !s.ticked);
   const done = stories.filter((s) => s.ticked);
-  for (const [name, group] of [["Open", open], ["Ticked", done]]) {
+  for (const [name, group] of project.no_roadmap ? [] : [["Open", open], ["Ticked", done]]) {
     const details = el("details", "sections");
     if (name === "Open") details.open = true;
     details.append(el("summary", "", name + " (" + group.length + ")"));
@@ -1305,7 +1308,8 @@ function renderProject(status, prefix, now) {
   if (project.blame && project.blame.error) {
     roadmap.append(el("p", "warning", "⚠ Couldn't read the dates: " + project.blame.error));
   }
-  roadmap.append(el("p", "source muted", [project.repo + " " + project.path
+  if (project.no_roadmap) roadmap.append(el("p", "muted", "No roadmap file: " + project.no_roadmap + "."));
+  roadmap.append(el("p", "source muted", [(project.no_roadmap ? project.repo : project.repo + " " + project.path)
     + (project.commit ? " at " + project.commit.slice(0, 7) : "") + ", read ", ago(project.read_at_ms, now)]));
   if (project.error) roadmap.append(el("p", "warning", "⚠ Last read failed: " + project.error));
 
@@ -1352,7 +1356,7 @@ function fromLedger(project) {
 }
 
 function ledgerFigure(part) {
-  return figure("Progress from the ledger · this roadmap has no checkboxes, so it's Verified of the stories the ledger tracks",
+  return figure("Progress from the ledger · there are no roadmap checkboxes, so it's Verified of the stories the ledger tracks",
     part.percent + "% (" + part.verified + " of " + part.tracked + ")",
     stateBar(part, part.tracked), null, stateLegend(part));
 }
