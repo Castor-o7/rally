@@ -128,4 +128,4 @@ from msg m where not exists (select 1 from rd where rd.mid = m.id and rd.sid = m
 group by m.to_s order by oldest;
 ```
 
-Run it with `psql "host=/run/user/1000/marshal-pg dbname=muster user=joshd" -X`.
+Run it with `psql "host=/run/user/1000/marshal-pg dbname=muster user=<user>" -X`.

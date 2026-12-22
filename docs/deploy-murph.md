@@ -1,7 +1,7 @@
 # Deploying Rally on Murph
 
 One sitting, once the operator says deploy. Setup details are in [service.md](service.md); this page is the order
-of work. Murph is the host that runs Marshal's daemon, at 192.168.1.245 on the LAN ([design.md](design.md)). It runs
+of work. Murph is the host that runs Marshal's daemon, at `<murph-address>` on the LAN ([design.md](design.md)). It runs
 Manjaro Linux, a rolling release, per its `/etc/os-release` as read by `vibrant-mink` on 2026-11-03.
 
 ## Before this page is used
@@ -13,7 +13,7 @@ operator approves the deployment itself, directly, not through a relayed message
 
 ## What the operator does
 
-1. **Reserve Murph's address on the router:** a DHCP reservation of 192.168.1.245 for Murph's network
+1. **Reserve Murph's address on the router:** a DHCP reservation of `<murph-address>` for Murph's network
    interface, so that the address in every pair code stays right.
 2. **Give Rally a role and database on Murph's Postgres.** Postgres 18.6, from Manjaro's `extra` repository, is
    already running there for Marshal's daemon, as the `marshal-postgres` user unit, with no TCP listener
@@ -52,14 +52,14 @@ operator approves the deployment itself, directly, not through a relayed message
    [Service]
    Environment=RALLY_STATE_DIR=%h/.local/state/rally RALLY_DB=postgres://rally@/rally?host=/run/user/1000/marshal-pg
    Environment=RALLY_HEAD_FILE=%h/.local/state/rally/ledger.head RALLY_DB_PASSWORD_FILE=%h/.local/state/rally/db-password
-   ExecStart=%h/.local/bin/rally serve --bind 192.168.1.245:6300
+   ExecStart=%h/.local/bin/rally serve --bind <murph-address>:6300
    Restart=on-failure
    [Install]
    WantedBy=default.target
    ```
    It uses the default limits (`docs/service.md`, "What's enforced"). It prints its certificate's
    fingerprint when it starts: record that too.
-4. **Pair:** `rally add-machine a1 --address 192.168.1.245:6300 --out a1.pair`, and `rally add-machine viewer
+4. **Pair:** `rally add-machine a1 --address <murph-address>:6300 --out a1.pair`, and `rally add-machine viewer
    --read-only …` for a1's viewer. Each pair code holds a secret: move it to a1 without showing it. a1 accepts
    SSH (Remote Login is on) and Murph runs no `sshd`, so the only ways are `scp` run on Murph with the operator
    typing their a1 password, or the operator's hand; nothing an agent holds, and no settings change. Then on a1

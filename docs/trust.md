@@ -39,7 +39,7 @@ take approvals from the operator directly, as `rally brief` says.
 ## Every credential file agents use on Murph (RAL-227)
 
 Checked on 2026-12-17 (0xF triage J2). The operator ruled out a separate account, so these files stay where they
-are, owned by `joshd`. **Every session on the account can read every one of them.** Their modes keep out other
+are, owned by the operator's account. **Every session on the account can read every one of them.** Their modes keep out other
 accounts only. `~` is 700, so the other accounts with a shell (`postgres` with bash, `git` with git-shell)
 can't enter it; `root` can read everything. That is the advisory model above: a mode
 is a guard rail, not a wall between sessions.
@@ -68,7 +68,7 @@ which holds only the token file's path.
 
 **Outside the home directory, for the lamplighter (root):** `/etc/rally/github-token`, the service's GitHub token
 (`RALLY_GITHUB_TOKEN_FILE`), is `root:root 644`, readable by every account on the machine, `postgres` and `git` among them. It wants
-`root:joshd 640` or a copy under `~/.local/state/rally/` at 600. `/etc/rally/operator.pub` is a public key, 644 is
+`root:<user> 640` or a copy under `~/.local/state/rally/` at 600. `/etc/rally/operator.pub` is a public key, 644 is
 right.
 
 ## What a separate account would change

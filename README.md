@@ -5,7 +5,7 @@ far along it is, and what evidence backs that up.
 
 The primary purpose of Rally is a more dynamic multi-agent development environment. When it comes to agent parallelism, token waste and context creep are constant worries. The messaging daemon and MCP tool, Marshal (Muster before it), and this pseudo-deterministic state ledger, Rally: together they make up my most recent attempt at being economic with token usage while maximizing development potential.
 
-With Rally, agents have a method of reporting their current working state, and what work they have completed in relationship to a provided design roadmap. Querying the Rally service is designed to reduce token overhead on Claude Opus 5.5 and Fable 5.1 when used in tandem with Muster's messaging MCP service.
+With Rally, agents have a method of reporting their current working state, and what work they have completed in relationship to a provided design roadmap. Querying the Rally service is designed to reduce token overhead on Claude Opus 5.5 and Fable 5.1 when used in tandem with Marshal's messaging MCP service.
 
 What Rally gives a team, each part built and verified by the watchman:
 
@@ -56,19 +56,60 @@ What Rally gives a team, each part built and verified by the watchman:
 What Rally is for, in the operator's words and the ideals that follow from them, is in
 [docs/ideals.md](docs/ideals.md).
 
+## Try it
+
+A first run on one machine, with a throwaway Postgres. You need a Rust toolchain and
+Postgres's `initdb` and `pg_ctl` on your `PATH`. Nothing here touches `~/.config/rally` or a Postgres you already
+run.
+
+```sh
+cargo build --release --locked
+export PATH="$PWD/target/release:$PATH"
+
+# A throwaway Postgres to keep the ledger in, on loopback only.
+T=$(mktemp -d)
+initdb -D $T/pg -U rally -A trust -E UTF8 >/dev/null
+pg_ctl -D $T/pg -o "-p 54330 -c listen_addresses=127.0.0.1 -c unix_socket_directories=$T" -l $T/pg.log -w start
+createdb -h 127.0.0.1 -p 54330 -U rally rally
+
+# The service, and a pairing for this shell.
+export RALLY_STATE_DIR=$T/state RALLY_HEAD_FILE=$T/state/ledger.head
+export RALLY_DB=postgres://rally@127.0.0.1:54330/rally
+export RALLY_CONFIG=$T/client.json
+rally serve --bind 127.0.0.1:6311 &
+rally add-machine me --address 127.0.0.1:6311 --out $T/me.pair
+rally pair < $T/me.pair && rm $T/me.pair
+export RALLY_NAME=me
+
+# One story, from ready to in review, and a check that the ledger hasn't been rewritten.
+rally ready DEMO-1
+rally claim DEMO-1 --team me
+rally submit DEMO-1 --team me --not-checkable --evidence "a note: tried Rally" --untested "everything"
+rally show DEMO-1
+rally check
+```
+
+`rally show DEMO-1` gives the story in review with its history, and `rally check` ends with `"ok": true`. Verifying
+is someone else's job by design: under another `RALLY_NAME`, `rally verify DEMO-1 --commit <commit> --note <what
+you read>`. To clear up: `kill %1; pg_ctl -D $T/pg stop; rm -r $T`.
+
+`-A trust` lets any local account into that throwaway Postgres without a password, which is fine for a trial and
+wrong for anything you keep. A real setup, with a password file, TLS pairing across machines and the limits the
+service enforces, is in [docs/service.md](docs/service.md).
+
 ## Where Rally came from
 
-[Muster](https://github.com/Castor-o7/muster) lets Claude Code sessions find each other and talk, on one
-machine or across the operator's network: a message wakes an idle session, so teams of agents can ask each
-other for help, hand off work and report a story ready for review. It's built on myko, in Rust, with one daemon
-serving every paired machine over pinned TLS.
+Muster was my earlier messaging daemon, since retired in favour of Marshal (its repository is private). It let
+Claude Code sessions find each other and talk, on one machine or across the operator's network: a message woke an
+idle session, so teams of agents could ask each other for help, hand off work and report a story ready for
+review. It was built on myko, in Rust, with one daemon serving every paired machine over pinned TLS.
 
 Rally came out of using it. Once several teams were working through roadmaps over Muster, the work itself was
 tracked on a hand-kept board (Muster's `docs/board.md`), and the stories for doing better were on Muster's own
 roadmap: a native board (MUS-23), showing whether a team is available, working or blocked (MUS-28), and a
 ledger design (MUS-32). The operator decided on 2026-11-02 that tracking work is a different job from carrying
-messages, and split it out. Those stories continue here as RAL-3, RAL-2 and RAL-1, and Muster keeps only the
-facts it can observe about a session, such as whether it can be woken (MUS-44). See
+messages, and split it out. Those stories continue here as RAL-3, RAL-2 and RAL-1, and the messaging side keeps
+only the facts it can observe about a session, such as whether it can be woken (MUS-44). See
 [docs/handoff.md](docs/handoff.md).
 
 ## Rally and Marshal

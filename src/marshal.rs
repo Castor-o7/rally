@@ -1515,7 +1515,7 @@ mod tests {
             ("ws://localhost:6155", true),
             ("ws://[::1]:6155", true),
             ("ws://murph:6155", false),
-            ("ws://192.168.1.245:6155", false),
+            ("ws://192.0.2.10:6155", false),
             ("ws://localhost.example.org:6155", false),
         ] {
             assert_eq!(

@@ -55,8 +55,8 @@ sudo install -o root -g root -m 0644 ~/rally-designation.pub /etc/rally/operator
 ```
 
 The service also has to run from a unit file the agents can't edit. Today it's a systemd **user** unit in
-`~/.config/systemd/user/rally.service`, which any process in the `joshd` account can change, for example to run
-another program on Rally's port. Move it to a **system** unit, owned by root, that still runs as `joshd`:
+`~/.config/systemd/user/rally.service`, which any process in the operator's account can change, for example to run
+another program on Rally's port. Move it to a **system** unit, owned by root, that still runs as that account:
 
 ```sh
 systemctl --user disable --now rally
@@ -66,12 +66,12 @@ Description=Rally ledger service
 After=network-online.target
 
 [Service]
-User=joshd
-ExecStart=/usr/local/bin/rally serve --bind 192.168.1.245:6300 --secure --operator-key /etc/rally/operator.pub
-Environment=RALLY_STATE_DIR=/home/joshd/.local/state/rally
+User=<user>
+ExecStart=/usr/local/bin/rally serve --bind <murph-address>:6300 --secure --operator-key /etc/rally/operator.pub
+Environment=RALLY_STATE_DIR=/home/<user>/.local/state/rally
 Environment="RALLY_DB=postgres://rally@/rally?host=/run/user/1000/marshal-pg"
-Environment=RALLY_HEAD_FILE=/home/joshd/.local/state/rally/ledger.head
-Environment=RALLY_DB_PASSWORD_FILE=/home/joshd/.local/state/rally/db-password
+Environment=RALLY_HEAD_FILE=/home/<user>/.local/state/rally/ledger.head
+Environment=RALLY_DB_PASSWORD_FILE=/home/<user>/.local/state/rally/db-password
 Restart=on-failure
 RestartSec=5
 
@@ -83,8 +83,8 @@ sudo systemctl enable --now rally
 ```
 
 Postgres runs as Marshal's `marshal-postgres` **user** unit, and a system unit can't wait on a user unit. So the
-service retries every 5 seconds until Postgres's socket is there, which needs lingering for `joshd`
-(`loginctl enable-linger joshd`, already on if Marshal's daemon runs at boot). Its startup line shows the operator
+service retries every 5 seconds until Postgres's socket is there, which needs lingering for that account
+(`loginctl enable-linger <user>`, already on if Marshal's daemon runs at boot). Its startup line shows the operator
 key's fingerprint, which should match Secretive's.
 
 To update Rally later, rebuild, then run the `sudo install` of the binary again and `sudo systemctl restart rally`.
@@ -121,7 +121,7 @@ that account can, so choose where the watchman runs:
 
 Then, by hand, never through Marshal or any session:
 
-1. On Murph: `rally add-machine a1-watchman --address 192.168.1.245:6300 --state-dir ~/.local/state/rally --out
+1. On Murph: `rally add-machine a1-watchman --address <murph-address>:6300 --state-dir ~/.local/state/rally --out
    ~/a1-watchman.pair`. The pair code is written to that private file, never printed.
 2. Carry the code to the watchman's account or machine yourself, for example by AirDrop to that account, and
    there run `rally --config ~/.config/rally/client.json pair < a1-watchman.pair`, then delete the file.
@@ -235,8 +235,8 @@ agent, which asks for Touch ID.
 Each watchman reads with a credential that no other session holds (RAL-53). On Murph, as the service's account:
 
 ```sh
-rally add-machine a1-watchman    --address 192.168.1.245:6300 --state-dir ~/.local/state/rally --out ~/a1-watchman.pair
-rally add-machine murph-watchman --address 192.168.1.245:6300 --state-dir ~/.local/state/rally --out ~/murph-watchman.pair
+rally add-machine a1-watchman    --address <murph-address>:6300 --state-dir ~/.local/state/rally --out ~/a1-watchman.pair
+rally add-machine murph-watchman --address <murph-address>:6300 --state-dir ~/.local/state/rally --out ~/murph-watchman.pair
 ```
 
 Neither pair code is printed. Carry each one yourself to where that watchman runs. Best is a separate account (A)

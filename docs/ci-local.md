@@ -35,7 +35,7 @@ Each commit it hasn't run yet is run once:
 
 ## Trust: who can run code on Murph
 
-Jobs run as `joshd`. A job can read everything in `~`: the daemons' tokens, the rally and muster
+Jobs run as the operator's account. A job can read everything in `~`: the daemons' tokens, the rally and muster
 credentials, SSH keys, Josh's saves. The scrubbed environment (below) keeps tokens from riding in
 on environment variables, but it isn't a sandbox, and nothing stops a job from reading a file.
 
