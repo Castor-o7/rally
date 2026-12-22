@@ -1164,6 +1164,20 @@ class TargetQueue:
 TARGETS = TargetQueue()
 
 
+def said_path(path: Path) -> str:
+    """A path as a commit status may show it (RAL-265). A status on a public repository is read by
+    anyone, so a path under the home directory is written from `~`, without the account's name."""
+    try:
+        return "~/" + Path(path).relative_to(Path.home()).as_posix()
+    except ValueError:
+        return str(path)
+
+
+def said(verdict: str, secs: int, logfile: Path) -> str:
+    """A finished job's one-line summary, which becomes its commit status's description."""
+    return f"{verdict} in {secs // 60}m{secs % 60:02d}s on Murph; log {said_path(logfile)}"
+
+
 def run_job(name: str, sha: str, job: Job, src: Path, stop: threading.Event, ref: str = "main",
             drop: Drop | None = None, order: int | None = None,
             started=None) -> tuple[bool, str]:
@@ -1210,7 +1224,7 @@ def run_job(name: str, sha: str, job: Job, src: Path, stop: threading.Event, ref
             git("worktree", "prune", cwd=src)
     timed_out = rc == 124
     verdict = "passed" if rc == 0 else ("timed out" if timed_out else f"failed (exit {rc})")
-    return rc == 0, f"{verdict} in {secs // 60}m{secs % 60:02d}s on Murph; log {logfile}"
+    return rc == 0, said(verdict, secs, logfile)
 
 
 def read_config_at(src: Path, sha: str) -> RepoConfig:

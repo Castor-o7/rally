@@ -22,7 +22,8 @@ Every 60 seconds it asks GitHub for each repository's `main` head and every open
 Each commit it hasn't run yet is run once:
 
 - **A branch in the same repository**: its jobs run, and each posts `local/<job>` as pending, then
-  success or failure. The description says how long it took and where its log is on Murph.
+  success or failure. The description says how long it took and where its log is on Murph, written from `~`: a
+  status on a public repository is read by anyone, so it never names the account (RAL-265).
 - **A branch from before local CI**: neither its head nor the commit where it left `main` has
   `.ci/local.toml`. Nothing is run or posted, since a red `local/ci-config` there would only be
   noise. It runs once the branch merges `main` in. A branch that *removes* the file from a base

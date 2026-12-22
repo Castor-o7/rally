@@ -802,6 +802,26 @@ class MachineTests(unittest.TestCase):
                 ci_local.SLOTS_FILE = old
 
 
+class SaidTests(unittest.TestCase):
+    """RAL-265: a commit status is public, so its description names no account."""
+
+    def test_a_log_under_the_home_directory_is_written_from_tilde(self):
+        home = Path.home()
+        log = home / ".cache" / "ci" / "rally" / ("a" * 40) / "check.log"
+        line = ci_local.said("failed (exit 1)", 61, log)
+        self.assertEqual(line, "failed (exit 1) in 1m01s on Murph; log ~/.cache/ci/rally/" + "a" * 40 + "/check.log")
+        self.assertNotIn(str(home), line)
+        self.assertNotIn(home.name, line)
+
+    def test_a_log_elsewhere_keeps_its_path(self):
+        self.assertEqual(ci_local.said_path(Path("/var/ci/rally/x/check.log")), "/var/ci/rally/x/check.log")
+
+    def test_the_home_directory_is_matched_as_a_path_not_as_text(self):
+        # A sibling whose name starts with the home's isn't under it.
+        sibling = Path(str(Path.home()) + "-old") / "ci" / "check.log"
+        self.assertEqual(ci_local.said_path(sibling), str(sibling))
+
+
 class CommandTests(unittest.TestCase):
     def test_the_job_runs_capped_in_a_scope(self):
         job = ci_local.Job(name="check", run="cargo test", mem="8G", cpu="600%", timeout_min=20)
