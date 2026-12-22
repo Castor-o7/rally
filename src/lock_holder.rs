@@ -751,7 +751,7 @@ mod tests {
             procs: procs.iter().map(|p| (p.pid, p.clone())).collect(),
             cwds: BTreeMap::from([(
                 101,
-                format!("/tmp/claude-1000/-home-joshd-src/{SESSION}/scratchpad"),
+                format!("/tmp/claude-1000/-home-user-src/{SESSION}/scratchpad"),
             )]),
             ..Seen::default()
         }
@@ -973,7 +973,7 @@ mod tests {
             session_in(&format!("/x/{}/scratchpad", SESSION.to_uppercase())).as_deref(),
             Some(SESSION)
         );
-        assert_eq!(session_in("/home/joshd/src/rally"), None);
+        assert_eq!(session_in("/home/user/src/rally"), None);
     }
 
     /// Resumes and ends the test's process group however the test ends, so a failed assert

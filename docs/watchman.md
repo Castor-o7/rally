@@ -127,7 +127,7 @@ whether the gate is alive. See [brief.md](brief.md).
 session:
 
 ```cron
-*/10 * * * * PATH=/home/joshd/.local/bin:/home/joshd/.cargo/bin:/usr/local/bin:/usr/bin:/bin /home/joshd/.local/bin/rally stalls --prompts-only --quiet-after 20m --lock '/tmp/discosim-heavy*.lock' --digest-quiet-after 10m >> /home/joshd/.local/state/rally/stalls.log 2>&1
+*/10 * * * * PATH=$HOME/.local/bin:$HOME/.cargo/bin:/usr/local/bin:/usr/bin:/bin $HOME/.local/bin/rally stalls --prompts-only --quiet-after 20m --lock '/tmp/discosim-heavy*.lock' --digest-quiet-after 10m >> $HOME/.local/state/rally/stalls.log 2>&1
 ```
 
 The `PATH=` is needed: cron's default PATH (`/usr/bin:/bin`) has neither `gh` (`~/.local/bin`) nor the shims

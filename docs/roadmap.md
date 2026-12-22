@@ -1698,9 +1698,9 @@ principles named were durable, accurate and reactive. Found in rally 0x7 by plus
   still limits 6155/6156 to `MARSHAL_CLIENTS` and 6300/22 to `PAIRED_MACHINES`; the installed file is kept here,
   byte for byte, as `deploy/murph/nftables.conf`, so a change to Murph's firewall is a reviewed diff.
 - [ ] **RAL-235: Murph's and a1's new LAN addresses: the firewall file and the docs follow.** Neither address was
-  reserved on the router, and both moved: Murph from .241 to .245 at its 2026-12-15 boot, and a1 from .229 to .202 by
+  reserved on the router, and both moved: Murph at its 2026-12-15 boot, and a1 by
   2026-12-17, after which the firewall refused a1 until Josh changed the rules. Done when: `deploy/murph/nftables.conf`
-  is again byte-identical to Murph's `/etc/nftables.conf` (the allow lists name .202), `docs/deploy-murph.md` and
+  is again byte-identical to Murph's `/etc/nftables.conf` (the allow lists name a1's new address), `docs/deploy-murph.md` and
   `docs/designation.md` give Murph's current address, and the dated records that name the old ones say so in a note.
 - [ ] **RAL-237: The digest's Waiting line says nothing about CI for a project whose gate is none.** From the
   watchman (2026-12-18: YGG submissions listed as "CI none" for 20 hours). Done when: a submission waiting for a

@@ -90,8 +90,8 @@ the top of the block, tells the session what it needs to resume:
 You are a restart of silent-dhole: this session's id is tied to silent-dhole by its transcript's Marshal tag
 [observed], and an earlier session held it. Nothing here was done for you: claim, release and note as you decide.
 - Earlier session of silent-dhole: 00baf303-… [observed from its transcript on this machine, last written 2h ago]
-  transcript: ~/.claude/projects/-home-joshd-Documents-GitHub-Discoteque/00baf303-….jsonl
-  scratchpad: /tmp/claude-1000/-home-joshd-Documents-GitHub-Discoteque/00baf303-…/scratchpad
+  transcript: ~/.claude/projects/-home-user-Documents-GitHub-Discoteque/00baf303-….jsonl
+  scratchpad: /tmp/claude-1000/-home-user-Documents-GitHub-Discoteque/00baf303-…/scratchpad
 A session named silent-dhole recorded these [declared]:
 - Holds: DSM-211 (claimed), DSM-222 (claimed)
 - Last recorded on a story: DSM-206 submit at Castor-o7/DiscoSim@eb9d3cd…, 37m ago
@@ -139,5 +139,5 @@ settings file can't name each session's team). The operator's file is his to cha
 beside Marshal's two SessionStart hooks in `~/.claude/settings.json`:
 
 ```json
-{ "type": "command", "command": "/home/joshd/.local/bin/rally session-start --hook", "timeout": 5 }
+{ "type": "command", "command": "/home/<user>/.local/bin/rally session-start --hook", "timeout": 5 }
 ```

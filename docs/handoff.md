@@ -14,7 +14,7 @@ No storage, schema or service has been chosen.
 ## Where to start
 
 1. Read [design.md](design.md), then `docs/roadmap.md` and `docs/board.md` in the
-   [Muster repository](https://github.com/Castor-o7/muster).
+   Muster repository (private, and since retired).
 2. Settle RAL-4, where Rally runs, with the operator. It shapes everything else.
 3. Finish RAL-1 with the operator before writing feature code.
 

@@ -778,13 +778,13 @@ class MachineTests(unittest.TestCase):
         self.assertEqual(ci_local.mem_available_kb("MemTotal: 1 kB\nMemAvailable:   22156000 kB\n"), 22156000)
 
     def test_playing_sees_the_game_window_not_tests_or_the_editor(self):
-        play = "/usr/bin/godot --path /home/joshd/Documents/GitHub/Discoteque-play "
-        dev = "/usr/bin/godot --path /home/joshd/Documents/GitHub/Discoteque"
+        play = "/usr/bin/godot --path /home/user/Documents/GitHub/Discoteque-play "
+        dev = "/usr/bin/godot --path /home/user/Documents/GitHub/Discoteque"
         self.assertTrue(ci_local.playing([play]))
         self.assertTrue(ci_local.playing([dev]))
-        self.assertFalse(ci_local.playing(["godot --headless --path /home/joshd/Documents/GitHub/Discoteque --script t.gd"]))
-        self.assertFalse(ci_local.playing(["/usr/bin/godot --path /home/joshd/Documents/GitHub/Discoteque --editor"]))
-        self.assertFalse(ci_local.playing(["godot --path /home/joshd/.cache/vibrant-gull/rc/new"]))
+        self.assertFalse(ci_local.playing(["godot --headless --path /home/user/Documents/GitHub/Discoteque --script t.gd"]))
+        self.assertFalse(ci_local.playing(["/usr/bin/godot --path /home/user/Documents/GitHub/Discoteque --editor"]))
+        self.assertFalse(ci_local.playing(["godot --path /home/user/.cache/vibrant-gull/rc/new"]))
 
     def test_slots_one_while_playing_else_the_dial(self):
         with tempfile.TemporaryDirectory() as d:

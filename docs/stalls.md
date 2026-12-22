@@ -194,7 +194,7 @@ when there's nothing to ask (no prompt, no every-team-waiting, no error) and it 
 watchman's cron line can be:
 
 ```cron
-*/10 * * * * PATH=/home/joshd/.local/bin:/home/joshd/.cargo/bin:/usr/local/bin:/usr/bin:/bin /home/joshd/.local/bin/rally stalls --prompts-only --quiet-after 20m --lock '/tmp/discosim-heavy*.lock' --digest-quiet-after 10m >> /home/joshd/.local/state/rally/stalls.log 2>&1
+*/10 * * * * PATH=$HOME/.local/bin:$HOME/.cargo/bin:/usr/local/bin:/usr/bin:/bin $HOME/.local/bin/rally stalls --prompts-only --quiet-after 20m --lock '/tmp/discosim-heavy*.lock' --digest-quiet-after 10m >> $HOME/.local/state/rally/stalls.log 2>&1
 ```
 
 **A blind run fails** (RAL-174). Silence is only an all clear if the run could see. When the roster couldn't be read

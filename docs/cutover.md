@@ -1,7 +1,7 @@
 # Moving the muster from Muster's daemon to Marshal's (RAL-119, refreshed by RAL-197)
 
-**Addresses, 2026-12-17 (RAL-235):** Murph's LAN address has since moved from 192.168.1.241 to 192.168.1.245, and a1's
-from .229 to .202. The record below keeps the addresses as they were.
+**Addresses, 2026-12-17 (RAL-235):** Murph's LAN address and a1's have both changed since.
+The record below writes Murph's as `<murph-address>`.
 
 **Status, 2026-11-17: Muster is retired (condition 5396), and the muster uses Marshal only.** What follows is
 the record of the move as it stood before that, kept as it was, except Marshal's bind, corrected below: since
@@ -48,7 +48,7 @@ approve and the lamplighter's to run.
   tested without that: against a throwaway daemon on test ports (record 5354), and on a1 as a second host
   once the operator has powered it on (grant 5360, MAR-94).
 - **No mesh software is on Murph**, which fits that ruling. The only interface up is `enp5s0`
-  (192.168.1.241, plus a ULA IPv6). No `netbird`, `tailscale`, `wg`, `zerotier-cli` or `nebula` is
+  (`<murph-address>`, plus a ULA IPv6). No `netbird`, `tailscale`, `wg`, `zerotier-cli` or `nebula` is
   installed, and none runs as a unit. (box)
 
 ## The bind: loopback, until 11-17 13:45
@@ -78,7 +78,7 @@ Read on Murph, 2026-11-17 (box).
 | 5 | Rally's viewer (`rally web`, `rally view`) | Since RAL-199, reads Marshal's daemon itself as a Myko client (`marshal`, the default `RALLY_ROSTER_FROM`, `src/marshal.rs`); before it, every roster in `--roster-from` (`marshal-shim,muster-shim`), which upstream 0.60.2 and Muster's retirement left with none | Nothing to change: sessions show from whichever daemon they're on |
 | 6 | `rally wake`, `rally digest`, `rally stalls` and `rally brief` (`src/shims.rs`) | Since RAL-126, read every roster and merge them; since RAL-120, send through `marshal-shim` first, falling back to `muster-shim` only when the first says nothing was sent | Nothing to change |
 | 7 | Rally's SessionStart hook (`rally session-start`, docs/session-hook.md) | Reads the ledger only | Nothing to change |
-| 8 | `rally.service` | A **system** unit (`/etc/systemd/system/rally.service`, `User=joshd`) on `192.168.1.241:6300`, `--secure`. It shares only the `marshal-pg` Postgres with the daemons | Nothing to change |
+| 8 | `rally.service` | A **system** unit (`/etc/systemd/system/rally.service`, `User=<user>`) on `<murph-address>:6300`, `--secure`. It shares only the `marshal-pg` Postgres with the daemons | Nothing to change |
 | 9 | Claude Code plugins | Only `clangd-lsp` and `rust-analyzer-lsp` are enabled. Muster is wired by hand (rows 1 and 2) | Either install Marshal's plugin, or wire it by hand the same way. Not both, or every hook runs twice (`marshal-shim doctor` catches it, MAR-36) |
 | 10 | Binaries | `~/.cargo/bin/muster-shim` and `muster-daemon` (11-08), `marshal-shim` and `marshal-daemon` (11-09, `0.58.1`) | Keep `muster-*` installed until rollback is no longer needed |
 

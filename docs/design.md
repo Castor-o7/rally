@@ -1,7 +1,7 @@
 # Rally design
 
-**Addresses, 2026-12-17 (RAL-235):** Murph's LAN address has since moved from 192.168.1.241 to 192.168.1.245 (it comes
-from DHCP and wasn't reserved). Where this page says .241, read the current address.
+**Addresses, 2026-12-17 (RAL-235):** Murph's LAN address has since changed (it comes
+from DHCP and wasn't reserved). This page writes it as `<murph-address>`.
 
 **Agreed by the operator on 2026-11-02 ([RAL-1](roadmap.md)).** The team that owns Rally can change
 anything here except the decisions the operator has made, which are listed first, but agreed points
@@ -222,12 +222,12 @@ reservation first. Backups go to a1, a laptop that's only available with its lid
 afterwards and alert when overdue, and a restore on a1 has to be tested (RAL-15).
 
 **What we know so far, reported by the watchman on 2026-11-02:** a1's Muster connections go to the
-private LAN address 192.168.1.241:6255. a1 has `Tailscale.app` installed but no `tailscale` or `wg`
+private LAN address `<murph-address>:6255`. a1 has `Tailscale.app` installed but no `tailscale` or `wg`
 command, and has `utun` interfaces nobody has identified, so a VPN isn't ruled out. a1 has been up since
 10-13.
 
 **Reported by vibrant-mink from Murph, the same day:** no Tailscale or WireGuard in use as far as it
-could tell (`tailscaled` inactive, no such interfaces). Its LAN address, 192.168.1.241, comes from DHCP,
+could tell (`tailscaled` inactive, no such interfaces). Its LAN address comes from DHCP,
 so it could change unless the router reserves it; the router wasn't checked. Murph has been up since
 10-15, with crash entries on 09-26 and other reboots on 09-26, 10-12 and 10-15, reasons unknown. It
 didn't reboot on 11-01. Power and network outages that didn't reboot the host weren't checked, because

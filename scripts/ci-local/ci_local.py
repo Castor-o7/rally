@@ -718,7 +718,7 @@ def _pct(q: str) -> int:
     return int(q.rstrip("%"))
 
 
-# What a job inherits from the runner: nothing else. Jobs run as joshd and can read ~ anyway
+# What a job inherits from the runner: nothing else. Jobs run as the operator's account and can read ~ anyway
 # (docs/ci-local.md, "Trust"), but no token, agent socket or password rides in on the environment.
 ENV_ALLOW = {"PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LANGUAGE", "TZ", "TERM",
              # systemd-run --user and flatpak reach the user's manager and bus through these

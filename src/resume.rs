@@ -33,7 +33,7 @@ pub const LOOK_BACK_MS: i64 = 14 * 24 * 60 * 60 * 1000;
 pub const MAX_TRANSCRIPTS: usize = 200;
 
 /// Claude Code's folder name for a working directory: every character but a letter or digit
-/// becomes `-`, so `/home/joshd/src` is `-home-joshd-src`.
+/// becomes `-`, so `/home/user/src` is `-home-user-src`.
 pub fn project_slug(cwd: &str) -> String {
     cwd.chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
@@ -454,10 +454,10 @@ mod tests {
 
     #[test]
     fn the_slug_is_claude_codes() {
-        assert_eq!(project_slug("/home/joshd/src"), "-home-joshd-src");
+        assert_eq!(project_slug("/home/user/src"), "-home-user-src");
         assert_eq!(
-            project_slug("/home/joshd/Documents/GitHub/Discoteque"),
-            "-home-joshd-Documents-GitHub-Discoteque"
+            project_slug("/home/user/Documents/GitHub/Discoteque"),
+            "-home-user-Documents-GitHub-Discoteque"
         );
         assert_eq!(project_slug("/a/b.c_d"), "-a-b-c-d");
     }

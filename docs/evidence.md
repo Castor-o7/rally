@@ -176,5 +176,5 @@ sudo install -o root -g root -m 0644 /dev/stdin /etc/rally/github-token <<< '<th
 
 and add `--github-token-file /etc/rally/github-token` to the service's `ExecStart`. Then run
 `rally check-github-token` as above, and keep what it prints with the story. With the system unit, it runs
-as `joshd`, which must be able to read the file. The 0644 above allows that; tighten it with a group if the host
+as the operator's account, which must be able to read the file. The 0644 above allows that; tighten it with a group if the host
 has other users.
