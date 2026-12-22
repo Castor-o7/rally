@@ -27,6 +27,14 @@ ignore = [
     # and rustup's stable on Murph. And as for RUSTSEC-2026-0387, Rally only verifies the operator's
     # designation signatures, on public data, and never signs. Drop it with ssh-key 0.7 (RAL-209).
     { id = "RUSTSEC-2026-0620", reason = "AVX-512 backend is nightly-only in 4.1.3 and Rally builds with stable; verify-only; review by 2027-03-16" },
+    # rquickjs-sys 0.12.2, through rquickjs -> myko-server: memory-safety bugs in the QuickJS engine it
+    # vendors, fixed in 0.15.0. A real vulnerability, but it takes hostile JavaScript run in that engine,
+    # and no route in Rally reaches it: myko runs JavaScript only for its MCP `execute` tool, and Rally
+    # builds myko's server without a listener (src/store.rs; tests/service.rs,
+    # myko_cant_be_reached_through_the_door). Temporary (RAL-266): the real fix is myko moving to rquickjs
+    # 0.15. Every myko-server up to 8.1.0 needs 0.12, and it isn't an optional feature there. Drop this
+    # entry when Rally takes a myko-server on 0.15.
+    { id = "RUSTSEC-2026-0709", reason = "needs hostile JavaScript run in QuickJS; Rally has no myko listener, so nothing reaches it; temporary until myko moves to rquickjs 0.15; review by 2027-01-22" },
 ]
 
 [licenses]
