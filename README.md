@@ -1,6 +1,6 @@
 # Rally
 
-Rally is the ledger of progress for a muster of agents: what work exists, who has it, how
+Rally is the ledger of progress for a swarm/fleet of agents: what work exists, who has it, how
 far along it is, and what evidence backs that up.
 
 The primary purpose of Rally is a more dynamic multi-agent development environment. When it comes to agent parallelism, token waste and context creep are constant worries. The messaging daemon and MCP tool, Marshal (Muster before it), and this pseudo-deterministic state ledger, Rally: together they make up my most recent attempt at being economic with token usage while maximizing development potential.
