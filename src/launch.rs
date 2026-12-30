@@ -61,7 +61,14 @@ set -g window-status-current-format ""
 #[derive(Serialize, Deserialize)]
 struct Running {
     project: PathBuf,
+    /// The projects before it, oldest first, and when each stopped being the one, in milliseconds since the
+    /// Unix epoch (RAL-289).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    before: Vec<(PathBuf, i64)>,
 }
+
+/// How many projects before the present one are remembered.
+const BEFORE_KEPT: usize = 50;
 
 /// One session tmux has.
 #[derive(Debug, PartialEq, Eq)]
@@ -565,6 +572,18 @@ pub fn address(home: &Home, who: &str) -> Option<String> {
     (!id.is_empty()).then_some(id)
 }
 
+/// [`address`], for something `who` did at `at_ms` (RAL-289). Every project's first team is `team-1`, so it's
+/// `None` when another project was being worked on then: today's `team-1` isn't the one that did it.
+pub fn address_of_then(home: &Home, who: &str, at_ms: i64) -> Option<String> {
+    let ours = who == WATCHMAN || who == LAMPLIGHTER || team_number(who).is_some();
+    let now = read_running(home).ok()??;
+    let then = now.before.iter().find(|(_, until)| at_ms < *until);
+    if !ours || then.is_some_and(|(project, _)| *project != now.project) {
+        return None;
+    }
+    address(home, who)
+}
+
 /// Whether Claude Code has saved a conversation with this id. Without one, resuming would fail.
 fn has_conversation(id: &str) -> bool {
     let config = std::env::var_os("CLAUDE_CONFIG_DIR")
@@ -634,6 +653,10 @@ fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
 }
 
 fn running(home: &Home) -> Result<Option<PathBuf>, String> {
+    Ok(read_running(home)?.map(|running| running.project))
+}
+
+fn read_running(home: &Home) -> Result<Option<Running>, String> {
     let path = home.sessions()?.join("project.json");
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
@@ -641,13 +664,27 @@ fn running(home: &Home) -> Result<Option<PathBuf>, String> {
         Err(why) => return Err(format!("can't read {}: {why}", path.display())),
     };
     serde_json::from_str::<Running>(&text)
-        .map(|running| Some(running.project))
+        .map(Some)
         .map_err(|why| format!("{} can't be read: {why}", path.display()))
 }
 
 fn save_running(home: &Home, project: &Path) -> Result<(), String> {
+    // One that can't be read is replaced, as before.
+    let mut before = Vec::new();
+    if let Ok(Some(earlier)) = read_running(home) {
+        before = earlier.before;
+        if earlier.project != project {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |since| since.as_millis() as i64);
+            before.push((earlier.project, now));
+            let extra = before.len().saturating_sub(BEFORE_KEPT);
+            before.drain(..extra);
+        }
+    }
     let running = Running {
         project: project.to_owned(),
+        before,
     };
     let text = serde_json::to_string(&running).map_err(|why| why.to_string())?;
     write(&home.sessions()?.join("project.json"), &text)
@@ -897,6 +934,36 @@ pub fn at_a_terminal() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// RAL-289: `team-1` of the project worked on now never gets what another project's `team-1` asked for.
+    #[test]
+    fn an_agent_is_found_only_for_what_its_own_project_did() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().join("home"));
+        let (one, two) = (Path::new("/work/one"), Path::new("/work/two"));
+        for (project, id) in [(one, "id-one"), (two, "id-two")] {
+            let ours = home.sessions().unwrap().join(slug(project));
+            std::fs::create_dir_all(&ours).unwrap();
+            std::fs::write(ours.join("team-1.id"), id).unwrap();
+        }
+        let found = |at_ms: i64| address_of_then(&home, "team-1", at_ms);
+        assert_eq!(found(5), None, "nothing was ever started");
+        save_running(&home, one).unwrap();
+        save_running(&home, one).unwrap();
+        assert_eq!(found(5).as_deref(), Some("id-one"));
+        for who in ["team-0", "team-99", "../one/team-1", "calm-otter", "team-2"] {
+            assert_eq!(address_of_then(&home, who, 5), None, "{who}");
+        }
+
+        save_running(&home, two).unwrap();
+        let until = read_running(&home).unwrap().unwrap().before[0].1;
+        assert_eq!(found(until - 1), None, "the other project's team asked");
+        assert_eq!(found(until).as_deref(), Some("id-two"));
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        save_running(&home, one).unwrap();
+        assert_eq!(found(until - 1).as_deref(), Some("id-one"), "back to it");
+        assert_eq!(found(until), None);
+    }
 
     #[test]
     fn every_role_s_slots_are_filled() {

@@ -4677,10 +4677,11 @@ fn inbox_ticker(config: &Path) -> (Option<web::Ticker>, bool) {
 }
 
 /// The person's answers (RAL-284), through the viewer's own pairing at `config`, with which were
-/// sent kept beside `key_file`.
+/// sent kept beside `key_file`. With `home`, they also reach the agents `rally` started (RAL-289).
 fn inbox_answers(
     config: &Path,
     key_file: &Path,
+    home: Option<rally::home::Home>,
 ) -> Option<std::sync::Arc<rally::answers::Answers>> {
     let pairing: Pairing = serde_json::from_str(&std::fs::read_to_string(config).ok()?).ok()?;
     let writer = pairing.clone();
@@ -4706,7 +4707,10 @@ fn inbox_answers(
                 .unwrap_or_else(|_| json!({"error": reply.body.trim()}));
             Ok((reply.status, value))
         }),
-        Box::new(rally::answers::through_marshal),
+        Box::new(move |asker, open, body| {
+            let address = rally::marshal::daemon_address();
+            rally::answers::through_marshal(&address, home.as_ref(), asker, open, body)
+        }),
         key_file.with_file_name(file),
     )))
 }
@@ -5019,7 +5023,7 @@ fn run_viewer(
     );
     std::io::Write::flush(&mut std::io::stdout())?;
     let answers = match &location {
-        None => inbox_answers(&config, key_file),
+        None => inbox_answers(&config, key_file, reads.home.clone()),
         Some(_) => None,
     };
     let reader = ledger_reader(location.clone(), config.clone(), answers.clone());
