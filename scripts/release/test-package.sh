@@ -242,4 +242,14 @@ wait_for "the other agent's team" grep -q '^team-1 1 ' "$HOME/started"
 kept_to_itself "$key" "$HOME/.rally/keys/other"
 rally stop >/dev/null
 sh "$HOME/.local/share/rally/uninstall.sh" --delete-data >/dev/null
+
+# A key added, and setup never finished: that key goes too.
+sh /p/install.sh "$archive" >/dev/null
+in_a_terminal sh -c 'rally key; exec sleep 60'
+answer 'has no API key' "$key"
+wait_for "the key to be kept" shows 'Key taken'
+[ -e "$HOME/.rally/keys/claude" ] || fail "the key wasn't kept"
+tmux_outer kill-server 2>/dev/null || true
+sh "$HOME/.local/share/rally/uninstall.sh" --delete-data >/dev/null || fail "--delete-data refused a Rally whose setup wasn't finished"
+[ ! -e "$HOME/.rally" ] || fail "--delete-data left a key behind"
 echo "passed"
