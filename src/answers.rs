@@ -13,6 +13,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::home::Home;
 use crate::marshal::Sent;
 
 /// The most characters an answer may have, as the ledger has it.
@@ -88,8 +89,17 @@ fn refused(status: u16, error: impl Into<String>) -> Refused {
 pub type ReadInbox = Box<dyn Fn() -> Result<Value, String> + Send + Sync>;
 /// Writes a record's body under a request key: the service's status and its answer.
 pub type Write = Box<dyn Fn(&Value, &str) -> Result<(u16, Value), String> + Send + Sync>;
-/// Sends a message to the first of the names that can be found, given the open rally.
-pub type SendTo = Box<dyn Fn(&[String], &Value, &str) -> Sent + Send + Sync>;
+/// Sends a message to whoever asked, given the open rally.
+pub type SendTo = Box<dyn Fn(&Asker, &Value, &str) -> Sent + Send + Sync>;
+
+/// Who an answer goes to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Asker {
+    /// The names to try, best first: the session that asked, then its team.
+    pub names: Vec<String>,
+    /// When they asked, in milliseconds since the Unix epoch.
+    pub at_ms: i64,
+}
 
 #[derive(Default)]
 struct State {
@@ -125,8 +135,8 @@ pub fn answerable(row: &Value) -> bool {
         && (row["closed"].is_null() || !row["answer"].is_null())
 }
 
-/// Who to send a row's answer to, best first: the session that asked, then its team.
-fn asked_by(row: &Value) -> Vec<String> {
+/// Who to send a row's answer to.
+fn asked_by(row: &Value) -> Asker {
     let mut names: Vec<String> = Vec::new();
     for name in ["name", "team"] {
         if let Some(name) = row["raised_by"][name].as_str().map(str::trim)
@@ -136,7 +146,10 @@ fn asked_by(row: &Value) -> Vec<String> {
             names.push(name.to_owned());
         }
     }
-    names
+    Asker {
+        names,
+        at_ms: row["at_ms"].as_i64().unwrap_or(0),
+    }
 }
 
 /// The message the team gets.
@@ -423,33 +436,77 @@ fn delivery(state: &State, answer: &Value, now_ms: i64) -> (Delivery, Option<Str
     }
 }
 
-/// Sends through Marshal's daemon to the first of `names` that's a live session there, or whose
-/// successor in the open rally is (RAL-199).
-pub fn through_marshal(names: &[String], open: &Value, body: &str) -> Sent {
-    through_marshal_at(&crate::marshal::daemon_address(), names, open, body)
+/// Why a message wasn't sent, in words for the person, with the details in the viewer's log. They're logged when
+/// they change rather than at every try.
+fn not_sent(plain: String, details: &str) -> String {
+    static LAST: Mutex<String> = Mutex::new(String::new());
+    let mut last = held(&LAST);
+    if *last != details {
+        eprintln!("rally: an answer wasn't sent: {details}");
+        details.clone_into(&mut last);
+    }
+    plain
 }
 
-/// [`through_marshal`], with the daemon at `address`.
-pub fn through_marshal_at(address: &str, names: &[String], open: &Value, body: &str) -> Sent {
+/// Sends through Marshal's daemon at `address` to whoever asked. Its names are looked for in turn: as an agent that
+/// `rally` started, by the session the launcher wrote down in `home` (RAL-289); then as a live session, or one whose
+/// successor in the open rally is (RAL-199).
+pub fn through_marshal(
+    address: &str,
+    home: Option<&Home>,
+    asker: &Asker,
+    open: &Value,
+    body: &str,
+) -> Sent {
+    if let (Some(home), Some(first)) = (home, asker.names.first())
+        && crate::launch::cannot_hear(home, first)
+    {
+        return Sent::Failed(
+            // The page puts "Recorded: " in front.
+            "this team's agent takes no messages, so it sees the answer when it next looks".into(),
+        );
+    }
     let roster = match crate::marshal::roster_at(address, Duration::from_secs(5)) {
         Ok(roster) => roster,
-        Err(why) => return Sent::NotHere(why),
+        Err(why) => {
+            return Sent::NotHere(not_sent("Rally's messages aren't running".into(), &why));
+        }
     };
-    let live: Vec<String> = roster["sessions"]
-        .as_array()
-        .into_iter()
-        .flatten()
+    let sessions = roster["sessions"].as_array().cloned().unwrap_or_default();
+    let live: Vec<String> = sessions
+        .iter()
         .filter(|session| crate::shims::stale(session).is_none())
         .filter_map(|session| session["nickname"].as_str().map(str::to_owned))
         .collect();
-    let mut why = "nobody is named as having asked".to_owned();
-    for name in names {
-        match crate::marshal::route(name, open, &live) {
-            Ok(route) => return crate::marshal::send_from(address, "answers", &route.to, body),
-            Err(error) => why = error,
-        }
+    let mut details = "nobody is named as having asked".to_owned();
+    for name in &asker.names {
+        let launched = home
+            .and_then(|home| crate::launch::address_of_then(home, name, asker.at_ms))
+            // Marshal keeps the mail of a session it knows, so one that's stopped still gets it.
+            .filter(|id| sessions.iter().any(|session| session["session_id"] == **id));
+        let to = match launched {
+            Some(id) => id,
+            None => match crate::marshal::route(name, open, &live) {
+                Ok(route) => route.to,
+                Err(why) => {
+                    details = why;
+                    continue;
+                }
+            },
+        };
+        return match crate::marshal::send_from(address, "answers", &to, body) {
+            Sent::Failed(why) => Sent::Failed(not_sent(
+                "Rally can't tell whether it arrived, but the team also finds it by itself".into(),
+                &why,
+            )),
+            Sent::NotHere(why) => {
+                Sent::NotHere(not_sent(format!("{name} couldn't be reached"), &why))
+            }
+            sent => sent,
+        };
     }
-    Sent::NotHere(why)
+    let who = asker.names.first().map_or("whoever asked", String::as_str);
+    Sent::NotHere(not_sent(format!("{who} isn't running now"), &details))
 }
 
 #[cfg(test)]
@@ -530,8 +587,8 @@ mod tests {
         let answers = Answers::new(
             Box::new(move || Ok(crate::inbox::inbox(&held(&reads), true, 2_000))),
             Box::new(move |body, _| Ok(write_to(&writes, "dashboard", "operator", body))),
-            Box::new(move |names, _, body| {
-                held(&sent).push((names.to_vec(), body.to_owned()));
+            Box::new(move |asker, _, body| {
+                held(&sent).push((asker.names.clone(), body.to_owned()));
                 held(&reach).clone()
             }),
             dir.join("answers-sent.json"),

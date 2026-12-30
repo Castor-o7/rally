@@ -1,0 +1,524 @@
+//! `rally` from start to stop (RAL-273), with a stand-in for Claude Code and a real tmux.
+//!
+//! `rally` is typed into a tmux of the test's own, which gives it a real terminal and covers a
+//! person who already uses tmux. `terminal` is `none`, so no window opens on anyone's desktop.
+#![cfg(unix)]
+
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::time::{Duration, Instant};
+
+/// Writes down who it is, where it runs, and its arguments, then waits as a session would.
+const CLAUDE: &str = r#"#!/bin/sh
+[ "$1" = auth ] && { echo '{"loggedIn": true}'; exit; }
+echo "$RALLY_AGENT|$PWD|$*|${CLAUDE_CODE_SESSION_ID:-}${RALLY_DB:-}|${MY_AGENT_KEY:-}" >> "$STAND_IN_LOG"
+last=
+for word in "$@"; do
+  [ "$last" = --session-id ] && [ ! -e "$CLAUDE_CONFIG_DIR/untrusted" ] && : > "$CLAUDE_CONFIG_DIR/projects/p/$word.jsonl"
+  last=$word
+done
+exec sleep 300
+"#;
+
+/// Listens where Marshal would. tests/parts.rs tries the real one.
+const MARSHAL: &str = r#"#!/usr/bin/env python3
+import os, socket, time
+def listen(name):
+    host, port = os.environ[name].rsplit(":", 1)
+    return socket.create_server((host, int(port)))
+a, b = listen("MARSHAL_BIND"), listen("MARSHAL_HOOK_BIND")
+time.sleep(600)
+"#;
+
+struct Trial {
+    dir: tempfile::TempDir,
+}
+
+impl Trial {
+    fn new() -> Self {
+        let dir = tempfile::Builder::new().prefix("rl").tempdir().unwrap();
+        let trial = Self { dir };
+        for folder in ["bin", "cc/projects/p", "h", "app", "other"] {
+            std::fs::create_dir_all(trial.path(folder)).unwrap();
+        }
+        for (name, text) in [
+            ("claude", CLAUDE),
+            ("marshal-daemon", MARSHAL),
+            ("marshal-shim", MARSHAL),
+        ] {
+            let program = trial.path("bin").join(name);
+            std::fs::write(&program, text).unwrap();
+            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        std::fs::write(
+            trial.path("h/settings.json"),
+            r#"{"teams": 2, "terminal": "none"}"#,
+        )
+        .unwrap();
+        let app = trial.path("app");
+        for args in [
+            &["init", "-q"][..],
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "1",
+            ],
+        ] {
+            let done = Command::new("git").current_dir(&app).args(args).status();
+            assert!(done.unwrap().success());
+        }
+        trial
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.dir.path().canonicalize().unwrap().join(name)
+    }
+
+    fn command(&self, program: impl AsRef<std::ffi::OsStr>, folder: &str) -> Command {
+        let mut command = Command::new(program);
+        let path = format!(
+            "{}:{}",
+            self.path("bin").display(),
+            std::env::var("PATH").unwrap()
+        );
+        command
+            .current_dir(self.path(folder))
+            .env("PATH", path)
+            .env("RALLY_HOME", self.path("h"))
+            .env("CLAUDE_CONFIG_DIR", self.path("cc"))
+            .env("STAND_IN_LOG", self.path("log"))
+            .env("RALLY_MARSHAL_BIN", self.path("bin"))
+            .env("RALLY_POSTGRES_BIN", rally::scratch_pg::bin_dir())
+            // As if the person's shell were set up for another ledger.
+            .env("RALLY_DB", "postgres://nobody@127.0.0.1:1/not-this-one")
+            // As if typed from inside a Claude Code session.
+            .env("CLAUDE_CODE_SESSION_ID", "somebody-else")
+            .env_remove("RALLY_AGENT")
+            .env_remove("TMUX");
+        command
+    }
+
+    fn rally(&self, args: &[&str]) -> Output {
+        self.command(env!("CARGO_BIN_EXE_rally"), "app")
+            .args(args)
+            .output()
+            .unwrap()
+    }
+
+    fn outer(&self, args: &[&str]) -> Output {
+        let socket = self.path("outer.sock");
+        self.command("tmux", "app")
+            .args(["-f", "/dev/null", "-S"])
+            .arg(socket)
+            .args(args)
+            .output()
+            .expect("tmux is installed")
+    }
+
+    /// Types `rally` in a terminal of its own.
+    fn type_rally(&self, terminal: &str, folder: &str) {
+        let folder = self.path(folder).display().to_string();
+        let done = self.outer(&[
+            "new-session",
+            "-d",
+            "-s",
+            terminal,
+            "-x",
+            "120",
+            "-y",
+            "40",
+            "-c",
+            &folder,
+            env!("CARGO_BIN_EXE_rally"),
+        ]);
+        assert!(
+            done.status.success(),
+            "{}",
+            String::from_utf8_lossy(&done.stderr)
+        );
+    }
+
+    fn close(&self, terminal: &str) {
+        self.outer(&["kill-session", "-t", terminal]);
+    }
+
+    /// Rally's sessions, each with how many screens show it.
+    fn sessions(&self) -> Vec<String> {
+        let out = Command::new("tmux")
+            .arg("-S")
+            .arg(self.path("h/sessions/tmux.sock"))
+            .args(["list-sessions", "-F", "#{session_name} #{session_attached}"])
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        text.lines().map(str::to_owned).collect()
+    }
+
+    fn wait_for(&self, wanted: &[&str]) {
+        let until = Instant::now() + Duration::from_secs(60);
+        while self.sessions() != wanted {
+            assert!(
+                Instant::now() < until,
+                "wanted {wanted:?}, have {:?}\n{}",
+                self.sessions(),
+                String::from_utf8_lossy(&self.outer(&["capture-pane", "-p"]).stdout)
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// Every start of an agent so far: who, where, its arguments, and a stray session id.
+    fn starts(&self, count: usize) -> Vec<Vec<String>> {
+        let until = Instant::now() + Duration::from_secs(60);
+        loop {
+            let text = std::fs::read_to_string(self.path("log")).unwrap_or_default();
+            let rows: Vec<Vec<String>> = text
+                .lines()
+                .map(|line| line.split('|').map(str::to_owned).collect())
+                .collect();
+            if rows.len() >= count {
+                assert_eq!(rows.len(), count, "{rows:?}");
+                return rows;
+            }
+            assert!(
+                Instant::now() < until,
+                "wanted {count} starts, have {rows:?}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+impl Drop for Trial {
+    fn drop(&mut self) {
+        // The background parts too, however the test ended.
+        self.rally(&["stop"]);
+        for socket in ["h/sessions/tmux.sock", "outer.sock"] {
+            let _ = Command::new("tmux")
+                .arg("-S")
+                .arg(self.path(socket))
+                .arg("kill-server")
+                .output();
+        }
+    }
+}
+
+fn said(out: &Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+}
+
+fn is_in(path: &str, folder: &Path) -> bool {
+    Path::new(path).starts_with(folder)
+}
+
+#[test]
+fn rally_starts_reattaches_begins_and_stops() {
+    let trial = Trial::new();
+    trial.type_rally("one", "app");
+    trial.wait_for(&["lamplighter 0", "watchman 1"]);
+    let starts = trial.starts(2);
+    assert_eq!(
+        (starts[0][0].as_str(), starts[1][0].as_str()),
+        ("watchman", "lamplighter")
+    );
+    for start in &starts {
+        assert!(is_in(&start[1], &trial.path("app")), "{start:?}");
+        assert!(start[2].contains("--session-id"), "{start:?}");
+        assert!(!start[2].contains("skip-permissions"), "{start:?}");
+        assert_eq!(start[3], "", "the starting session's id reached {start:?}");
+    }
+
+    // Typed again, in another folder: the same sessions, after saying where they are.
+    trial.close("one");
+    trial.wait_for(&["lamplighter 0", "watchman 0"]);
+    trial.type_rally("two", "other");
+    let until = Instant::now() + Duration::from_secs(60);
+    while !said(&trial.outer(&["capture-pane", "-p", "-t", "two"])).contains("rally stop") {
+        assert!(Instant::now() < until, "it never said how to switch");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    trial.outer(&["send-keys", "-t", "two", "Enter"]);
+    trial.wait_for(&["lamplighter 0", "watchman 1"]);
+    trial.starts(2);
+
+    // The Watchman opens the teams, each in a worktree of its own; twice opens nothing more.
+    for _ in 0..2 {
+        // As the Watchman, whose session has every variable that the teams' must have of their own.
+        let mut begin = trial.command(env!("CARGO_BIN_EXE_rally"), "app");
+        let begun = begin
+            .args(["begin", "--teams-only"])
+            .env("RALLY_AGENT", "watchman")
+            .env("RALLY_NAME", "watchman")
+            .env("RALLY_TEAM", "watchman")
+            .env(
+                "RALLY_CONFIG",
+                trial.path("h/parts/pairing/agent-watchman.json"),
+            )
+            .output()
+            .unwrap();
+        assert!(begun.status.success(), "{}", said(&begun));
+    }
+    trial.wait_for(&["lamplighter 0", "team-1 0", "team-2 0", "watchman 1"]);
+    let starts = trial.starts(4);
+    let mut teams = [&starts[2][0], &starts[3][0]];
+    teams.sort();
+    assert_eq!(teams, ["team-1", "team-2"], "{starts:?}");
+    let copies = trial.path("h/worktrees");
+    assert!(
+        starts[2..].iter().all(|start| is_in(&start[1], &copies)),
+        "{starts:?}"
+    );
+    assert_ne!(starts[2][1], starts[3][1]);
+
+    // The Watchman has a checkout of its own to read work in, and knows where to write to a team.
+    let check = starts[0][2].split("--add-dir ").nth(1).unwrap();
+    let check = Path::new(check.split(' ').next().unwrap());
+    assert!(is_in(&check.display().to_string(), &copies) && check.join(".git").exists());
+    let status = said(&trial.rally(&["status", "--json"]));
+    let status: serde_json::Value = serde_json::from_str(&status).unwrap();
+    let address = status["agents"][1]["address"].as_str().unwrap();
+    assert!(
+        starts[2][2].contains(address),
+        "{address} isn't team-1's: {starts:?}"
+    );
+
+    // The rally is opened in this Rally's own ledger, once, whoever types it.
+    let begin = ["begin", "--name", "First", "--project", "APP"];
+    for wanted in ["opened", "already open"] {
+        let begun = trial.rally(&begin);
+        assert!(begun.status.success(), "{}", said(&begun));
+        let begun: serde_json::Value = serde_json::from_slice(&begun.stdout).unwrap();
+        assert_eq!(begun["rally"], wanted);
+    }
+    let status = said(&trial.rally(&["status"]));
+    assert!(!status.contains("NOT OK"), "{status}");
+
+    // One closed by hand is the only one brought back, in its own conversation.
+    let killed = Command::new("tmux")
+        .arg("-S")
+        .arg(trial.path("h/sessions/tmux.sock"))
+        .args(["kill-session", "-t", "=lamplighter"])
+        .status();
+    assert!(killed.unwrap().success());
+    trial.type_rally("three", "app");
+    trial.wait_for(&["lamplighter 0", "team-1 0", "team-2 0", "watchman 2"]);
+    let back = trial.starts(5).pop().unwrap();
+    assert_eq!(back[0], "lamplighter");
+    assert!(back[2].contains("--resume"), "{back:?}");
+
+    // An agent can close the teams, and can't stop Rally.
+    let mut agent = trial.command(env!("CARGO_BIN_EXE_rally"), "app");
+    let refused = agent
+        .env("RALLY_AGENT", "watchman")
+        .arg("stop")
+        .output()
+        .unwrap();
+    assert!(!refused.status.success() && said(&refused).contains("Ask them"));
+    assert!(trial.rally(&["stop", "--teams"]).status.success());
+    trial.wait_for(&["lamplighter 0", "watchman 2"]);
+
+    let parts = std::fs::read_to_string(trial.path("h/parts/parts.json")).unwrap();
+    let parts: serde_json::Value = serde_json::from_str(&parts).unwrap();
+    let parts = parts["processes"].as_object().unwrap().clone();
+    assert_eq!(parts.len(), rally::parts::NAMES.len(), "{parts:?}");
+    let stopped = trial.rally(&["stop"]);
+    assert!(stopped.status.success(), "{}", said(&stopped));
+    trial.wait_for(&[]);
+    let status = trial.rally(&["status"]);
+    assert!(said(&status).contains("isn't running"), "{}", said(&status));
+    for (name, part) in parts {
+        let there = Command::new("ps")
+            .args(["-p", &part["pid"].to_string()])
+            .output();
+        assert!(
+            !there.unwrap().status.success(),
+            "the {name} is still running"
+        );
+    }
+    assert!(!said(&status).contains("NOT OK"), "{}", said(&status));
+}
+
+/// Claude Code asks about a new folder in the Watchman's session, where the person is; until they
+/// say yes, no hidden session waits on the same question.
+#[test]
+fn the_lamplighter_waits_until_the_folder_is_trusted() {
+    let trial = Trial::new();
+    std::fs::write(trial.path("cc/untrusted"), "").unwrap();
+    trial.type_rally("one", "app");
+    let watchman = trial.starts(1).remove(0);
+    std::thread::sleep(Duration::from_millis(1500));
+    trial.wait_for(&["watchman 1"]);
+    let words: Vec<&str> = watchman[2].split(' ').collect();
+    let id = words[words
+        .iter()
+        .position(|word| *word == "--session-id")
+        .unwrap()
+        + 1];
+    std::fs::remove_file(trial.path("cc/untrusted")).unwrap();
+    std::fs::write(trial.path(&format!("cc/projects/p/{id}.jsonl")), "").unwrap();
+    trial.wait_for(&["lamplighter 0", "watchman 1"]);
+}
+
+/// An agent Rally knows nothing about, started by the person's own command.
+#[test]
+fn another_agent_runs_every_role_from_its_own_command() {
+    let trial = Trial::new();
+    let program = trial.path("bin/my-agent");
+    std::fs::rename(trial.path("bin/claude"), &program).unwrap();
+    std::fs::write(
+        trial.path("h/settings.json"),
+        r#"{"teams": 1, "terminal": "none", "agent": "other", "agent_command": ["my-agent", "--say", "{start}"], "agent_key_variable": "MY_AGENT_KEY"}"#,
+    )
+    .unwrap();
+    let key = "sk-made-up-0123456789";
+    std::fs::create_dir_all(trial.path("h/keys")).unwrap();
+    std::fs::write(trial.path("h/keys/other"), key).unwrap();
+    std::fs::set_permissions(
+        trial.path("h/keys/other"),
+        std::fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    trial.type_rally("one", "app");
+    trial.wait_for(&["lamplighter 0", "watchman 1"]);
+    let begun = trial.rally(&["begin", "--teams-only"]);
+    assert!(begun.status.success(), "{}", said(&begun));
+    trial.wait_for(&["lamplighter 0", "team-1 0", "watchman 1"]);
+    for start in trial.starts(3) {
+        let role = start[2]
+            .strip_prefix("--say Read ")
+            .and_then(|rest| rest.strip_suffix(" and do what it says."))
+            .unwrap_or_else(|| panic!("{start:?}"));
+        assert!(role.ends_with(&format!("/{}.md", start[0])), "{start:?}");
+        let role = std::fs::read_to_string(role).unwrap();
+        assert!(role.contains("## No messages here"), "{role}");
+        assert_eq!((start[3].as_str(), start[4].as_str()), ("", key));
+    }
+    // It has its key, and tmux, whose command lines others can read, doesn't.
+    for what in [
+        &["list-panes", "-a", "-F", "#{pane_start_command}"][..],
+        &["show-environment", "-t", "=team-1"],
+        &["show-environment", "-g"],
+    ] {
+        let out = Command::new("tmux")
+            .arg("-S")
+            .arg(trial.path("h/sessions/tmux.sock"))
+            .args(what)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", said(&out));
+        assert!(!said(&out).contains(key), "{what:?}");
+    }
+    // No address to write to, and a stop and start begins afresh with the same words.
+    let status = said(&trial.rally(&["status", "--json"]));
+    let status: serde_json::Value = serde_json::from_str(&status).unwrap();
+    assert!(status["agents"][0]["address"].is_null(), "{status}");
+    assert!(trial.rally(&["stop"]).status.success());
+    trial.wait_for(&[]);
+    trial.type_rally("two", "app");
+    trial.wait_for(&["lamplighter 0", "watchman 1"]);
+    let starts = trial.starts(5);
+    let told = |starts: &[Vec<String>]| {
+        let mut told: Vec<String> = starts.iter().map(|start| start[2].clone()).collect();
+        told.sort();
+        told
+    };
+    assert_eq!(told(&starts[..2]), told(&starts[3..]));
+    assert!(!said(&trial.rally(&["status"])).contains("paste"));
+
+    // Another choice reaches only the sessions started after it. With no place in the command for
+    // the first message, the person is told what to paste.
+    std::fs::write(
+        trial.path("h/settings.json"),
+        r#"{"teams": 1, "terminal": "none", "agent": "other", "agent_command": ["my-agent"]}"#,
+    )
+    .unwrap();
+    assert!(trial.rally(&["begin", "--teams-only"]).status.success());
+    trial.wait_for(&["lamplighter 0", "team-1 0", "watchman 1"]);
+    let status = said(&trial.rally(&["status"]));
+    let lines: Vec<&str> = status
+        .lines()
+        .filter(|l| l.contains("paste this"))
+        .collect();
+    assert!(
+        lines.len() == 1 && lines[0].ends_with("/team-1.md and do what it says."),
+        "{status}"
+    );
+    std::fs::write(
+        trial.path("h/settings.json"),
+        r#"{"teams": 1, "terminal": "none"}"#,
+    )
+    .unwrap();
+    let status = said(&trial.rally(&["status", "--json"]));
+    let status: serde_json::Value = serde_json::from_str(&status).unwrap();
+    for agent in status["agents"].as_array().unwrap() {
+        assert!(agent["address"].is_null(), "{status}");
+    }
+}
+
+/// Claude Code would ask about a folder that isn't a worktree of the project, and leave it out.
+#[test]
+fn a_folder_with_no_repository_starts_without_a_checkout() {
+    let trial = Trial::new();
+    trial.type_rally("one", "other");
+    trial.wait_for(&["lamplighter 0", "watchman 1"]);
+    let starts = trial.starts(2);
+    assert!(!starts[0][2].contains("--add-dir"), "{starts:?}");
+}
+
+#[test]
+fn rally_with_no_one_there_prints_its_help_and_starts_nothing() {
+    let trial = Trial::new();
+    let out = trial.rally(&[]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(said(&out).contains("Usage: rally"), "{}", said(&out));
+    assert!(!trial.path("h/sessions").exists());
+}
+
+/// Someone may also have a pairing of their own, with a ledger that isn't this Rally's.
+#[test]
+fn an_agent_never_falls_back_to_the_person_s_own_pairing() {
+    let trial = Trial::new();
+    std::fs::create_dir_all(trial.path("home/.config/rally")).unwrap();
+    std::fs::write(trial.path("home/.config/rally/client.json"), "{}").unwrap();
+    let show = |agent: bool| {
+        let mut rally = trial.command(env!("CARGO_BIN_EXE_rally"), "app");
+        rally.env("HOME", trial.path("home")).arg("show");
+        for name in ["RALLY_CONFIG", "RALLY_DB"] {
+            rally.env_remove(name);
+        }
+        if agent {
+            rally.env("RALLY_AGENT", "team-1");
+        }
+        rally.output().unwrap()
+    };
+    let refused = show(true);
+    assert!(!refused.status.success());
+    assert!(
+        said(&refused).contains("no pairing with its ledger"),
+        "{}",
+        said(&refused)
+    );
+    assert!(!said(&show(false)).contains("no pairing with its ledger"));
+}
+
+#[test]
+fn begin_says_what_is_missing() {
+    let trial = Trial::new();
+    let out = trial.rally(&["begin", "--name", "x", "--project", "APP"]);
+    assert!(
+        !out.status.success() && said(&out).contains("isn't running"),
+        "{}",
+        said(&out)
+    );
+}

@@ -883,7 +883,8 @@ fn an_answer_reaches_the_session_that_asked_through_a_real_daemon() {
 
     let send = |names: &[&str], open: &Value| {
         let names: Vec<String> = names.iter().map(|name| (*name).to_owned()).collect();
-        rally::answers::through_marshal_at(&address, &names, open, "The answer: blue")
+        let asker = rally::answers::Asker { names, at_ms: 0 };
+        rally::answers::through_marshal(&address, None, &asker, open, "The answer: blue")
     };
     let reached = |sent: rally::marshal::Sent| match sent {
         rally::marshal::Sent::Delivered { to_session_id, .. } => to_session_id,

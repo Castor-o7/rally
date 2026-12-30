@@ -9,11 +9,13 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, CommandFactory as _, FromArgMatches as _, Parser, Subcommand};
 use serde_json::{Value, json};
 
 use rally::access::{Pairing, StateDir, write_private};
 use rally::client;
+use rally::key;
+use rally::last_check;
 use rally::ledger::{State, TeamStatus};
 use rally::record::{Kind, Record, Source};
 use rally::serve::{parse_window, read_github_token};
@@ -59,7 +61,8 @@ fn out(text: std::fmt::Arguments) {
 struct Cli {
     #[command(flatten)]
     ledger: rally::store::LedgerFlags,
-    /// The pairing file. Defaults to ~/.config/rally/client.json.
+    /// The pairing file. Defaults to ~/.config/rally/client.json, or without one, to the Rally that
+    /// `rally` started. With RALLY_HOME set, it's that Rally's.
     #[arg(long, env = "RALLY_CONFIG")]
     config: Option<PathBuf>,
     /// The credential to record when writing directly with --db. The service sets its own.
@@ -88,8 +91,9 @@ struct Cli {
     /// write has a new random key.
     #[arg(long, global = true, value_parser = parse_request_key)]
     request_key: Option<String>,
+    /// Without one, `rally` starts Rally and shows the Watchman (RAL-273).
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
 /// Whether each watchman's `rally digest` looks stopped (RAL-87), for `brief` and `stalls`.
@@ -157,6 +161,70 @@ enum InboxAction {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Choose how Rally starts: the Lamplighter's place, the number of teams, and what agents may
+    /// do without asking.
+    Setup {
+        /// Take the usual answers and ask nothing.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Add, replace or remove your agent's API key. It asks for the key, and shows nothing as you
+    /// type.
+    Key {
+        /// Nothing goes here: this is only to refuse a key without showing it again.
+        #[arg(hide = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        nothing: Vec<String>,
+    },
+    /// Start a command with an agent's API key in the variable it reads. The key is on no command
+    /// line this way (RAL-291).
+    #[command(hide = true)]
+    WithKey {
+        agent: String,
+        variable: String,
+        #[arg(last = true, required = true)]
+        command: Vec<std::ffi::OsString>,
+    },
+    /// Print the API key kept for an agent. Claude Code runs this itself, from the settings Rally
+    /// gives its sessions (RAL-291).
+    #[command(hide = true)]
+    ReadKey { agent: String },
+    /// Show one agent's session in this terminal: watchman, lamplighter or team-1.
+    Attach { who: String },
+    /// Say what's running.
+    Status {
+        /// As JSON, for a program.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Stop Rally. Everything recorded is kept, and `rally` starts it again.
+    Stop {
+        /// Close only the teams' terminals.
+        #[arg(long)]
+        teams: bool,
+    },
+    /// Restart one of Rally's background parts, named as `rally status` names it.
+    Restart { part: String },
+    /// The background part that backs the ledger up each day (RAL-274). `rally` starts it.
+    #[command(hide = true)]
+    KeepBackups,
+    /// The background part that says when a check is due (RAL-294). `rally` starts it.
+    #[command(hide = true)]
+    KeepChecks,
+    /// Begin a rally, as the Watchman: open it in the ledger, then a terminal for each team. Run
+    /// again, it opens only what's missing.
+    Begin {
+        #[arg(long, required_unless_present = "teams_only")]
+        name: Option<String>,
+        /// A story prefix the rally works on, such as APP. Repeat for each.
+        #[arg(long = "project", required_unless_present = "teams_only")]
+        projects: Vec<String>,
+        /// How many teams. Without it, the number chosen in `rally setup`.
+        #[arg(long)]
+        teams: Option<u8>,
+        /// Only open the teams' terminals again; the ledger isn't touched.
+        #[arg(long, conflicts_with_all = ["name", "projects"])]
+        teams_only: bool,
+    },
     /// Run the service on this machine. Needs --db and --head-file. Prints where it's listening.
     Serve(rally::serve::Args),
     /// Run the read-only viewer on this machine's loopback address. See docs/web.md.
@@ -200,6 +268,10 @@ enum Command {
         #[arg(long, env = "RALLY_ROSTER_FROM", value_delimiter = ',',
               default_values_t = web::DEFAULT_ROSTER_FROM.map(String::from))]
         roster_from: Vec<String>,
+        /// Rally's home, when `rally` started this viewer: the main screen then shows which
+        /// sessions and parts are running (RAL-282).
+        #[arg(long)]
+        home: Option<PathBuf>,
     },
     /// Open the viewer in your browser, or with --window in a window of its own (RAL-208), signed
     /// in, starting it first if it isn't running (RAL-82).
@@ -1120,11 +1192,14 @@ enum Command {
         #[arg(long, default_value_t = 24.0)]
         max_age_hours: f64,
     },
-    /// With --db and --head-file naming a new, empty ledger: restore it from a backup directory,
-    /// then check it. Refuses a ledger that already exists. See docs/service.md.
+    /// Put Rally's ledger back as it was in a backup, keeping what it holds now. Without --from, list
+    /// the backups. With --db and --head-file naming a new, empty ledger instead: restore a backup
+    /// directory into that, then check it, refusing a ledger that already exists. See
+    /// docs/background-parts.md and docs/service.md.
     Restore {
+        /// A backup's name, such as 2026-12-30, or its folder
         #[arg(long)]
-        from: PathBuf,
+        from: Option<PathBuf>,
     },
     /// On the service's host, with --db: accept the current head after a lost or damaged head file.
     /// Refuses a broken chain. This also accepts any removal `check` was reporting, so compare with a
@@ -1397,10 +1472,113 @@ fn own_repositories(config: Option<PathBuf>) {
     rally::head::set_owners(&list.map(|(projects, _)| projects).unwrap_or_default());
 }
 
+/// The commands about Rally on this computer (RAL-273), or `None` when it's another one.
+fn launcher(command: Option<&Command>, with_db: bool) -> Option<Result<(), String>> {
+    use rally::{home::Home, launch, parts, settings::Settings, setup};
+    let run =
+        |act: &dyn Fn(&Home) -> Result<(), String>| Some(Home::from_env().and_then(|h| act(&h)));
+    match command {
+        None => run(&launch::start),
+        Some(Command::Setup { yes: true }) => run(&|home| setup::defaults(home).map(drop)),
+        Some(Command::Setup { yes: false }) => run(&|home| {
+            if !launch::at_a_terminal() {
+                return Err("`rally setup` asks questions, so type it in a terminal; `rally setup --yes` takes the usual answers".to_owned());
+            }
+            // Settings that can't be read are what `setup` is there to replace.
+            setup::run(home, Settings::load(home).unwrap_or_default()).map(drop)
+        }),
+        Some(Command::Key { nothing }) => run(&|home| {
+            if !nothing.is_empty() {
+                return Err(
+                    "type `rally key` alone, and it asks for the key. If that was your key, \
+                            it's now in your shell's history"
+                        .to_owned(),
+                );
+            }
+            if !launch::at_a_terminal() {
+                return Err("`rally key` asks for the key, so type it in a terminal".to_owned());
+            }
+            setup::change_key(home)
+        }),
+        Some(Command::WithKey {
+            agent,
+            variable,
+            command,
+        }) => run(&|home| Err(key::become_with_key(home, agent, variable, command))),
+        Some(Command::ReadKey { agent }) => run(&|home| {
+            let key = key::read(home, agent)?
+                .ok_or("Rally has no API key for this agent. Type `rally key` to add one")?;
+            println!("{}", key.reveal());
+            Ok(())
+        }),
+        Some(Command::Attach { who }) => run(&|home| launch::attach(home, who)),
+        Some(Command::Status { json }) => run(&|home| {
+            let mut status = launch::status(home)?;
+            // The check before this one, for the Lamplighter itself.
+            let last = last_check::read(home);
+            let now_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |since| since.as_millis() as i64);
+            if std::env::var("RALLY_NAME").is_ok_and(|name| name == launch::LAMPLIGHTER) {
+                // Not being able to keep it is no reason to hide the status.
+                let _ = last_check::note(home, &status, now_ms);
+            }
+            if *json {
+                status["last_check"] = json!(last);
+                println!("{status:#}");
+            } else {
+                print!("{}", launch::status_words(&status));
+                print!("{}", last_check::words(last.as_ref(), now_ms));
+            }
+            Ok(())
+        }),
+        Some(Command::Stop { teams }) => run(&|home| {
+            println!("{}", launch::stop(home, *teams)?);
+            Ok(())
+        }),
+        Some(Command::Restart { part }) => run(&|home| parts::restart(home, part)),
+        Some(Command::Restore { from }) if !with_db => run(&|home| {
+            let from = from.as_deref().map(|from| from.to_string_lossy());
+            println!("{}", parts::restore(home, from.as_deref())?);
+            Ok(())
+        }),
+        Some(Command::KeepBackups) => run(&parts::keep_backups),
+        Some(Command::KeepChecks) => run(&rally::checks::keep),
+        Some(Command::Begin {
+            name,
+            projects,
+            teams,
+            ..
+        }) => run(&|home| {
+            let open = name.as_deref().map(|name| (name, projects.as_slice()));
+            println!("{:#}", launch::begin(home, open, *teams)?);
+            Ok(())
+        }),
+        Some(_) => None,
+    }
+}
+
 fn main() -> ExitCode {
-    let matches = plain_help(<Cli as clap::CommandFactory>::command()).get_matches();
-    let cli = <Cli as clap::FromArgMatches>::from_arg_matches(&matches)
-        .unwrap_or_else(|error| error.exit());
+    let mut help = plain_help(Cli::command());
+    let mut cli =
+        Cli::from_arg_matches(&help.clone().get_matches()).unwrap_or_else(|error| error.exit());
+    // Alone, and typed by a person: anything else without a command gets the help, as it did.
+    if cli.command.is_none() && (std::env::args_os().len() > 1 || !rally::launch::at_a_terminal()) {
+        eprintln!("{}", help.render_help());
+        return ExitCode::from(2);
+    }
+    if let Some(done) = launcher(cli.command.as_ref(), cli.ledger.db.is_some()) {
+        return match done {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(why) => {
+                eprintln!("rally: {}", escape_for_terminal(&why));
+                ExitCode::FAILURE
+            }
+        };
+    }
+    let Some(command) = cli.command.take() else {
+        return ExitCode::from(2);
+    };
     own_repositories(cli.config.clone());
     if let Command::SessionStart {
         team,
@@ -1409,7 +1587,7 @@ fn main() -> ExitCode {
         hook,
         session_id,
         cwd,
-    } = &cli.command
+    } = &command
     {
         let harness = rally::session::Harness::parse(harness.as_deref());
         // The hook's input: one JSON object with the session's id and folder (RAL-152).
@@ -1439,7 +1617,7 @@ fn main() -> ExitCode {
         session_start(cli.config.clone(), team.as_deref(), *verbose, harness, who);
         return ExitCode::SUCCESS;
     }
-    if let Command::Head { remote, local } = &cli.command {
+    if let Command::Head { remote, local } = &command {
         return match rally::head::head(Path::new("."), remote.as_deref(), *local) {
             Ok(out) => {
                 println!("{}", escape_for_terminal(&out));
@@ -1455,7 +1633,7 @@ fn main() -> ExitCode {
         github_token_file,
         repo,
         pull,
-    } = &cli.command
+    } = &command
     {
         return match check_github_token(github_token_file, repo, *pull) {
             Ok(out) => {
@@ -1476,7 +1654,7 @@ fn main() -> ExitCode {
         checks,
         timeout,
         every,
-    } = &cli.command
+    } = &command
     {
         return match wait_green(
             target,
@@ -1498,7 +1676,7 @@ fn main() -> ExitCode {
             }
         };
     }
-    if let Command::ReplayCheck { from, expect } = &cli.command {
+    if let Command::ReplayCheck { from, expect } = &command {
         let expect = match expect.as_deref().map(parse_head).transpose() {
             Ok(expect) => expect,
             Err(error) => {
@@ -1514,7 +1692,7 @@ fn main() -> ExitCode {
         println!("{}", escape_for_terminal(&text));
         return ExitCode::from(check.code);
     }
-    if let Command::Roster = &cli.command {
+    if let Command::Roster = &command {
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |since| since.as_millis() as i64);
@@ -1530,7 +1708,7 @@ fn main() -> ExitCode {
             }
         };
     }
-    if let Command::Levi { repo, levi } = &cli.command {
+    if let Command::Levi { repo, levi } = &command {
         return match rally::levi::read(levi, repo) {
             Ok(out) => {
                 let text = serde_json::to_string_pretty(&out).unwrap_or_default();
@@ -1543,7 +1721,7 @@ fn main() -> ExitCode {
             }
         };
     }
-    match run(cli) {
+    match run(cli, command) {
         // Nothing to say prints nothing, not an empty line (RAL-164, for cron).
         Ok(output) if output.is_empty() => ExitCode::SUCCESS,
         Ok(output) => {
@@ -3451,9 +3629,22 @@ fn digest_pass(
     // Through Marshal's daemon, a designated name is followed through the open rally's session
     // records to a live session (RAL-199). Both are read once, when a digest is first due.
     let through_marshal = shims.iter().any(|source| source == rally::marshal::SOURCE);
+    let launched = (named == Some(rally::launch::WATCHMAN)
+        && std::env::var_os(rally::home::HOME_ENV).is_some())
+    .then(rally::home::Home::from_env)
+    .transpose()?;
     let routing: std::cell::OnceCell<(Value, Vec<String>)> = std::cell::OnceCell::new();
     // The name a digest for `name` goes to, or `None` with the reason in `row`.
     let route_to = |name: &str, row: &mut Value| -> Option<String> {
+        // Started by `rally` (RAL-274): the launcher wrote down the Watchman's session.
+        if let Some(home) = &launched {
+            let to = rally::launch::address(home, name);
+            if to.is_none() {
+                row["decision"] = json!("due, and kept until the Watchman is started");
+                row["not_started"] = json!(true);
+            }
+            return to;
+        }
         if through_marshal {
             let (open, live) = routing.get_or_init(|| {
                 let open = get("/v1/rallies")
@@ -3709,6 +3900,8 @@ fn digest_pass(
                     .to_owned();
                 let delivery = match (due, row["decision"] == "sent") {
                     (_, true) => Delivery::Sent,
+                    // No one has started a Watchman yet, which is nothing to alarm the operator about.
+                    _ if row["not_started"] == true => Delivery::NotDue,
                     (true, false) => Delivery::Undelivered(&why),
                     (false, false) => Delivery::NotDue,
                 };
@@ -4188,9 +4381,24 @@ fn create_new_private(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
 fn config_path(config: Option<PathBuf>) -> Result<PathBuf, Box<dyn std::error::Error>> {
     match config {
         Some(path) => Ok(path),
+        // The default is a hand-made setup's pairing, never the one of the Rally that started them.
+        None if std::env::var_os(rally::launch::AGENT_ENV).is_some() => {
+            Err("this session was started by Rally, and has no pairing with its ledger: \
+                 RALLY_CONFIG isn't set. Tell the person, who can type `rally stop` and then `rally`."
+                .into())
+        }
         None => {
             let home = std::env::var_os("HOME").ok_or("HOME isn't set; use --config")?;
-            Ok(PathBuf::from(home).join(".config/rally/client.json"))
+            let by_hand = PathBuf::from(home).join(".config/rally/client.json");
+            // A hand-made setup keeps its own ledger, unless RALLY_HOME names a Rally. Anyone else
+            // has only the one that `rally` started.
+            let named = std::env::var_os(rally::home::HOME_ENV).is_some_and(|home| !home.is_empty());
+            let started = rally::parts::person_pairing(&rally::home::Home::from_env()?);
+            if named || (!by_hand.exists() && started.exists()) {
+                Ok(started)
+            } else {
+                Ok(by_hand)
+            }
         }
     }
 }
@@ -4521,10 +4729,11 @@ fn inbox_ticker(config: &Path) -> (Option<web::Ticker>, bool) {
 }
 
 /// The person's answers (RAL-284), through the viewer's own pairing at `config`, with which were
-/// sent kept beside `key_file`.
+/// sent kept beside `key_file`. With `home`, they also reach the agents `rally` started (RAL-289).
 fn inbox_answers(
     config: &Path,
     key_file: &Path,
+    home: Option<rally::home::Home>,
 ) -> Option<std::sync::Arc<rally::answers::Answers>> {
     let pairing: Pairing = serde_json::from_str(&std::fs::read_to_string(config).ok()?).ok()?;
     let writer = pairing.clone();
@@ -4550,7 +4759,10 @@ fn inbox_answers(
                 .unwrap_or_else(|_| json!({"error": reply.body.trim()}));
             Ok((reply.status, value))
         }),
-        Box::new(rally::answers::through_marshal),
+        Box::new(move |asker, open, body| {
+            let address = rally::marshal::daemon_address();
+            rally::answers::through_marshal(&address, home.as_ref(), asker, open, body)
+        }),
         key_file.with_file_name(file),
     )))
 }
@@ -4863,7 +5075,7 @@ fn run_viewer(
     );
     std::io::Write::flush(&mut std::io::stdout())?;
     let answers = match &location {
-        None => inbox_answers(&config, key_file),
+        None => inbox_answers(&config, key_file, reads.home.clone()),
         Some(_) => None,
     };
     let reader = ledger_reader(location.clone(), config.clone(), answers.clone());
@@ -4917,22 +5129,22 @@ fn init(
     Ok(json!({"init": files}).to_string())
 }
 
-fn run(cli: Cli) -> Result<String, Box<dyn std::error::Error>> {
+fn run(cli: Cli, command: Command) -> Result<String, Box<dyn std::error::Error>> {
     if let Command::Init {
         files,
         dir,
         harness,
-    } = &cli.command
+    } = &command
     {
         return init(files, dir.as_deref(), harness.as_deref());
     }
     // These never touch the database, so a stray password file setting mustn't block them.
     let uses_database = !matches!(
-        cli.command,
+        command,
         Command::AddMachine { .. } | Command::Revoke { .. } | Command::Pair
     );
     let location = cli.ledger.location(uses_database)?;
-    let ci_wait = match &cli.command {
+    let ci_wait = match &command {
         Command::Merge { ci_wait, .. } => Duration::from_secs(*ci_wait),
         _ => Duration::ZERO,
     };
@@ -4941,7 +5153,18 @@ fn run(cli: Cli) -> Result<String, Box<dyn std::error::Error>> {
     let mut also_said: Option<String> = None;
     // A submission's diff against the default branch, read here (RAL-226).
     let mut submit_diff: Option<Result<rally::ledger::SubmitDiff, String>> = None;
-    let (kind, body) = match cli.command {
+    let (kind, body) = match command {
+        Command::Setup { .. }
+        | Command::Key { .. }
+        | Command::WithKey { .. }
+        | Command::ReadKey { .. }
+        | Command::Attach { .. }
+        | Command::Status { .. }
+        | Command::Stop { .. }
+        | Command::Restart { .. }
+        | Command::KeepBackups
+        | Command::KeepChecks
+        | Command::Begin { .. } => return Err("handled before the ledger is read".into()),
         Command::Serve(args) => return rally::serve::run(location, args),
         Command::AddMachine {
             name,
@@ -5014,6 +5237,7 @@ fn run(cli: Cli) -> Result<String, Box<dyn std::error::Error>> {
             new_key,
             code_seconds,
             roster_from,
+            home,
         } => {
             let config = config_path(cli.config)?;
             let key_file = key_file.unwrap_or_else(|| config.with_file_name("web-key"));
@@ -5070,6 +5294,7 @@ fn run(cli: Cli) -> Result<String, Box<dyn std::error::Error>> {
                 backup,
                 web::LocalReads {
                     local,
+                    home: home.map(rally::home::Home::at),
                     roster_from,
                     projects_file: projects,
                 },
@@ -5130,6 +5355,7 @@ fn run(cli: Cli) -> Result<String, Box<dyn std::error::Error>> {
                     .collect(),
                 watchman_summaries: absolute(watchman_summaries),
                 key_file: absolute(key_file),
+                home: None,
             };
             let open = if window {
                 Open::Window(at)
@@ -5190,6 +5416,7 @@ fn run(cli: Cli) -> Result<String, Box<dyn std::error::Error>> {
         Command::Restore { from } => {
             let location =
                 location.ok_or("restore needs --db and --head-file for the new ledger")?;
+            let from = from.ok_or("restore with --db needs --from and a backup directory")?;
             let (records, head) = rally::backup::read(&from)?;
             let saved = rally::backup::saved(&from)?;
             let restored = Store::restore(&location, &records)?;
@@ -5884,7 +6111,7 @@ fn run(cli: Cli) -> Result<String, Box<dyn std::error::Error>> {
             if let Some(location) = &location {
                 // On the host, without the service's key: nothing counts as designated.
                 let store = Store::open_read_only(location)?;
-                let report = match cli.command {
+                let report = match command {
                     Command::Verifications => store.verifications_report(None)?,
                     Command::Handover => store.handover_report(None)?,
                     _ => store.designation_report(None)?,
@@ -5892,7 +6119,7 @@ fn run(cli: Cli) -> Result<String, Box<dyn std::error::Error>> {
                 return Ok(report.to_string());
             }
             let pairing = read_pairing(&config_path(cli.config.clone())?)?;
-            let path = match cli.command {
+            let path = match command {
                 Command::Verifications => "/v1/verifications",
                 Command::Handover => "/v1/handover",
                 _ => "/v1/designation",
@@ -7084,6 +7311,24 @@ fn now_ms() -> Result<i64, Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A command renamed here would quietly go back to asking.
+    #[test]
+    fn every_command_agents_may_run_unasked_exists() {
+        // All of Rally's commands, built unoptimized, need more stack than a test's thread has.
+        let test = std::thread::Builder::new().stack_size(16 << 20).spawn(|| {
+            let rally = Cli::command();
+            for who in ["watchman", "lamplighter", "team-1"] {
+                for allowed in rally::settings::allowed_commands(who) {
+                    let found = allowed
+                        .split(' ')
+                        .try_fold(&rally, |command, word| command.find_subcommand(word));
+                    assert!(found.is_some(), "there's no `rally {allowed}`");
+                }
+            }
+        });
+        test.unwrap().join().unwrap();
+    }
 
     /// RAL-244: a 429 after the client's one wait is said as the rate limit, with when to retry;
     /// any other refusal isn't.

@@ -725,6 +725,21 @@ fn another_site_cant_press_the_button() {
     assert_eq!(press_sign_in(&viewer, &path, "").0, 303);
 }
 
+/// The sign-in page's style is the one file anyone may read, and it's the same for everyone.
+#[test]
+fn only_the_sign_in_pages_style_is_served_before_signing_in() {
+    let viewer = start();
+    let (status, text) = bare(&viewer, "GET", "/sign-in.css", &viewer.address, "");
+    assert_eq!(status, 200, "{text}");
+    for path in ["/app.css", "/lantern.css", "/lantern.js", "/api/status"] {
+        let (status, text) = bare(&viewer, "GET", path, &viewer.address, "");
+        assert_eq!(status, 401, "{path}");
+        assert!(text.contains("rally view"), "{text}");
+    }
+    let elsewhere = bare(&viewer, "GET", "/sign-in.css", "evil.example", "");
+    assert_eq!(elsewhere.0, 403);
+}
+
 #[test]
 fn a_huge_sign_in_body_is_refused() {
     let viewer = start();
@@ -1612,6 +1627,176 @@ fn a_real_browser_signs_in_through_the_button() {
             .as_str()
             .unwrap_or_default()
             .contains("other sites can't read this page"),
+        "{seen}"
+    );
+}
+
+/// RAL-282: the main screen draws the open rally from the ledger, says what it doesn't know, takes
+/// the keyboard, and runs nothing an agent wrote.
+#[test]
+fn the_main_screen_draws_the_open_rally() {
+    let Some(chrome) = browser() else { return };
+    let viewer = start_after("[]", None, 60, |db, dir| {
+        let run = |args: &[&str]| {
+            let out = on(db, dir)
+                .args(["--credential", "a1", "--as", "team-1"])
+                .args(args)
+                .output()
+                .unwrap();
+            let why = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "{args:?}: {why}");
+        };
+        run(&[
+            "open-rally",
+            "--name",
+            "Launch",
+            "--project",
+            "APP",
+            "--team",
+            "team-1",
+        ]);
+        run(&[
+            "new-story",
+            "APP",
+            "--title",
+            ATTACK,
+            "--roadmap",
+            "/dev/null",
+        ]);
+        run(&[
+            "new-story",
+            "APP",
+            "--title",
+            "Second",
+            "--roadmap",
+            "/dev/null",
+        ]);
+        run(&["claim", "APP-1", "--team", "team-1"]);
+    });
+    let probe = r##"(async () => {
+        const until = Date.now() + 20000;
+        while (!document.querySelector(".seg") && Date.now() < until) await new Promise((r) => setTimeout(r, 50));
+        const middle = () => document.getElementById("middle").innerText;
+        const text = document.body.innerText;
+        const whole = middle();
+        const segments = [...document.querySelectorAll(".seg")];
+        // A page in the background gets no focus events, so this points at the first piece instead.
+        segments[0].dispatchEvent(new MouseEvent("mouseenter"));
+        const first = middle();
+        segments[0].focus();
+        segments[0].dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+        const second = document.activeElement.getAttribute("aria-label");
+        const fills = segments.map((segment) => segment.getAttribute("fill"));
+        const markup = document.querySelectorAll("#sky img, #sky script").length;
+        const asked = performance.getEntriesByType("resource").map((entry) => new URL(entry.name).pathname);
+        const order = asked.filter((path) => path.startsWith("/api/")).slice(0, 2);
+        const goals = document.querySelectorAll(".goal").length;
+        return { text, whole, first, second, fills, markup, order, goals };
+    })()"##;
+    let (ok, seen, stderr) = run_browser_env(
+        &viewer,
+        &chrome,
+        Some(probe),
+        None,
+        None,
+        &[("RALLY_BROWSER_PAGE", "/")],
+    );
+    assert!(ok, "{seen}\n{stderr}");
+    let probe = &seen["probe"];
+    let has = |key: &str, text: &str| {
+        let whole = probe[key].as_str().unwrap_or_default();
+        assert!(whole.contains(text), "{key} has no {text:?}: {seen}");
+    };
+    has("text", "Launch");
+    has("text", "Not known");
+    has("text", "Building");
+    has("whole", "of 2 checked");
+    has("first", ATTACK);
+    has("second", "Second");
+    assert_eq!(probe["fills"], json!(["url(#h-claimed)", "none"]), "{seen}");
+    // A story added while the page loads shows in seconds, not at the next full read.
+    assert_eq!(
+        probe["order"],
+        json!(["/api/fresh", "/api/status"]),
+        "{seen}"
+    );
+    // Its one goal has no name of its own, only the prefix APP.
+    assert_eq!(probe["goals"], 0, "{seen}");
+    assert_eq!(probe["markup"], 0, "{seen}");
+
+    // RAL-283: the Board names the same stories, each in its column, and opens their details.
+    let board = r##"(async () => {
+        const until = Date.now() + 20000;
+        while (!document.querySelector("#columns li") && Date.now() < until) await new Promise((r) => setTimeout(r, 50));
+        return {
+            columns: [...document.querySelectorAll("#columns section")].map((s) =>
+                [s.querySelector("h2").firstChild.textContent, ...[...s.querySelectorAll("a")].map((a) => a.textContent)]),
+            link: document.querySelector("#columns a").getAttribute("href"),
+            here: document.querySelector("nav [aria-current]").textContent,
+            markup: document.querySelectorAll("#sky img, #sky script").length,
+        };
+    })()"##;
+    let (ok, seen, stderr) = run_browser_env(
+        &viewer,
+        &chrome,
+        Some(board),
+        None,
+        None,
+        &[("RALLY_BROWSER_PAGE", "/board")],
+    );
+    assert!(ok, "{seen}\n{stderr}");
+    assert_eq!(
+        seen["probe"],
+        json!({
+            "columns": [["Not started", "Second"], ["Being built", ATTACK], ["Waiting for a check"], ["Checked"]],
+            "link": "/details#/story/APP-2", "here": "Board", "markup": 0,
+        }),
+        "{seen}"
+    );
+}
+
+/// With no rally yet, it doesn't send anyone to a Watchman's terminal that isn't there.
+#[test]
+fn before_a_rally_the_main_screen_says_where_the_watchman_is() {
+    let Some(chrome) = browser() else { return };
+    let viewer = start();
+    let probe = r##"(async () => {
+        const until = Date.now() + 20000;
+        while (!document.querySelector("#middle .title") && Date.now() < until) await new Promise((r) => setTimeout(r, 50));
+        return [{ running: true }, { running: null, not_started: "starting" }, { running: false }].map((watchman) => {
+            status.lantern = { ...status.lantern, watchman: { waiting: 0, ...watchman } };
+            draw(true);
+            return [...document.querySelectorAll("#middle p")].map((line) => line.textContent);
+        });
+    })()"##;
+    let (ok, seen, stderr) = run_browser_env(
+        &viewer,
+        &chrome,
+        Some(probe),
+        None,
+        None,
+        &[("RALLY_BROWSER_PAGE", "/")],
+    );
+    assert!(ok, "{seen}\n{stderr}");
+    assert_eq!(
+        seen["probe"],
+        json!([
+            [
+                "Watchman",
+                "No rally yet",
+                "Tell the Watchman, in its terminal, what you want built."
+            ],
+            [
+                "Watchman is starting",
+                "No rally yet",
+                "Once it's up, tell it what you want built."
+            ],
+            [
+                "Watchman isn't running",
+                "No rally yet",
+                "Type rally in a terminal to start it. Then tell the Watchman what you want built."
+            ],
+        ]),
         "{seen}"
     );
 }

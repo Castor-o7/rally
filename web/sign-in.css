@@ -1,0 +1,15 @@
+/* The page before the dashboard. Anyone who can reach the viewer can read this file: nothing private goes in it. */
+:root { color-scheme: dark; --ink: #eceaff; --dim: #a9aacb; --page: #07071a; --glow: #1b1850; --light: #c9bfff; --on: #14122f; }
+@media (prefers-color-scheme: light) {
+  :root { color-scheme: light; --ink: #1d1a3c; --dim: #5a5878; --page: #f3f1fb; --glow: #ffffff; --light: #5d48c4; --on: #ffffff; }
+}
+body {
+  margin: 0; min-height: 100vh; box-sizing: border-box; padding: 24px; color: var(--ink);
+  background: var(--page) radial-gradient(700px 480px at 50% 45%, var(--glow), var(--page) 80%) no-repeat;
+  font: 15px/1.5 "Noto Sans", system-ui, sans-serif; text-align: center;
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 22px;
+}
+h1 { margin: 0; font-size: 34px; font-weight: 400; }
+p { margin: 0; max-width: 340px; color: var(--dim); }
+button { padding: 11px 24px; border: 0; border-radius: 10px; background: var(--light); color: var(--on); font: inherit; font-size: 16px; cursor: pointer; }
+button:focus-visible { outline: 2px solid var(--ink); outline-offset: 3px; }
