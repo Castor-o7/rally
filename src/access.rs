@@ -260,6 +260,11 @@ impl StateDir {
         self.save(&machines)
     }
 
+    /// Whether `name` is paired as the dashboard (RAL-284).
+    pub fn is_viewer(&self, name: &str) -> Result<bool, AccessError> {
+        Ok(self.machines()?.get(name).is_some_and(|m| m.viewer))
+    }
+
     /// Finds who a token belongs to, comparing against every machine's hash.
     /// Whether `name` is paired, and if so whether it can't write a team's or the watchman's
     /// records (RAL-53): it only reads, or it's the dashboard's (RAL-284).

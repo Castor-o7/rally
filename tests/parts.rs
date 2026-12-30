@@ -125,10 +125,21 @@ fn one_start_does_it_all_and_the_data_stays() {
     });
     assert_eq!(pids(&root), first);
 
-    // The viewer can't write, and starts with no one else's projects.
+    // The viewer can only tick off and answer, and starts with no one else's projects.
     let viewer = std::fs::read_to_string(root.join("parts/ledger/machines.json")).unwrap();
     let machines: serde_json::Value = serde_json::from_str(&viewer).unwrap();
-    assert_eq!(machines["viewer"]["read_only"], true, "{machines}");
+    assert_eq!(machines["viewer"]["viewer"], true, "{machines}");
+    let viewer: rally::access::Pairing = serde_json::from_str(
+        &std::fs::read_to_string(root.join("parts/pairing/viewer.json")).unwrap(),
+    )
+    .unwrap();
+    let who = rally::client::request(&viewer, "GET", "/v1/whoami", None, &[]).unwrap();
+    let who: serde_json::Value = serde_json::from_str(&who.body).unwrap();
+    assert_eq!(
+        (&who["viewer"], &who["answers"]),
+        (&true.into(), &true.into()),
+        "{who}"
+    );
     assert_eq!(
         std::fs::read_to_string(root.join("parts/pairing/projects.json"))
             .unwrap()
