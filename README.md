@@ -58,9 +58,17 @@ What Rally is for, in the operator's words and the ideals that follow from them,
 
 ## Try it
 
-A first run on one machine, with a throwaway Postgres. You need a Rust toolchain and
-Postgres's `initdb` and `pg_ctl` on your `PATH`. Nothing here touches `~/.config/rally` or a Postgres you already
-run.
+A first run on one machine, with a throwaway Postgres. You need:
+
+- a Rust toolchain;
+- Postgres's `initdb`, `pg_ctl` and `createdb` on your `PATH` (Debian and Ubuntu keep the first two in
+  `/usr/lib/postgresql/<version>/bin`);
+- on Linux, the libraries the build links: on Debian and Ubuntu, `build-essential pkg-config libssl-dev
+  libwebkit2gtk-4.1-dev`. The last is only for `rally view --window`: add `--no-default-features` to the build to do
+  without it.
+
+Paste it into one shell, from a clone of this repository. Nothing here touches `~/.config/rally` or a Postgres you
+already run. CI runs this block on every change.
 
 ```sh
 cargo build --release --locked
@@ -72,26 +80,31 @@ initdb -D $T/pg -U rally -A trust -E UTF8 >/dev/null
 pg_ctl -D $T/pg -o "-p 54330 -c listen_addresses=127.0.0.1 -c unix_socket_directories=$T" -l $T/pg.log -w start
 createdb -h 127.0.0.1 -p 54330 -U rally rally
 
-# The service, and a pairing for this shell.
+# The service. Only it gets the database's address: with RALLY_DB set, every other command would try to write to
+# the database itself, and be refused while the service holds it.
 export RALLY_STATE_DIR=$T/state RALLY_HEAD_FILE=$T/state/ledger.head
-export RALLY_DB=postgres://rally@127.0.0.1:54330/rally
+RALLY_DB=postgres://rally@127.0.0.1:54330/rally rally serve --bind 127.0.0.1:6311 &
+sleep 2
+
+# A pairing, so that this shell's commands go through the service.
 export RALLY_CONFIG=$T/client.json
-rally serve --bind 127.0.0.1:6311 &
 rally add-machine me --address 127.0.0.1:6311 --out $T/me.pair
 rally pair < $T/me.pair && rm $T/me.pair
 export RALLY_NAME=me
 
-# One story, from ready to in review, and a check that the ledger hasn't been rewritten.
+# One story, from ready to in review. Then someone else verifies it, naming the commit they read, in full.
 rally ready DEMO-1
 rally claim DEMO-1 --team me
 rally submit DEMO-1 --team me --not-checkable --evidence "a note: tried Rally" --untested "everything"
+RALLY_NAME=someone-else rally verify DEMO-1 --commit $(git rev-parse HEAD) --note "read the note"
+
+# The story with its history, and a check that the ledger hasn't been rewritten.
 rally show DEMO-1
 rally check
 ```
 
-`rally show DEMO-1` gives the story in review with its history, and `rally check` ends with `"ok": true`. Verifying
-is someone else's job by design: under another `RALLY_NAME`, `rally verify DEMO-1 --commit <commit> --note <what
-you read>`. To clear up: `kill %1; pg_ctl -D $T/pg stop; rm -r $T`.
+`rally show DEMO-1` gives the story as `"state": "verified"`, with its history, and `rally check` says `"ok": true`.
+Verifying is someone else's job by design: Rally refuses it from the name that submitted. To clear up: `kill %1; pg_ctl -D $T/pg stop; rm -r $T`.
 
 `-A trust` lets any local account into that throwaway Postgres without a password, which is fine for a trial and
 wrong for anything you keep. A real setup, with a password file, TLS pairing across machines and the limits the
