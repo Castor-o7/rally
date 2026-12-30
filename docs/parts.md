@@ -31,6 +31,10 @@ rally verify DSM-37 --commit <last> --note "all parts read"                 # re
   It works while the part is Verified, whatever the story's state, and only from the verification's own credential
   and declared name. A later read of the part clears it. The story list's `part_commits`, which `rally gate`
   passes, include it.
+- **After a part is verified** (RAL-287), its verifier can do the same with `rally verify <ID> --part <k> --commit
+  <new commit> --note "..."`. A verified part can't be returned alone: the fix goes in another part or in the close.
+  Once the whole story is verified, `rally send-back <ID>` without `--part` returns the story as a whole. Its parts
+  stay verified, so the team claims it and submits the close again.
 - **With every part verified, the close is the holding team's move** (RAL-141). The story stays Claimed until
   that team's plain submit; a verify, send-back or `read-merged` tried first is refused saying so, and `rally
   show` and `rally waiting` (`closes_due`) name it as what's next. With a rally open, `closes_due` lists only
