@@ -6,6 +6,7 @@ use std::io::{BufRead, Write};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use crate::agent::Agent;
 use crate::home::Home;
 use crate::settings::{Lamplighter, MAX_TEAMS, Settings};
 
@@ -46,18 +47,20 @@ enum Ran {
 }
 type RunTool<'a> = &'a dyn Fn(&str, &[&str]) -> Result<Ran, std::io::Error>;
 
-/// Refuses, saying what to do, when Claude Code or git is missing or Claude Code is signed out. When
+/// Refuses, saying what to do, when the agent or git is missing or the agent is signed out. When
 /// the sign-in can't be read, it says so and lets the person carry on.
 fn check_tools(run: RunTool) -> Result<Option<String>, String> {
+    let agent = Agent::default();
+    let (name, program) = (agent.name(), agent.program());
     if !matches!(
-        run("claude", &["--version"]),
+        run(program, &["--version"]),
         Ok(Ran::Finished { ok: true, .. })
     ) {
-        return Err(
-            "Rally needs Claude Code, and `claude` doesn't run here. Install it from \
-                    https://claude.com/claude-code, then type `rally` again."
-                .to_owned(),
-        );
+        return Err(format!(
+            "Rally needs {name}, and `{program}` doesn't run here. Install it from {}, then type \
+             `rally` again.",
+            agent.install_from()
+        ));
     }
     // On a Mac without Apple's command line tools, `git` is there but fails.
     if !matches!(
@@ -73,22 +76,19 @@ fn check_tools(run: RunTool) -> Result<Option<String>, String> {
             "Rally needs git, and `git` doesn't run here. {how}, then type `rally` again."
         ));
     }
-    let signed_in = match run("claude", &["auth", "status", "--json"]) {
-        Ok(Ran::Finished { printed, .. }) => serde_json::from_str::<serde_json::Value>(&printed)
-            .ok()
-            .and_then(|status| status["loggedIn"].as_bool()),
+    let signed_in = match run(program, agent.sign_in_check()) {
+        Ok(Ran::Finished { printed, .. }) => agent.signed_in(&printed),
         _ => None,
     };
     match signed_in {
         Some(true) => Ok(None),
-        Some(false) => Err("Claude Code isn't signed in. Type `claude` and sign in, then type \
-                            `rally` again."
-            .to_owned()),
-        None => Ok(Some(
-            "Rally couldn't tell whether Claude Code is signed in. If its sessions ask you to sign \
-             in, do that first."
-                .to_owned(),
+        Some(false) => Err(format!(
+            "{name} isn't signed in. Type `{program}` and sign in, then type `rally` again."
         )),
+        None => Ok(Some(format!(
+            "Rally couldn't tell whether {name} is signed in. If its sessions ask you to sign in, \
+             do that first."
+        ))),
     }
 }
 

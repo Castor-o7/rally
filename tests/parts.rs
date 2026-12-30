@@ -295,7 +295,7 @@ fn an_agent_gets_this_marshal_and_only_the_permission_it_was_given() {
     let read = |path: PathBuf| -> serde_json::Value {
         serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
     };
-    let mcp = read(wiring.mcp_config.unwrap());
+    let mcp = read(wiring.files.mcp_config.unwrap());
     let shim = &mcp["mcpServers"]["marshal"]["env"];
     // The shim reads this file before the person's own `~/.config/marshal/daemon-address`.
     let file = Path::new(shim["XDG_CONFIG_HOME"].as_str().unwrap()).join("marshal/daemon-address");
@@ -303,16 +303,23 @@ fn an_agent_gets_this_marshal_and_only_the_permission_it_was_given() {
     assert_eq!(address.trim(), env["MARSHAL_DAEMON_ADDRESS"]);
     assert_eq!(address.trim(), env["RALLY_MARSHAL_ADDRESS"]);
     let denied = rally::key::denied_rules(&Home::at(scratch.root("one")));
-    let settings = read(wiring.settings.unwrap());
+    let settings = read(wiring.files.settings.unwrap());
     assert_eq!(settings["permissions"], serde_json::json!({"deny": denied}));
     assert!(
         settings["apiKeyHelper"].is_null(),
         "it would come before the person's own sign-in"
     );
-    let allowed = read(set.0.wiring("team-1", true).unwrap().settings.unwrap());
+    let allowed = read(
+        set.0
+            .wiring("team-1", true)
+            .unwrap()
+            .files
+            .settings
+            .unwrap(),
+    );
     assert_eq!(
         allowed["permissions"],
-        serde_json::json!({"deny": denied, "allow": rally::settings::allowed_rules("team-1")})
+        serde_json::json!({"deny": denied, "allow": rally::agent::claude_rules("team-1")})
     );
     for bad in ["", "../x", "Team 1", "a;b", "rally", "viewer", "you"] {
         assert!(set.0.wiring(bad, false).is_err(), "{bad:?}");
@@ -355,7 +362,7 @@ fn an_agents_key_is_found_in_its_own_file_only() {
         assert!(!value.contains(MADE_UP), "{name}");
     }
     let settings: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(wiring.settings.unwrap()).unwrap()).unwrap();
+        serde_json::from_slice(&std::fs::read(wiring.files.settings.unwrap()).unwrap()).unwrap();
     // As Claude Code runs it: through the shell, wherever it is.
     let helper = settings["apiKeyHelper"].as_str().unwrap();
     let ran = |line: &str| {
@@ -436,7 +443,7 @@ fn the_watchman_hears_what_a_team_records() {
     // A session's own shim, as Claude Code starts it from the files `wiring` wrote.
     let wiring = set.0.wiring("watchman", false).unwrap();
     let mcp: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(wiring.mcp_config.unwrap()).unwrap()).unwrap();
+        serde_json::from_slice(&std::fs::read(wiring.files.mcp_config.unwrap()).unwrap()).unwrap();
     let server = &mcp["mcpServers"]["marshal"];
     let mut command = Command::new(server["command"].as_str().unwrap());
     let (env, unset) = (wiring.env, wiring.unset);
@@ -465,7 +472,7 @@ fn the_watchman_hears_what_a_team_records() {
     }
     // Claude Code hears through the `Stop` hook in the settings `wiring` wrote: it waits, and says what came.
     let settings: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(wiring.settings.unwrap()).unwrap()).unwrap();
+        serde_json::from_slice(&std::fs::read(wiring.files.settings.unwrap()).unwrap()).unwrap();
     let hook = settings["hooks"]["Stop"][0]["hooks"][0]["command"]
         .as_str()
         .unwrap()

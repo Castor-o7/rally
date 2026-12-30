@@ -115,6 +115,7 @@ pub const SHARED_MODULES: &[&str] = &[
 /// every command but the service's, which it passes on whole to `serve`
 /// (`tests::main_only_passes_serve_on` keeps it so).
 pub const CLIENT_MODULES: &[&str] = &[
+    "agent",
     "answers",
     "backup",
     "builds",

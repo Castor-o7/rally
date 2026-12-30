@@ -11,9 +11,6 @@ use std::path::PathBuf;
 
 use crate::home::{HOME_ENV, Home};
 
-/// The agent a key is for, until setup asks which one is used (RAL-290).
-pub const CLAUDE: &str = "claude";
-
 /// The hidden command that prints the key, for Claude Code's `apiKeyHelper`.
 pub const READ_COMMAND: &str = "read-key";
 

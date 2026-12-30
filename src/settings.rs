@@ -43,22 +43,6 @@ pub fn allowed_commands(who: &str) -> Vec<&'static str> {
     EVERY_AGENT.iter().chain(own).copied().collect()
 }
 
-/// [`allowed_commands`] as Claude Code's permission rules. A command with commands of its own is
-/// allowed only as it stands, so `rally inbox` doesn't bring `rally inbox done` with it.
-pub fn allowed_rules(who: &str) -> Vec<String> {
-    allowed_commands(who)
-        .into_iter()
-        .flat_map(|command| {
-            let alone = format!("Bash(rally {command})");
-            if command == "inbox" {
-                vec![alone]
-            } else {
-                vec![alone, format!("Bash(rally {command} *)")]
-            }
-        })
-        .collect()
-}
-
 /// Where the Lamplighter's session is.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -140,6 +124,7 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent::claude_rules as allowed_rules;
 
     #[test]
     fn settings_come_back_as_saved_with_a_newer_rally_s_fields_kept() {

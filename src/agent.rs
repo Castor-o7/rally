@@ -1,0 +1,320 @@
+//! The agent a session runs (RAL-290): everything Rally knows about one agent program and not about
+//! agents in general. The launcher, the background parts and the setup questions ask here.
+
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+
+use serde_json::json;
+
+use crate::home::Home;
+use crate::key;
+use crate::parts::write_whole;
+use crate::settings::allowed_commands;
+use crate::terminal;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Agent {
+    #[default]
+    Claude,
+}
+
+/// Rally's own Marshal, as an agent's session reaches it.
+pub struct Marshal<'a> {
+    pub shim: &'a str,
+    /// The folder whose `marshal/daemon-address` the shim reads first.
+    pub config: &'a Path,
+    pub daemon: &'a str,
+    pub token: &'a str,
+}
+
+/// The files written for one agent's session, which it is started with.
+#[derive(Clone, Debug, Default)]
+pub struct Files {
+    pub mcp_config: Option<PathBuf>,
+    pub settings: Option<PathBuf>,
+}
+
+/// One start of one agent.
+pub struct Start<'a> {
+    pub who: &'a str,
+    pub files: &'a Files,
+    pub role: &'a Path,
+    /// A folder it may use besides the one it starts in.
+    pub other_folder: Option<&'a Path>,
+    pub conversation: &'a str,
+    pub resume: bool,
+    /// What it's told first.
+    pub line: &'a str,
+}
+
+impl Agent {
+    /// What the person calls it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Claude => "Claude Code",
+        }
+    }
+
+    /// The command that starts it.
+    pub fn program(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+        }
+    }
+
+    pub fn install_from(self) -> &'static str {
+        match self {
+            Self::Claude => "https://claude.com/claude-code",
+        }
+    }
+
+    pub fn find(self) -> Result<PathBuf, String> {
+        terminal::find(self.program()).ok_or_else(|| {
+            format!(
+                "{} isn't installed, or `{}` isn't on the PATH. See {}",
+                self.name(),
+                self.program(),
+                self.install_from()
+            )
+        })
+    }
+
+    /// The arguments that make it say whether it's signed in: see [`Agent::signed_in`].
+    pub fn sign_in_check(self) -> &'static [&'static str] {
+        match self {
+            Self::Claude => &["auth", "status", "--json"],
+        }
+    }
+
+    /// What `printed`, the answer to [`Agent::sign_in_check`], says. `None`: it can't be told.
+    pub fn signed_in(self, printed: &str) -> Option<bool> {
+        match self {
+            Self::Claude => serde_json::from_str::<serde_json::Value>(printed)
+                .ok()
+                .and_then(|status| status["loggedIn"].as_bool()),
+        }
+    }
+
+    /// The variable whose key it uses before any other, ours included.
+    pub fn key_variable(self) -> &'static str {
+        match self {
+            Self::Claude => "ANTHROPIC_API_KEY",
+        }
+    }
+
+    /// What it's paid with when the person is signed in.
+    pub fn plan(self) -> &'static str {
+        match self {
+            Self::Claude => "your Claude plan",
+        }
+    }
+
+    /// Whether it has saved a conversation with this id. Without one, resuming would fail.
+    pub fn has_conversation(self, id: &str) -> bool {
+        match self {
+            Self::Claude => {
+                let file = format!("{id}.jsonl");
+                claude_folder()
+                    .and_then(|folder| std::fs::read_dir(folder.join("projects")).ok())
+                    .is_some_and(|dirs| dirs.flatten().any(|dir| dir.path().join(&file).is_file()))
+            }
+        }
+    }
+
+    /// The words after the program's own name.
+    pub fn arguments(self, start: &Start) -> Vec<OsString> {
+        match self {
+            Self::Claude => {
+                let mut args: Vec<OsString> = Vec::new();
+                // First: it takes every word up to the next option.
+                if let Some(config) = &start.files.mcp_config {
+                    args.extend(["--mcp-config".into(), config.into()]);
+                }
+                if let Some(settings) = &start.files.settings {
+                    args.extend(["--settings".into(), settings.into()]);
+                }
+                if let Some(folder) = start.other_folder {
+                    args.extend(["--add-dir".into(), folder.into()]);
+                }
+                let which = if start.resume {
+                    "--resume"
+                } else {
+                    "--session-id"
+                };
+                args.extend(["--name", start.who, which, start.conversation].map(OsString::from));
+                args.extend(["--append-system-prompt-file".into(), start.role.into()]);
+                args.push(start.line.into());
+                args
+            }
+        }
+    }
+
+    /// Writes, in `dir`, the files that put `who` on our Marshal and, after the person's yes, let it
+    /// run its everyday `rally` commands without asking.
+    pub fn write_files(
+        self,
+        home: &Home,
+        rally: &Path,
+        dir: &Path,
+        who: &str,
+        marshal: &Marshal,
+        allow_rally_commands: bool,
+    ) -> Result<Files, String> {
+        match self {
+            Self::Claude => {
+                // The shim's settings are set for the shim alone: the agent's git and gh keep the
+                // person's.
+                let mcp = json!({"mcpServers": {"marshal": {
+                    "command": marshal.shim,
+                    "env": {
+                        "XDG_CONFIG_HOME": marshal.config,
+                        "MARSHAL_DAEMON_ADDRESS": marshal.daemon,
+                        "MARSHAL_TOKEN": marshal.token,
+                    },
+                }}});
+                // The same hooks as Marshal's own plugin, run by the shim we brought.
+                let command = |what: &str| format!("{} claude-hook {what}", quoted(marshal.shim));
+                let hook = |what: &str| json!({"type": "command", "timeout": 10, "command": command(what)});
+                let wait = json!({"type": "command", "asyncRewake": true, "timeout": 2_592_000,
+                                  "command": command("wait")});
+                let mut settings = json!({"hooks": {
+                    "SessionStart": [{"hooks": [hook("session-start"), wait]}],
+                    "Stop": [{"hooks": [wait]}],
+                    "StopFailure": [{"hooks": [hook("stop-failure")]}],
+                    "UserPromptSubmit": [{"hooks": [hook("prompt-submit")]}],
+                    "PostToolUse": [{"hooks": [hook("post-tool-use")]}],
+                    "SessionEnd": [{"hooks": [hook("session-end")]}],
+                }});
+                // Marshal's plugin, if the person has it, would put this agent on their own Marshal
+                // as well.
+                let theirs: serde_json::Map<String, serde_json::Value> = claude_marshal_plugins()
+                    .into_iter()
+                    .map(|plugin| (plugin, json!(false)))
+                    .collect();
+                if !theirs.is_empty() {
+                    settings["enabledPlugins"] = theirs.into();
+                }
+                settings["permissions"] = json!({"deny": key::denied_rules(home)});
+                if allow_rally_commands {
+                    settings["permissions"]["allow"] = json!(claude_rules(who));
+                }
+                // Only when there's a key: Claude Code uses it before the person's own sign-in.
+                if key::kept(home, self.program()) {
+                    settings["apiKeyHelper"] = json!(key::helper(home, rally, self.program()));
+                }
+                let files = Files {
+                    mcp_config: Some(dir.join(format!("{who}.mcp.json"))),
+                    settings: Some(dir.join(format!("{who}.settings.json"))),
+                };
+                for (path, value) in [(&files.mcp_config, &mcp), (&files.settings, &settings)] {
+                    if let Some(path) = path {
+                        write_whole(path, value)?;
+                    }
+                }
+                Ok(files)
+            }
+        }
+    }
+}
+
+/// Whether a variable ties a program to the agent session it was started from, whichever agent that
+/// was. The person's own choices, such as `CLAUDE_CONFIG_DIR` or a sign-in token, don't.
+pub fn is_a_session_s(name: &str) -> bool {
+    [
+        "CLAUDECODE",
+        "CLAUDE_PID",
+        "CLAUDE_EFFORT",
+        "CLAUDE_CODE_ENTRYPOINT",
+        "CLAUDE_CODE_EXECPATH",
+        "CLAUDE_CODE_SSE_PORT",
+        "CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS",
+        "AI_AGENT",
+    ]
+    .contains(&name)
+        || [
+            "CLAUDE_CODE_SESSION_",
+            "CLAUDE_CODE_CHILD_",
+            "CLAUDE_CODE_MESSAGING_",
+        ]
+        .iter()
+        .any(|start| name.starts_with(start))
+}
+
+/// [`allowed_commands`] as Claude Code's permission rules. A command with commands of its own is
+/// allowed only as it stands, so `rally inbox` doesn't bring `rally inbox done` with it.
+pub fn claude_rules(who: &str) -> Vec<String> {
+    allowed_commands(who)
+        .into_iter()
+        .flat_map(|command| {
+            let alone = format!("Bash(rally {command})");
+            if command == "inbox" {
+                vec![alone]
+            } else {
+                vec![alone, format!("Bash(rally {command} *)")]
+            }
+        })
+        .collect()
+}
+
+/// Where Claude Code keeps the person's settings and conversations.
+fn claude_folder() -> Option<PathBuf> {
+    std::env::var_os("CLAUDE_CONFIG_DIR")
+        .map(PathBuf::from)
+        .or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".claude")))
+}
+
+/// The person's own Marshal plugins, by the names Claude Code gives them.
+fn claude_marshal_plugins() -> Vec<String> {
+    let settings: Option<serde_json::Value> = claude_folder().and_then(|folder| {
+        crate::view::read_json(&folder.join("settings.json"))
+            .ok()
+            .flatten()
+    });
+    settings
+        .as_ref()
+        .and_then(|settings| settings["enabledPlugins"].as_object())
+        .map(|plugins| {
+            plugins
+                .keys()
+                .filter(|name| name.starts_with("marshal-shim@"))
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// A path as one word in the shell that runs a hook.
+fn quoted(path: &str) -> String {
+    format!("'{}'", path.replace('\'', r"'\''"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn claude_code_is_started_as_it_always_was() {
+        let files = Files {
+            mcp_config: Some("/a/mcp.json".into()),
+            settings: Some("/a/settings.json".into()),
+        };
+        let mut start = Start {
+            who: "watchman",
+            files: &files,
+            role: Path::new("/r/watchman.md"),
+            other_folder: Some(Path::new("/w/watchman")),
+            conversation: "an-id",
+            resume: false,
+            line: "Start.",
+        };
+        let words = "--mcp-config /a/mcp.json --settings /a/settings.json --add-dir /w/watchman \
+                     --name watchman --session-id an-id --append-system-prompt-file \
+                     /r/watchman.md Start.";
+        assert_eq!(Agent::Claude.arguments(&start).join(" ".as_ref()), words);
+        start.resume = true;
+        start.other_folder = None;
+        let words = "--mcp-config /a/mcp.json --settings /a/settings.json --name watchman \
+                     --resume an-id --append-system-prompt-file /r/watchman.md Start.";
+        assert_eq!(Agent::Claude.arguments(&start).join(" ".as_ref()), words);
+    }
+}
