@@ -637,6 +637,9 @@ pub fn open_pull_ids(
     if !valid_repo(repo) {
         return refuse("the repository isn't owner/repo".into());
     }
+    if owners.is_empty() {
+        return refuse("the service was given no GitHub owners (RALLY_GITHUB_OWNERS)".into());
+    }
     let owner = repo.split('/').next().unwrap_or("");
     if !owners.iter().any(|o| o.eq_ignore_ascii_case(owner)) {
         return refuse(format!(
@@ -1001,9 +1004,6 @@ pub fn test_base(secure: bool) -> Result<Option<String>, String> {
     }
     Ok(Some(base))
 }
-
-/// The owners `/v1/open-ids` may read, unless the service is told otherwise.
-pub const DEFAULT_OWNERS: &str = "Castor-o7";
 
 /// How many submissions are checked at once.
 pub const WORKERS: usize = 2;
@@ -1862,7 +1862,7 @@ mod tests {
     }
 
     fn owners() -> Vec<String> {
-        vec![DEFAULT_OWNERS.to_owned()]
+        vec!["Castor-o7".to_owned()]
     }
 
     /// A GitHub that mustn't be asked anything.
@@ -1883,6 +1883,21 @@ mod tests {
     /// RAL-68: a repository outside the service's owners is refused, and the token is never used.
     #[test]
     fn a_repository_outside_the_owners_is_refused_without_asking_github() {
+        // RAL-280: no owner is built in, so with none given none is read.
+        let out = open_pull_ids(
+            &Untouchable,
+            &[],
+            "Castor-o7/muster",
+            "docs/roadmap.md",
+            "MUS",
+        );
+        assert!(
+            out["reason"]
+                .as_str()
+                .unwrap()
+                .contains("RALLY_GITHUB_OWNERS"),
+            "{out}"
+        );
         for repo in ["someone-else/private-repo", "Castor-o7-evil/muster"] {
             let out = open_pull_ids(&Untouchable, &owners(), repo, "docs/roadmap.md", "MUS");
             assert_eq!(out["checked"], false, "{out}");

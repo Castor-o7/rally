@@ -64,6 +64,9 @@ fn rally_command(db: &Ledger, name: &str, args: &[&str]) -> Command {
         .env_remove("RALLY_TEAM")
         .env_remove("RALLY_HARNESS")
         .env_remove("RALLY_PROJECTS")
+        .env_remove("RALLY_CONFIG")
+        // Nor its pairing and projects list, which are under the home folder (RAL-280).
+        .env("HOME", db.dir.path().join("home"))
         // This machine's shims aren't read: a test that wants a roster says so (RAL-120).
         .env("RALLY_ROSTER_FROM", "rally-test-has-no-shim");
     command
@@ -103,6 +106,15 @@ fn evidence_is_checked_at_submit_and_amended_in_review() {
             &["submit", "RAL-3", "--team", "rally", "--evidence", evidence],
         )
     };
+    // No project is built in, so with no list of the person's own any repository will do; the list
+    // beside the pairing is read without being named (RAL-280).
+    let beside = db.dir.path().join("home/.config/rally");
+    std::fs::create_dir_all(&beside).unwrap();
+    std::fs::write(
+        beside.join("projects.json"),
+        include_str!("fixtures/projects.json"),
+    )
+    .unwrap();
     let typo = submit(&format!("Castor-o7/ralyl@{COMMIT}"));
     assert!(
         typo.contains("names Castor-o7/ralyl, but RAL stories are in Castor-o7/rally"),

@@ -25,7 +25,7 @@ use rally::web::{
 };
 use rally::window;
 
-/// A ledger of progress for a muster of agents.
+/// A ledger of progress for a team of agents.
 #[derive(Parser)]
 #[command(version = rally::version())]
 struct Cli {
@@ -147,7 +147,7 @@ enum Command {
         #[arg(long, default_value_t = 1.0)]
         backup_max_age_hours: f64,
         /// Read a team's day summaries from a local folder instead of GitHub, as PREFIX=FOLDER, for
-        /// example RAL=~/Documents/Gamoire/rally/docs/muster. Repeatable. The folder is only read.
+        /// example APP=~/notes/app. Repeatable. The folder is only read.
         #[arg(long = "summaries", value_name = "PREFIX=FOLDER")]
         summaries: Vec<String>,
         /// Read the watchman's writeups from this local folder instead of GitHub.
@@ -333,7 +333,7 @@ enum Command {
         /// Repeatable; kept in the pid file, so a restart keeps it.
         #[arg(long = "gate")]
         gates: Vec<String>,
-        /// RAL-221: once a digest has been due but undelivered this long (the watchman can't be
+        /// Once a digest has been due but undelivered this long (the watchman can't be
         /// found on Marshal, or sending fails), raise ONE urgent item in the operator's inbox
         /// saying why, closed once a digest goes. Written as rally-digest, through the pairing.
         #[arg(long = "alarm-after", env = "RALLY_DIGEST_ALARM_AFTER", value_parser = parse_window,
@@ -346,8 +346,8 @@ enum Command {
     /// and there differ. In a repository that isn't on GitHub, the commit checked out here, as
     /// `local:<folder>@<full sha>` (RAL-278). Read-only; needs no pairing.
     Head {
-        /// The remote to read. Without it: the branch's upstream, else the one remote that's a
-        /// Castor-o7 repository (refused if there are two), else origin, else the only one.
+        /// The remote to read. Without it: the branch's upstream, else the one whose
+        /// owner is in your projects list (refused if there are two), else the only one.
         #[arg(long)]
         remote: Option<String>,
         /// Name the commit here without pushing it, as `local:<folder>@<full sha>`, though the
@@ -381,7 +381,7 @@ enum Command {
         levi: PathBuf,
     },
     /// Marshal's roster as Rally reads it (RAL-207), read-only: every source in RALLY_ROSTER_FROM
-    /// (by default Rally reading Marshal's daemon itself, RAL-199), merged, stale rows left out,
+    /// (by default Rally reading Marshal's daemon itself), merged, stale rows left out,
     /// printed as JSON in `marshal-roster`'s shape, `{read_at, sessions}`, with `stale_sessions`,
     /// `read_with` and `passed_over` beside. It registers nothing and puts no row on the roster.
     /// Needs no pairing. Fails, saying why for each source, when none gives a roster.
@@ -708,7 +708,7 @@ enum Command {
         #[arg(long)]
         note: String,
     },
-    /// Record a major event of the open rally (RAL-104), such as an incident that took the muster's
+    /// Record a major event of the open rally (RAL-104), such as an incident that took the teams'
     /// time: a one-line headline, how serious it was, and what backs it. Declared, and shown in the
     /// viewer's report box, newest first.
     Event {
@@ -795,8 +795,8 @@ enum Command {
         leg: Option<String>,
     },
     /// Prompts for the watchman from Marshal's roster and Rally's records (RAL-7): each row of the
-    /// design's stall table that holds for a team, and whether every team is waiting at once, as
-    /// on 2026-10-30. Read-only. Prompts, never conclusions. See docs/stalls.md.
+    /// design's stall table that holds for a team, and whether every team is waiting at once.
+    /// Read-only. Prompts, never conclusions. See docs/stalls.md.
     Stalls {
         /// The projects, with each one's `team` and `sessions`, instead of the defaults.
         #[arg(long)]
@@ -1021,7 +1021,7 @@ enum Command {
     ReadMerged {
         story: String,
         /// The story's latest recorded merge: its full hash, or an abbreviation that the checkout
-        /// in the current directory expands to one commit (0xF triage W2). The full hash is
+        /// in the current directory expands to one commit. The full hash is
         /// recorded.
         #[arg(long)]
         commit: String,
@@ -1293,8 +1293,77 @@ fn escape_for_terminal(text: &str) -> String {
     escaped
 }
 
+/// `text` without its story numbers, such as " (RAL-76)" or " (RAL-7, RAL-164)" (RAL-280). They're
+/// for whoever changes the code; to anyone else a number means nothing.
+fn without_story_numbers(text: &str) -> String {
+    let is_story = |word: &str| {
+        word.split_once('-').is_some_and(|(prefix, number)| {
+            !prefix.is_empty()
+                && prefix.chars().all(|c| c.is_ascii_uppercase())
+                && number.starts_with(|c: char| c.is_ascii_digit())
+                && number.chars().all(|c| c.is_ascii_alphanumeric())
+        })
+    };
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(open) = rest.find(" (") {
+        let inside = &rest[open + 2..];
+        let end = inside.find(')');
+        match end {
+            Some(end) if inside[..end].split(", ").all(is_story) => {
+                out.push_str(&rest[..open]);
+                rest = &inside[end + 1..];
+            }
+            _ => {
+                out.push_str(&rest[..open + 2]);
+                rest = inside;
+            }
+        }
+    }
+    out + rest
+}
+
+/// `command` and its subcommands, with no story numbers in their help.
+fn plain_help(mut command: clap::Command) -> clap::Command {
+    let plain = |text: Option<&clap::builder::StyledStr>| {
+        text.map(|text| without_story_numbers(&text.to_string()))
+    };
+    if let Some(about) = plain(command.get_about()) {
+        command = command.about(about);
+    }
+    if let Some(about) = plain(command.get_long_about()) {
+        command = command.long_about(about);
+    }
+    command
+        .mut_args(|mut arg| {
+            if let Some(help) = plain(arg.get_help()) {
+                arg = arg.help(help);
+            }
+            if let Some(help) = plain(arg.get_long_help()) {
+                arg = arg.long_help(help);
+            }
+            arg
+        })
+        .mut_subcommands(plain_help)
+}
+
+/// Tells `rally head`'s rule whose repositories are the person's own, from the projects list. A list
+/// that can't be read is left to the command that needs it.
+fn own_repositories(config: Option<PathBuf>) {
+    let list = config_path(config)
+        .and_then(|config| default_projects_file(&config))
+        .ok()
+        .flatten()
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .and_then(|text| web::parse_projects(&text).ok());
+    rally::head::set_owners(&list.map(|(projects, _)| projects).unwrap_or_default());
+}
+
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let matches = plain_help(<Cli as clap::CommandFactory>::command()).get_matches();
+    let cli = <Cli as clap::FromArgMatches>::from_arg_matches(&matches)
+        .unwrap_or_else(|error| error.exit());
+    own_repositories(cli.config.clone());
     if let Command::SessionStart {
         team,
         verbose,
@@ -1612,7 +1681,7 @@ fn wait_green(
         out["local_red"] = json!(reds.iter().map(|check| &check.name).collect::<Vec<_>>());
         for red in &reds {
             eprintln!(
-                "rally wait-green: {} {} on Murph; not the gate, but look: {}",
+                "rally wait-green: {} {}; it's a local check, not the gate, but look: {}",
                 red.name,
                 if red.state == "failure" {
                     "failed".to_owned()
@@ -2171,8 +2240,13 @@ fn check_evidence(
     story: &str,
     evidence: &str,
     projects: Option<&Path>,
+    config: &Path,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let text = match projects {
+    let file = match projects {
+        Some(path) => Some(path.to_owned()),
+        None => default_projects_file(config)?,
+    };
+    let text = match &file {
         Some(path) => std::fs::read_to_string(path).map_err(|error| {
             format!(
                 "couldn't read the projects list {}: {error}",
@@ -5476,7 +5550,12 @@ fn run(cli: Cli) -> Result<String, Box<dyn std::error::Error>> {
             of,
         } => {
             if !not_checkable {
-                check_evidence(&story, &evidence, projects.as_deref())?;
+                check_evidence(
+                    &story,
+                    &evidence,
+                    projects.as_deref(),
+                    &config_path(cli.config.clone())?,
+                )?;
             }
             submit_diff = read_submit_diff(&evidence);
             submission(&story, &team, &evidence, untested, false, part, of)
@@ -5492,7 +5571,12 @@ fn run(cli: Cli) -> Result<String, Box<dyn std::error::Error>> {
             of,
         } => {
             if !not_checkable {
-                check_evidence(&story, &evidence, projects.as_deref())?;
+                check_evidence(
+                    &story,
+                    &evidence,
+                    projects.as_deref(),
+                    &config_path(cli.config.clone())?,
+                )?;
             }
             submit_diff = read_submit_diff(&evidence);
             submission(&story, &team, &evidence, untested, true, part, of)
@@ -6774,7 +6858,7 @@ mod tests {
         assert_eq!(path, PathBuf::from("docs/roadmap.md"));
         assert!(from.starts_with("the default"), "{from}");
 
-        // Without a projects file beside the pairing, the built-in list.
+        // Without a projects file beside the pairing, the built-in list, which is empty (RAL-280).
         let (path, from) = roadmap_path(
             None,
             Some("RAL"),
@@ -6784,10 +6868,37 @@ mod tests {
         )
         .unwrap();
         assert_eq!(path, PathBuf::from("docs/roadmap.md"));
-        assert!(from.starts_with("the built-in projects list"), "{from}");
+        assert!(from.starts_with("the default"), "{from}");
 
         // A projects list that won't parse is an error, not a quiet default.
         std::fs::write(dir.path().join("projects.json"), "not json").unwrap();
         assert!(roadmap_path(None, Some("DSM"), None, &config, none).is_err());
+    }
+
+    /// RAL-280: nobody but Rally's own builders can look a story number up.
+    #[test]
+    fn help_names_no_story_and_nothing_of_ours() {
+        assert_eq!(
+            without_story_numbers("Reads it (RAL-7, RAL-164a), as `x (y)` does (MAR-5)."),
+            "Reads it, as `x (y)` does."
+        );
+        fn check(command: &mut clap::Command, path: &str) {
+            let help = command.render_long_help().to_string();
+            for ours in ["(RAL-", "Castor", "Murph", "muster of", "0xF"] {
+                assert!(!help.contains(ours), "{path}: {ours} in {help}");
+            }
+            for sub in command.get_subcommands_mut() {
+                let path = format!("{path} {}", sub.get_name());
+                check(sub, &path);
+            }
+        }
+        // All of Rally's commands, built unoptimized, need more stack than a test's thread has.
+        let test = std::thread::Builder::new().stack_size(16 << 20).spawn(|| {
+            check(
+                &mut plain_help(<Cli as clap::CommandFactory>::command()),
+                "rally",
+            );
+        });
+        test.unwrap().join().unwrap();
     }
 }

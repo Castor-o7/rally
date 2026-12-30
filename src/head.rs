@@ -7,6 +7,7 @@
 
 use std::path::Path;
 use std::process::Command;
+use std::sync::OnceLock;
 
 use crate::merge_check::repo_of_remote;
 
@@ -31,13 +32,37 @@ fn repo_of(dir: &Path, remote: &str) -> Option<String> {
     repo_of_remote(&url)
 }
 
-/// Which remote to read: `--remote`; else the branch's upstream; else the one remote that's a
-/// Castor-o7 repository (teams name it `origin` or `castor`), refusing if there are two; else
-/// `origin`; else the only remote there is (RAL-278).
+/// The GitHub owners of the projects list's repositories, set once at the start of a command.
+static OWN: OnceLock<Vec<String>> = OnceLock::new();
+
+/// Sets whose repositories are the person's own (RAL-280), from the projects list: in a checkout
+/// with several remotes and no upstream, theirs is the one read.
+pub fn set_owners(projects: &[crate::web::Project]) {
+    let owners = projects
+        .iter()
+        .filter_map(|project| Some(project.repo.split_once('/')?.0.to_ascii_lowercase()))
+        .collect();
+    let _ = OWN.set(owners);
+}
+
+/// Which remote to read, by [`choose_remote_for`], with the owners [`set_owners`] was given.
 pub(crate) fn choose_remote(
     dir: &Path,
     branch: &str,
     named: Option<&str>,
+) -> Result<String, String> {
+    choose_remote_for(dir, branch, named, OWN.get().map_or(&[], Vec::as_slice))
+}
+
+/// Which remote to read: `--remote`; else the branch's upstream; else the one remote whose GitHub
+/// owner is in `owners`, refusing if there are two; else the only remote there is (RAL-278). With
+/// several and nothing to tell them apart it refuses, `origin` or not: in a fork's checkout
+/// `origin` may be the project it was forked from (RAL-280).
+pub(crate) fn choose_remote_for(
+    dir: &Path,
+    branch: &str,
+    named: Option<&str>,
+    owners: &[String],
 ) -> Result<String, String> {
     if let Some(remote) = named {
         return Ok(remote.to_owned());
@@ -51,16 +76,17 @@ pub(crate) fn choose_remote(
         return Ok(remote);
     }
     let remotes: Vec<String> = git(dir, &["remote"])?.lines().map(str::to_owned).collect();
-    let castor: Vec<&String> = remotes
+    let own: Vec<&String> = remotes
         .iter()
         .filter(|remote| {
-            repo_of(dir, remote)
-                .is_some_and(|repo| repo.to_ascii_lowercase().starts_with("castor-o7/"))
+            repo_of(dir, remote).is_some_and(|repo| {
+                repo.split_once('/')
+                    .is_some_and(|(owner, _)| owners.contains(&owner.to_ascii_lowercase()))
+            })
         })
         .collect();
-    match castor.as_slice() {
+    match own.as_slice() {
         [one] => Ok((*one).clone()),
-        [] if remotes.iter().any(|r| r == "origin") => Ok("origin".to_owned()),
         [] => match remotes.as_slice() {
             [only] => Ok(only.clone()),
             [] => Err("this repository has no remote".to_owned()),
@@ -71,8 +97,8 @@ pub(crate) fn choose_remote(
             )),
         },
         many => Err(format!(
-            "{branch} has no upstream, and {} remotes are Castor-o7 repositories ({}); name one \
-             with --remote",
+            "{branch} has no upstream, and {} remotes belong to owners in the projects list ({}); \
+             name one with --remote",
             many.len(),
             many.iter()
                 .map(|r| r.as_str())
@@ -267,10 +293,12 @@ mod tests {
         run(&work, &["switch", "-q", "-c", "mar-1"]);
         run(&work, &["push", "-q", "castor", "mar-1"]);
         let sha = run(&work, &["rev-parse", "HEAD"]);
-        assert_eq!(
-            head(&work, None, false).unwrap(),
-            format!("Castor-o7/marshal@{sha}")
-        );
+        let owners = ["castor-o7".to_owned()];
+        let chosen = |owners: &[String]| choose_remote_for(&work, "mar-1", None, owners);
+        assert_eq!(chosen(&owners).as_deref(), Ok("castor"));
+        // RAL-280: with no projects list to tell them apart, it never takes `origin` quietly.
+        let err = chosen(&[]).unwrap_err();
+        assert!(err.contains("there are 2 remotes"), "{err}");
         // Named: that one, even when it's not Castor-o7's.
         let err = head(&work, Some("origin"), false).unwrap_err();
         assert!(
@@ -284,9 +312,9 @@ mod tests {
             "https://github.com/Castor-o7/marshal-fork.git",
             "mine",
         );
-        let err = head(&work, None, false).unwrap_err();
+        let err = choose_remote_for(&work, "mar-1", None, &owners).unwrap_err();
         assert!(
-            err.contains("2 remotes are Castor-o7 repositories (castor, mine)"),
+            err.contains("2 remotes belong to owners in the projects list (castor, mine)"),
             "{err}"
         );
 
