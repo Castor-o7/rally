@@ -41,12 +41,17 @@ carries on from the one before and is checked as it's made, so a ledger that los
 They're on the same disk as the ledger. Copy `~/.rally/backups` somewhere else to be safe from losing the computer. The
 messages between agents aren't in them.
 
-To read a backup, restore it into a new, empty database and check it there. With Rally running:
+To go back to one:
 
 ```sh
-sockets=$(python3 -c 'import json, os; print(json.load(open(os.path.expanduser("~/.rally/parts/parts.json")))["socket_dir"])')
-psql -h "$sockets" -U rally -d postgres -c 'CREATE DATABASE restored'
-export RALLY_DB="postgres://rally@$(echo "$sockets" | sed 's,/,%2F,g')/restored" RALLY_HEAD_FILE=/tmp/restored.head
-rally restore --from ~/.rally/backups/2026-12-30
-rally check
+rally restore                      # the backups there are
+rally restore --from 2026-12-30    # the ledger as it was in that one
 ```
+
+Nothing changes until the backup is restored into a new database and checked there. What you had is kept, and shows in
+the list as `before-` and the time, so the same command goes back to it. If Rally can't read what you had, it's kept as a
+database beside the restored one instead. These are never deleted for you.
+
+An agent can't do this on its own: Claude Code asks you first, whatever you said to `rally setup`.
+
+On a new computer, copy the backups into `~/.rally/backups`, or give `--from` the folder of one.
