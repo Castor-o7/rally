@@ -116,6 +116,10 @@ started; each kind of stripe leans its own way, so nothing rests on colour alone
 it's on. Pointing at a piece, or moving along the ring with the arrow keys, shows its story in the middle; Enter opens
 it. Everything below in this document is the **Details** page, `/details`. Addresses such as `/#/story/RAL-1` go there.
 
+**Board**, `/board`, is the same page drawing every story by name (RAL-283), in columns from not started to checked. What
+has waited longest is first, and in Checked what was checked last; stories not started keep their own order. Long lists
+of those two fold behind "Show all".
+
 What it shows is worked out in `src/lantern.rs`, from what the viewer has read, so the page only draws. What isn't
 known is shown as not known, never as fine:
 

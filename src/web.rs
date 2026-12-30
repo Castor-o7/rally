@@ -2277,6 +2277,11 @@ pub async fn serve(
             "/",
             get(|| async { page("text/html; charset=utf-8", lantern_page()) }),
         )
+        // The same page: it draws every story by name there (RAL-283).
+        .route(
+            "/board",
+            get(|| async { page("text/html; charset=utf-8", lantern_page()) }),
+        )
         .route(
             "/details",
             get(|| async { page("text/html; charset=utf-8", index_page()) }),
