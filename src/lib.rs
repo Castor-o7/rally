@@ -42,6 +42,7 @@ pub mod home;
 pub mod in_flight;
 pub mod inbox;
 pub mod init;
+pub mod key;
 pub mod lantern;
 pub mod last_check;
 pub mod launch;

@@ -302,18 +302,104 @@ fn an_agent_gets_this_marshal_and_only_the_permission_it_was_given() {
     let address = std::fs::read_to_string(file).unwrap();
     assert_eq!(address.trim(), env["MARSHAL_DAEMON_ADDRESS"]);
     assert_eq!(address.trim(), env["RALLY_MARSHAL_ADDRESS"]);
-    assert_eq!(
-        read(wiring.settings.unwrap())["permissions"],
-        serde_json::Value::Null
+    let denied = rally::key::denied_rules(&Home::at(scratch.root("one")));
+    let settings = read(wiring.settings.unwrap());
+    assert_eq!(settings["permissions"], serde_json::json!({"deny": denied}));
+    assert!(
+        settings["apiKeyHelper"].is_null(),
+        "it would come before the person's own sign-in"
     );
     let allowed = read(set.0.wiring("team-1", true).unwrap().settings.unwrap());
     assert_eq!(
         allowed["permissions"],
-        serde_json::json!({"allow": rally::settings::allowed_rules("team-1")})
+        serde_json::json!({"deny": denied, "allow": rally::settings::allowed_rules("team-1")})
     );
     for bad in ["", "../x", "Team 1", "a;b", "rally", "viewer", "you"] {
         assert!(set.0.wiring(bad, false).is_err(), "{bad:?}");
     }
+}
+
+/// The files under `dir` that hold `text`.
+fn holding(dir: &Path, text: &str) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut folders = vec![dir.to_owned()];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(folder).unwrap().flatten() {
+            let kind = entry.file_type().unwrap();
+            if kind.is_dir() {
+                folders.push(entry.path());
+            } else if kind.is_file() {
+                // One that went while we looked, as the database's do, holds nothing.
+                let bytes = std::fs::read(entry.path()).unwrap_or_default();
+                if bytes.windows(text.len()).any(|w| w == text.as_bytes()) {
+                    found.push(entry.path());
+                }
+            }
+        }
+    }
+    found
+}
+
+/// The key is in its own file and nowhere else in a Rally that ran, was backed up and stopped (RAL-291).
+#[test]
+fn an_agents_key_is_found_in_its_own_file_only() {
+    const MADE_UP: &str = "sk-made-up-for-the-leak-search-8261";
+    let scratch = Scratch::new();
+    let root = scratch.root("one");
+    let home = Home::at(&root);
+    let set = Stop(scratch.set("one"));
+    set.0.start().unwrap();
+    rally::key::save(&home, "claude", &rally::key::Key::new(MADE_UP).unwrap()).unwrap();
+    let wiring = set.0.wiring("team-1", true).unwrap();
+    for (name, value) in &wiring.env {
+        assert!(!value.contains(MADE_UP), "{name}");
+    }
+    let settings: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(wiring.settings.unwrap()).unwrap()).unwrap();
+    // As Claude Code runs it: through the shell, wherever it is.
+    let helper = settings["apiKeyHelper"].as_str().unwrap();
+    let ran = |line: &str| {
+        let out = Command::new("sh")
+            .args(["-c", line])
+            .env_clear()
+            .output()
+            .unwrap();
+        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+        (out.status.success(), text(&out.stdout), text(&out.stderr))
+    };
+    assert_eq!(ran(helper), (true, format!("{MADE_UP}\n"), String::new()));
+    // A key typed where a name goes isn't said back.
+    let (ok, out, err) = ran(&format!("{helper}{MADE_UP}_X"));
+    assert!(
+        !ok && !out.contains(MADE_UP) && !err.contains(MADE_UP),
+        "{out}{err}"
+    );
+
+    // Something recorded, and every part given the time to write what it writes.
+    assert!(rally(&set.0, "team-1", &["records"]).0);
+    set.0.restart("service").unwrap();
+    set.0.restart("viewer").unwrap();
+    let mut looked = 0;
+    for process in pids(&root).as_object().unwrap().values() {
+        let pid = &process["pid"];
+        for file in ["cmdline", "environ"] {
+            let bytes = std::fs::read(format!("/proc/{pid}/{file}")).unwrap_or_default();
+            looked += usize::from(!bytes.is_empty());
+            assert!(
+                !String::from_utf8_lossy(&bytes).contains(MADE_UP),
+                "{pid} {file}"
+            );
+        }
+    }
+    if cfg!(target_os = "linux") {
+        assert!(looked > NAMES.len(), "it read the processes: {looked}");
+    }
+    set.0.stop().unwrap();
+    assert_eq!(holding(&root, MADE_UP), [root.join("keys/claude")]);
+
+    assert!(rally::key::remove(&home, "claude").unwrap());
+    let (ok, out, err) = ran(helper);
+    assert!(!ok && out.is_empty() && err.contains("rally key"), "{err}");
 }
 
 /// Needs the real Marshal: the digest goes to the session the launcher wrote down for the Watchman.

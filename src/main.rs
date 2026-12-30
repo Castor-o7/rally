@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 
 use rally::access::{Pairing, StateDir, write_private};
 use rally::client;
+use rally::key;
 use rally::last_check;
 use rally::ledger::{State, TeamStatus};
 use rally::record::{Kind, Record, Source};
@@ -167,6 +168,10 @@ enum Command {
         #[arg(long)]
         yes: bool,
     },
+    /// Print the API key kept for an agent. Claude Code runs this itself, from the settings Rally
+    /// gives its sessions (RAL-291).
+    #[command(hide = true)]
+    ReadKey { agent: String },
     /// Show one agent's session in this terminal: watchman, lamplighter or team-1.
     Attach { who: String },
     /// Say what's running.
@@ -1459,6 +1464,12 @@ fn launcher(command: Option<&Command>, with_db: bool) -> Option<Result<(), Strin
             }
             // Settings that can't be read are what `setup` is there to replace.
             setup::run(home, Settings::load(home).unwrap_or_default()).map(drop)
+        }),
+        Some(Command::ReadKey { agent }) => run(&|home| {
+            let key = key::read(home, agent)?
+                .ok_or("Rally has no API key for this agent. Type `rally key` to add one")?;
+            println!("{}", key.reveal());
+            Ok(())
         }),
         Some(Command::Attach { who }) => run(&|home| launch::attach(home, who)),
         Some(Command::Status { json }) => run(&|home| {
@@ -5097,6 +5108,7 @@ fn run(cli: Cli, command: Command) -> Result<String, Box<dyn std::error::Error>>
     let mut submit_diff: Option<Result<rally::ledger::SubmitDiff, String>> = None;
     let (kind, body) = match command {
         Command::Setup { .. }
+        | Command::ReadKey { .. }
         | Command::Attach { .. }
         | Command::Status { .. }
         | Command::Stop { .. }

@@ -26,7 +26,7 @@ use crate::access::{Pairing, StateDir, write_private};
 use crate::home::{HOME_ENV, Home};
 use crate::launch::WATCHMAN;
 use crate::settings::{Settings, allowed_rules};
-use crate::{backup, client, view};
+use crate::{backup, client, key, view};
 
 /// The names `rally restart` takes, in the order they start.
 pub const NAMES: [&str; 6] = [
@@ -458,8 +458,14 @@ impl<'a> Set<'a> {
         if !theirs.is_empty() {
             settings["enabledPlugins"] = theirs.into();
         }
+        let home = Home::at(&self.root);
+        settings["permissions"] = json!({"deny": key::denied_rules(&home)});
         if allow_rally_commands {
-            settings["permissions"] = json!({"allow": allowed_rules(who)});
+            settings["permissions"]["allow"] = json!(allowed_rules(who));
+        }
+        // Only when there's a key: Claude Code would use this before the person's own sign-in.
+        if key::kept(&home, key::CLAUDE) {
+            settings["apiKeyHelper"] = json!(key::helper(&home, &self.programs.rally, key::CLAUDE));
         }
         let dir = self.dir.join("agents");
         private_dir(&dir)?;
