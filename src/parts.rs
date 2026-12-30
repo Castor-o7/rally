@@ -1282,6 +1282,7 @@ impl<'a> Set<'a> {
         let mut command = Command::new(&self.programs.rally);
         clean(&mut command).arg("keep-checks");
         self.with_marshal(written, &mut command)?;
+        crate::checks::starting(&Home::at(&self.root), now_ms())?;
         self.launch(written, "checks", &mut command)
     }
 
