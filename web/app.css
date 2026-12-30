@@ -4,7 +4,7 @@
    Everything here is same-origin, as the page's CSP requires: no web fonts, no images from elsewhere. */
 :root {
   color-scheme: light;
-  /* The page itself is solid black in both schemes (Josh, 2026-11-09). Panels keep each scheme's own
+  /* The page itself is solid black in both schemes. Panels keep each scheme's own
      colours. --text and --text-2 are the colours of whatever a piece of text sits on: the page's
      (--on-page) by default, and a surface's (--surface-text) inside anything with a surface background
      (see "Surfaces" below). So text straight on the black page stays legible in the light scheme too,

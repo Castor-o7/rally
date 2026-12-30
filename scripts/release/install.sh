@@ -73,8 +73,8 @@ main() {
         next="Another program called rally comes first on your PATH: $first. To start this one, type: $bin/rally"
       fi ;;
     *)
-      add_to_path
-      next="Open a new terminal, go to your project's folder and type: rally" ;;
+      next="Open a new terminal, go to your project's folder and type: rally"
+      add_to_path ;;
   esac
   echo "Rally works with the coding agent you already use, and asks which one when it first starts."
   command -v git >/dev/null || echo "Rally also needs git, which isn't installed yet."
@@ -87,6 +87,12 @@ add_to_path() {
   case ${SHELL:-} in
     */fish)
       file=${XDG_CONFIG_HOME:-$HOME/.config}/fish/conf.d/rally.fish
+      if [ -s "$file" ]; then
+        ! grep -q "# Added by Rally's installer\$" "$file" || return 0
+        echo "$bin isn't on your PATH, and $file is a file of your own, so it was left alone."
+        next="Add $bin to your PATH, then go to your project's folder and type: rally"
+        return 0
+      fi
       mkdir -p "$(dirname "$file")"
       # Not fish_add_path, which came with fish 3.2: Ubuntu 20.04 has 3.1.
       echo "contains -- \"\$HOME/.local/bin\" \$PATH; or set -gx PATH \"\$HOME/.local/bin\" \$PATH # Added by Rally's installer" >"$file" ;;
