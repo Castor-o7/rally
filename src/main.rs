@@ -1125,11 +1125,14 @@ enum Command {
         #[arg(long, default_value_t = 24.0)]
         max_age_hours: f64,
     },
-    /// With --db and --head-file naming a new, empty ledger: restore it from a backup directory,
-    /// then check it. Refuses a ledger that already exists. See docs/service.md.
+    /// Put Rally's ledger back as it was in a backup, keeping what it holds now. Without --from, list
+    /// the backups. With --db and --head-file naming a new, empty ledger instead: restore a backup
+    /// directory into that, then check it, refusing a ledger that already exists. See
+    /// docs/background-parts.md and docs/service.md.
     Restore {
+        /// A backup's name, such as 2026-12-30, or its folder
         #[arg(long)]
-        from: PathBuf,
+        from: Option<PathBuf>,
     },
     /// On the service's host, with --db: accept the current head after a lost or damaged head file.
     /// Refuses a broken chain. This also accepts any removal `check` was reporting, so compare with a
@@ -1337,7 +1340,7 @@ fn escape_for_terminal(text: &str) -> String {
 }
 
 /// The commands about Rally on this computer (RAL-273), or `None` when it's another one.
-fn launcher(command: Option<&Command>) -> Option<Result<(), String>> {
+fn launcher(command: Option<&Command>, with_db: bool) -> Option<Result<(), String>> {
     use rally::{home::Home, launch, parts, settings::Settings, setup};
     let run =
         |act: &dyn Fn(&Home) -> Result<(), String>| Some(Home::from_env().and_then(|h| act(&h)));
@@ -1377,6 +1380,11 @@ fn launcher(command: Option<&Command>) -> Option<Result<(), String>> {
             Ok(())
         }),
         Some(Command::Restart { part }) => run(&|home| parts::restart(home, part)),
+        Some(Command::Restore { from }) if !with_db => run(&|home| {
+            let from = from.as_deref().map(|from| from.to_string_lossy());
+            println!("{}", parts::restore(home, from.as_deref())?);
+            Ok(())
+        }),
         Some(Command::KeepBackups) => run(&parts::keep_backups),
         Some(Command::Begin {
             name,
@@ -1399,7 +1407,7 @@ fn main() -> ExitCode {
         eprintln!("{}", Cli::command().render_help());
         return ExitCode::from(2);
     }
-    if let Some(done) = launcher(cli.command.as_ref()) {
+    if let Some(done) = launcher(cli.command.as_ref(), cli.ledger.db.is_some()) {
         return match done {
             Ok(()) => ExitCode::SUCCESS,
             Err(why) => {
@@ -5055,6 +5063,7 @@ fn run(cli: Cli, command: Command) -> Result<String, Box<dyn std::error::Error>>
         Command::Restore { from } => {
             let location =
                 location.ok_or("restore needs --db and --head-file for the new ledger")?;
+            let from = from.ok_or("restore with --db needs --from and a backup directory")?;
             let (records, head) = rally::backup::read(&from)?;
             let saved = rally::backup::saved(&from)?;
             let restored = Store::restore(&location, &records)?;

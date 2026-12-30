@@ -192,6 +192,20 @@ pub fn stop(home: &Home) -> Result<(), String> {
     Set::new(home, &Programs::default()).stop()
 }
 
+/// Puts the ledger back as it was in a backup, or, without one, gives the backups there are.
+pub fn restore(home: &Home, from: Option<&str>) -> Result<String, String> {
+    if !home.root().is_dir() {
+        return Err(format!(
+            "Rally hasn't been used here yet: there's no {}",
+            home.root().display()
+        ));
+    }
+    match from {
+        Some(from) => Set::new(home, &Programs::find()?).restore(from),
+        None => Ok(Set::new(home, &Programs::default()).backups_said()),
+    }
+}
+
 /// Ends one part of [`NAMES`] and starts it again, with whatever needs it.
 pub fn restart(home: &Home, part: &str) -> Result<(), String> {
     Set::new(home, &Programs::find()?).restart(part)
@@ -248,9 +262,7 @@ impl<'a> Set<'a> {
         }
     }
 
-    /// Starts what isn't running and returns once everything answers. Safe to repeat, and from two terminals at
-    /// once.
-    pub fn start(&self) -> Result<Parts, String> {
+    fn may_start(&self) -> Result<(), String> {
         if rustix::process::geteuid().is_root() {
             return Err(
                 "Rally can't run as root, because its database refuses to. Run it as your own user, without sudo"
@@ -265,37 +277,55 @@ impl<'a> Set<'a> {
         ] {
             private_dir(dir)?;
         }
+        Ok(())
+    }
+
+    /// Starts what isn't running and returns once everything answers. Safe to repeat, and from two terminals at
+    /// once.
+    pub fn start(&self) -> Result<Parts, String> {
+        self.may_start()?;
         let _lock = self.lock()?;
         let mut written = self.read()?;
+        let started = self.bring_up(&mut written, &NAMES)?;
+        self.check_ledger()?;
+        Ok(Parts {
+            viewer: Some(format!("http://{}/", address(&written, "viewer")?)),
+            pairing: self.pairing(),
+            started,
+        })
+    }
+
+    /// Starts those of `names` that aren't running, and gives them.
+    fn bring_up(
+        &self,
+        written: &mut Written,
+        names: &[&'static str],
+    ) -> Result<Vec<&'static str>, String> {
         let mut started = Vec::new();
-        for name in NAMES {
-            if self.running(&written, name)? {
+        for &name in names {
+            if self.running(written, name)? {
                 continue;
             }
-            self.end(&mut written, name)?;
+            self.end(written, name)?;
             let ports = written.ports.clone();
             match name {
-                "database" => self.start_database(&mut written)?,
-                "messages" => self.start_messages(&mut written)?,
-                "service" => self.start_service(&mut written)?,
-                "viewer" => self.start_viewer(&mut written)?,
-                "digest" => self.start_digest(&mut written)?,
-                _ => self.start_backups(&mut written)?,
+                "database" => self.start_database(written)?,
+                "messages" => self.start_messages(written)?,
+                "service" => self.start_service(written)?,
+                "viewer" => self.start_viewer(written)?,
+                "digest" => self.start_digest(written)?,
+                _ => self.start_backups(written)?,
             }
             started.push(name);
             // Another program had taken its port. The parts after it were told the old one, and are started again.
             if written.ports != ports {
                 let after = NAMES.iter().skip_while(|part| **part != name).skip(1);
                 for part in after {
-                    self.end(&mut written, part)?;
+                    self.end(written, part)?;
                 }
             }
         }
-        Ok(Parts {
-            viewer: Some(format!("http://{}/", address(&written, "viewer")?)),
-            pairing: self.pairing(),
-            started,
-        })
+        Ok(started)
     }
 
     /// Ends the parts, the database last. Only processes [`Set::start`] started. All data stays.
@@ -357,7 +387,11 @@ impl<'a> Set<'a> {
                     if !written.processes.get(*name).is_some_and(alive) {
                         return Err("not running".to_owned());
                     }
-                    self.ask(written, name)
+                    let answer = self.ask(written, name)?;
+                    if *name == "service" {
+                        self.check_ledger()?;
+                    }
+                    Ok(answer)
                 });
                 PartHealth {
                     name: (*name).to_owned(),
@@ -632,6 +666,37 @@ impl<'a> Set<'a> {
         }
     }
 
+    /// Has the service check its ledger. One that lost records still answers, and refuses every write.
+    fn check_ledger(&self) -> Result<(), String> {
+        let pairing = read_pairing(&self.pairing())?;
+        let reply = client::request_for(&pairing, "GET", "/v1/check", ANSWER)
+            .map_err(|e| format!("the service couldn't check the ledger: {e}"))?;
+        let check: serde_json::Value = serde_json::from_str(&reply.body).map_err(|_| {
+            format!(
+                "the service answered {} when asked to check the ledger",
+                reply.status
+            )
+        })?;
+        if check["ok"] == true {
+            return Ok(());
+        }
+        let problems: Vec<&str> = check["problems"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|p| p.as_str())
+            .collect();
+        Err(format!(
+            "the ledger is damaged, so nothing can be recorded in it: {}. `rally restore` lists the backups to go \
+             back to",
+            if problems.is_empty() {
+                reply.body.trim().to_owned()
+            } else {
+                problems.join("; ")
+            }
+        ))
+    }
+
     /// Ends a part if it's one we started, and forgets its process. Its port is kept.
     fn end(&self, written: &mut Written, name: &str) -> Result<(), String> {
         let Some(process) = written.processes.get(name).cloned() else {
@@ -871,10 +936,6 @@ impl<'a> Set<'a> {
     }
 
     fn start_service(&self, written: &mut Written) -> Result<(), String> {
-        let sockets = written
-            .socket_dir
-            .clone()
-            .ok_or("the database hasn't been started yet")?;
         choose_port(written, "service")?;
         let at = address(written, "service")?;
         let ledger = self.dir.join("ledger");
@@ -891,12 +952,10 @@ impl<'a> Set<'a> {
         for (who, file) in self.agents() {
             pair(&state, &who, false, &at, &file)?;
         }
-        // The folder's path as one host in a URL.
-        let host: String = sockets.display().to_string().replace('/', "%2F");
         let mut command = Command::new(&self.programs.rally);
         clean(&mut command)
             .arg("--db")
-            .arg(format!("postgres://rally@{host}/rally"))
+            .arg(ledger_url(written, "rally")?)
             .arg("--head-file")
             .arg(ledger.join("ledger.head"))
             .args(["serve", "--bind", &at, "--state-dir"])
@@ -999,10 +1058,7 @@ impl<'a> Set<'a> {
         if let Some((newest, _)) = self.newest_backup()
             && backup::read(&newest).is_ok()
         {
-            private_dir(&new)?;
-            for name in ["records.jsonl", "head.json"] {
-                std::fs::copy(newest.join(name), new.join(name)).map_err(|e| said(&new, e))?;
-            }
+            copy_backup(&newest, &new)?;
         }
         let pairing = read_pairing(&self.pairing())?;
         let now = now_ms();
@@ -1033,6 +1089,170 @@ impl<'a> Set<'a> {
             clear(extra)?;
         }
         Ok(true)
+    }
+
+    /// Every backup that can be read, oldest first: the days', and what was in use before each restore.
+    fn all_backups(&self) -> Vec<(String, backup::Saved)> {
+        let mut all: Vec<_> = std::fs::read_dir(self.backups())
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name().into_string().ok()?;
+                let ours = !["new", "old", "restoring"].contains(&name.as_str());
+                if !ours {
+                    return None;
+                }
+                Some((name, backup::saved(&entry.path()).ok()??))
+            })
+            .collect();
+        all.sort_by_key(|(_, saved)| saved.at_ms);
+        all
+    }
+
+    /// Puts the ledger back as it was in `from`, a name [`Set::backups_said`] gives or a folder. What was in use is
+    /// kept, as a backup when it can still be read and as a database in any case. Nothing changes until the backup is
+    /// restored into a new database and checked there. Only the database is needed, since a ledger the service
+    /// can't open is a reason to restore.
+    pub fn restore(&self, from: &str) -> Result<String, String> {
+        let named = self.backups().join(from);
+        let plain = !from.is_empty() && !from.contains('/') && !from.starts_with('.');
+        let source = if plain && named.is_dir() {
+            named
+        } else {
+            PathBuf::from(from)
+        };
+        if !source.is_dir() {
+            return Err(format!(
+                "there's no backup called {from}. {}",
+                self.backups_said()
+            ));
+        }
+        let (_, head) = backup::read(&source)
+            .map_err(|e| format!("{from} can't be restored: {e}. Nothing was changed"))?;
+        if head.seq == 0 {
+            return Err(format!("{from} holds no records. Nothing was changed"));
+        }
+        self.may_start()?;
+        let (year, month, day) = crate::wake::utc_date(now_ms());
+        let second = now_ms().rem_euclid(DAY_MS) / 1000;
+        let stamp = format!(
+            "{year:04}-{month:02}-{day:02}-{:02}{:02}{:02}",
+            second / 3600,
+            second / 60 % 60,
+            second % 60
+        );
+        let was_running;
+        let kept;
+        {
+            let _lock = self.lock()?;
+            let mut written = self.read()?;
+            was_running = written.processes.get("service").is_some_and(alive);
+            self.bring_up(&mut written, &["database"])?;
+            let ledger = self.dir.join("ledger");
+            StateDir::open(&ledger).map_err(|e| e.to_string())?;
+            let (head_file, new_head) = (ledger.join("ledger.head"), ledger.join("restoring.head"));
+            let _ = std::fs::remove_file(&new_head);
+            let mut db = self.database(&written, "postgres")?;
+            let sql = |e: postgres::Error| {
+                format!("the database refused: {e}. Your ledger wasn't changed")
+            };
+            db.batch_execute("DROP DATABASE IF EXISTS restoring")
+                .map_err(sql)?;
+            db.batch_execute("CREATE DATABASE restoring").map_err(sql)?;
+            // By a process of its own, so that no connection to the new database is left when it's renamed.
+            let out = clean(&mut Command::new(&self.programs.rally))
+                .arg("--db")
+                .arg(ledger_url(&written, "restoring")?)
+                .arg("--head-file")
+                .arg(&new_head)
+                .args(["restore", "--from"])
+                .arg(&source)
+                .stdin(Stdio::null())
+                .output()
+                .map_err(|e| format!("can't run rally: {e}"))?;
+            if !out.status.success() {
+                let _ = db.batch_execute("DROP DATABASE IF EXISTS restoring");
+                return Err(format!(
+                    "{from} can't be restored: {}. Your ledger wasn't changed",
+                    String::from_utf8_lossy(&out.stderr)
+                        .trim()
+                        .trim_start_matches("rally: ")
+                ));
+            }
+            // Before today's folder is written again, which may be the one that's being restored.
+            let copy = self.backups().join("restoring");
+            let _ = std::fs::remove_dir_all(&copy);
+            copy_backup(&source, &copy)?;
+
+            self.end(&mut written, "backups")?;
+            self.end(&mut written, "digest")?;
+            // The service may not start: a ledger it refuses is a reason to restore.
+            let backed_up = self
+                .bring_up(&mut written, &["messages", "service"])
+                .and_then(|_| self.back_up());
+            self.end(&mut written, "service")?;
+            let old = format!("before_{}", stamp.replace('-', "_"));
+            db.batch_execute(&format!(
+                "BEGIN; ALTER DATABASE rally RENAME TO {old}; ALTER DATABASE restoring RENAME TO rally; COMMIT"
+            ))
+            .map_err(sql)?;
+            let moved = |from: &Path, to: &Path| {
+                std::fs::rename(from, to)
+                    .map_err(|e| format!("can't move {} to {}: {e}", from.display(), to.display()))
+            };
+            if head_file.exists() {
+                moved(&head_file, &ledger.join(format!("{old}.head")))?;
+            }
+            moved(&new_head, &head_file)?;
+            // The next backup carries on from the newest, so that has to be what was restored.
+            let before = format!("before-{stamp}");
+            let today = self.backups().join(&stamp[..10]);
+            if today.exists() {
+                moved(&today, &self.backups().join(&before))?;
+            }
+            moved(&copy, &today)?;
+            // It starts again from the restored ledger's end.
+            let _ = std::fs::remove_file(self.pairings().join("digest.json"));
+            kept = match backed_up {
+                Ok(true) => format!(
+                    "What you had is kept: `rally restore --from {before}` goes back to it."
+                ),
+                Ok(false) => "There was nothing in it before.".to_owned(),
+                Err(why) => format!(
+                    "What you had couldn't be backed up ({why}), so it's kept in the database {old}."
+                ),
+            };
+        }
+        self.start()
+            .map_err(|why| format!("the ledger is restored, but Rally didn't start: {why}"))?;
+        if !was_running {
+            self.stop()?;
+        }
+        Ok(format!(
+            "Your ledger is as it was in {from}, at record {}. {kept}",
+            head.seq
+        ))
+    }
+
+    /// The backups there are, for a person.
+    pub fn backups_said(&self) -> String {
+        let all = self.all_backups();
+        if all.is_empty() {
+            return format!("There are no backups in {} yet.", self.backups().display());
+        }
+        let mut out = format!("The backups in {}:\n", self.backups().display());
+        for (name, saved) in &all {
+            let hours = (now_ms() - saved.at_ms).max(0) / 3_600_000;
+            let ago = match hours {
+                0 => "less than an hour ago".to_owned(),
+                1..48 => format!("{hours} hours ago"),
+                _ => format!("{} days ago", hours / 24),
+            };
+            out += &format!("  {name}  {} records, saved {ago}\n", saved.seq);
+        }
+        out += "To go back to one: rally restore --from <its name>. What you have now is kept too.";
+        out
     }
 
     fn start_backups(&self, written: &mut Written) -> Result<(), String> {
@@ -1069,6 +1289,30 @@ fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |since| since.as_millis() as i64)
+}
+
+/// One of the private database's, as `--db` takes it: the socket's folder is the host, so its slashes are escaped.
+fn ledger_url(written: &Written, name: &str) -> Result<String, String> {
+    let sockets = written
+        .socket_dir
+        .as_ref()
+        .ok_or("the database hasn't been started yet")?;
+    let host = sockets.display().to_string().replace('/', "%2F");
+    Ok(format!("postgres://rally@{host}/{name}"))
+}
+
+fn copy_backup(from: &Path, to: &Path) -> Result<(), String> {
+    private_dir(to)?;
+    for name in ["records.jsonl", "head.json"] {
+        std::fs::copy(from.join(name), to.join(name)).map_err(|e| {
+            format!(
+                "can't copy {} to {}: {e}",
+                from.join(name).display(),
+                to.display()
+            )
+        })?;
+    }
+    Ok(())
 }
 
 /// Whether a variable is one that sets up a Rally, a Marshal or a Postgres.
