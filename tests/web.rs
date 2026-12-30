@@ -1615,6 +1615,89 @@ fn a_real_browser_signs_in_through_the_button() {
     );
 }
 
+/// RAL-282: the main screen draws the open rally from the ledger, says what it doesn't know, takes
+/// the keyboard, and runs nothing an agent wrote.
+#[test]
+fn the_main_screen_draws_the_open_rally() {
+    let Some(chrome) = browser() else { return };
+    let viewer = start_after("[]", None, 60, |db, dir| {
+        let run = |args: &[&str]| {
+            let out = on(db, dir)
+                .args(["--credential", "a1", "--as", "team-1"])
+                .args(args)
+                .output()
+                .unwrap();
+            let why = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "{args:?}: {why}");
+        };
+        run(&[
+            "open-rally",
+            "--name",
+            "Launch",
+            "--project",
+            "APP",
+            "--team",
+            "team-1",
+        ]);
+        run(&[
+            "new-story",
+            "APP",
+            "--title",
+            ATTACK,
+            "--roadmap",
+            "/dev/null",
+        ]);
+        run(&[
+            "new-story",
+            "APP",
+            "--title",
+            "Second",
+            "--roadmap",
+            "/dev/null",
+        ]);
+        run(&["claim", "APP-1", "--team", "team-1"]);
+    });
+    let probe = r##"(async () => {
+        const until = Date.now() + 20000;
+        while (!document.querySelector(".seg") && Date.now() < until) await new Promise((r) => setTimeout(r, 50));
+        const middle = () => document.getElementById("middle").innerText;
+        const text = document.body.innerText;
+        const whole = middle();
+        const segments = [...document.querySelectorAll(".seg")];
+        // A page in the background gets no focus events, so this points at the first piece instead.
+        segments[0].dispatchEvent(new MouseEvent("mouseenter"));
+        const first = middle();
+        segments[0].focus();
+        segments[0].dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+        const second = document.activeElement.getAttribute("aria-label");
+        const fills = segments.map((segment) => segment.getAttribute("fill"));
+        const markup = document.querySelectorAll("#sky img, #sky script").length;
+        return { text, whole, first, second, fills, markup };
+    })()"##;
+    let (ok, seen, stderr) = run_browser_env(
+        &viewer,
+        &chrome,
+        Some(probe),
+        None,
+        None,
+        &[("RALLY_BROWSER_PAGE", "/")],
+    );
+    assert!(ok, "{seen}\n{stderr}");
+    let probe = &seen["probe"];
+    let has = |key: &str, text: &str| {
+        let whole = probe[key].as_str().unwrap_or_default();
+        assert!(whole.contains(text), "{key} has no {text:?}: {seen}");
+    };
+    has("text", "Launch");
+    has("text", "Not known");
+    has("text", "Building");
+    has("whole", "of 2 checked");
+    has("first", ATTACK);
+    has("second", "Second");
+    assert_eq!(probe["fills"], json!(["url(#h-claimed)", "none"]), "{seen}");
+    assert_eq!(probe["markup"], 0, "{seen}");
+}
+
 /// RAL-90, in the browser: ages tick between polls, the live indicator shows, Verified is green
 /// and In review amber, a commit in evidence is shortened with the whole of it in its title, and
 /// IDs and ages don't wrap.

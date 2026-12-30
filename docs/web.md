@@ -108,6 +108,24 @@ in evidence written as `owner/repo@<40 hex>` shows as `owner/repo@<first 7>`, wi
 tooltip, and IDs and ages stay on one line. Colours and that shortening can still change when the look is
 agreed with the operator (RAL-26).
 
+## The main screen (RAL-282)
+
+The viewer opens on the open rally drawn as a ring, one piece for each story, grouped by the rally's legs or else by
+project. A solid piece was checked by someone other than its team, normally the Watchman; a striped one is only what its team says, and an outline isn't
+started; each kind of stripe leans its own way, so nothing rests on colour alone. Each team stands beside the story
+it's on. Pointing at a piece, or moving along the ring with the arrow keys, shows its story in the middle; Enter opens
+it. Everything below in this document is the **Details** page, `/details`. Addresses such as `/#/story/RAL-1` go there.
+
+What it shows is worked out in `src/lantern.rs`, from what the viewer has read, so the page only draws. What isn't
+known is shown as not known, never as fine:
+
+- **A title** is the one `rally new-story` recorded, or else the roadmap's. A story with neither shows its ID.
+- **Who's running, and whether Rally's parts are,** come from `rally web --home <Rally's home>`, which the launcher
+  passes, and are looked at every 5 seconds. Without it, only a team found on Marshal's roster is known to run.
+- **The Lamplighter's last check** is when its session last ran `rally status` (RAL-281), kept in `last-check.json`
+  in Rally's home. It says that the check ran, not that anyone read it well. After 20 minutes in an open rally it's
+  late. "Everything is running" never comes from it, only from the parts themselves.
+
 ## The look (RAL-115)
 
 The viewer's style is "modern sci-fi magitech", from the operator on 2026-11-08, and serves the dashboard pillar of

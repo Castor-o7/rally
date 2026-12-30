@@ -26,6 +26,10 @@ pub struct Settings {
     pub summaries: Vec<String>,
     pub watchman_summaries: Option<PathBuf>,
     pub key_file: Option<PathBuf>,
+    /// Rally's home, when the launcher started the viewer (RAL-282). Left out when it isn't set, so
+    /// that an older build still reads the file.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub home: Option<PathBuf>,
 }
 
 pub const DEFAULT_BIND: &str = "127.0.0.1:7300";
@@ -63,6 +67,7 @@ impl Settings {
                 .clone()
                 .or_else(|| self.watchman_summaries.clone()),
             key_file: given.key_file.clone().or_else(|| self.key_file.clone()),
+            home: given.home.clone().or_else(|| self.home.clone()),
         }
     }
 
@@ -87,6 +92,7 @@ impl Settings {
         path("--backup-dir", &self.backup_dir);
         path("--watchman-summaries", &self.watchman_summaries);
         path("--key-file", &self.key_file);
+        path("--home", &self.home);
         for pair in &self.summaries {
             args.push("--summaries".to_owned());
             args.push(pair.clone());

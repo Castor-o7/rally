@@ -15,6 +15,7 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -46,6 +47,7 @@ const VIEWER: &str = "viewer";
 pub const PERSON: &str = "you";
 /// The digest looks every 10 seconds, and waits longer after a failure.
 const DIGEST_LATE: Duration = Duration::from_secs(120);
+const CHECKED_FOR: Duration = Duration::from_secs(60);
 /// How many days' backups are kept.
 const BACKUPS: usize = 7;
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
@@ -389,7 +391,7 @@ impl<'a> Set<'a> {
                     }
                     let answer = self.ask(written, name)?;
                     if *name == "service" {
-                        self.check_ledger()?;
+                        self.ledger_checked_lately()?;
                     }
                     Ok(answer)
                 });
@@ -666,8 +668,28 @@ impl<'a> Set<'a> {
         }
     }
 
-    /// Has the service check its ledger. One that lost records still answers, and refuses every write.
+    /// [`Set::check_ledger`], unless this process saw it pass within [`CHECKED_FOR`]: the check reads every record,
+    /// and the viewer asks for health often. After one that failed it's always asked again, so a restore shows at
+    /// once.
+    fn ledger_checked_lately(&self) -> Result<(), String> {
+        let lately = passed()
+            .get(&self.root)
+            .is_some_and(|at| at.elapsed() < CHECKED_FOR);
+        if lately { Ok(()) } else { self.check_ledger() }
+    }
+
+    /// Has the service check its ledger, and remembers when it passed.
     fn check_ledger(&self) -> Result<(), String> {
+        let result = self.ask_ledger();
+        match &result {
+            Ok(()) => passed().insert(self.root.clone(), Instant::now()),
+            Err(_) => passed().remove(&self.root),
+        };
+        result
+    }
+
+    /// One that lost records still answers, and refuses every write.
+    fn ask_ledger(&self) -> Result<(), String> {
         let pairing = read_pairing(&self.pairing())?;
         let reply = client::request_for(&pairing, "GET", "/v1/check", ANSWER)
             .map_err(|e| format!("the service couldn't check the ledger: {e}"))?;
@@ -988,6 +1010,7 @@ impl<'a> Set<'a> {
             view::read_json(&pairings.join(view::SETTINGS_FILE))?.unwrap_or_default();
         let settings = view::Settings {
             bind: Some(address(written, "viewer")?),
+            home: Some(self.root.clone()),
             ..saved
         };
         write_whole(&pairings.join(view::SETTINGS_FILE), &settings)?;
@@ -1312,6 +1335,12 @@ fn copy_backup(from: &Path, to: &Path) -> Result<(), String> {
         })?;
     }
     Ok(())
+}
+
+/// When this process last saw each Rally's ledger pass its check.
+fn passed() -> MutexGuard<'static, BTreeMap<PathBuf, Instant>> {
+    static PASSED: Mutex<BTreeMap<PathBuf, Instant>> = Mutex::new(BTreeMap::new());
+    PASSED.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Whether a variable is one that sets up a Rally, a Marshal or a Postgres.
