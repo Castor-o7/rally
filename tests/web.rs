@@ -1755,49 +1755,6 @@ fn the_main_screen_draws_the_open_rally() {
     );
 }
 
-/// After a restart, a team the Watchman hasn't started yet is only waiting; one that died is red (RAL-311).
-#[test]
-fn a_team_not_started_yet_isn_t_drawn_as_one_that_stopped() {
-    let Some(chrome) = browser() else { return };
-    let viewer = start();
-    for (page, item) in [("/", "#teams li"), ("/board", "#columns li")] {
-        let probe = format!(
-            r##"(async () => {{
-            const until = Date.now() + 20000;
-            while (!status?.lantern && Date.now() < until) await new Promise((r) => setTimeout(r, 50));
-            const story = {{ id: "APP-1", title: "One", state: "claimed", team: "team-1", at_ms: 1 }};
-            const look = (team) => {{
-                status.lantern = {{ ...status.lantern, phase: "open", total: 1, checked: 0,
-                    goals: [{{ name: "APP", stories: [story] }}],
-                    teams: [{{ name: "team-1", story: "APP-1", title: "One", state: "claimed", at_ms: 1, ...team }}] }};
-                draw(true);
-                const item = document.querySelector("{item}");
-                return [[...item.querySelectorAll("small")].at(-1).textContent,
-                    item.classList.contains("off") || !!item.querySelector(".wrong")];
-            }};
-            return [look({{ running: null, not_started: "waiting" }}), look({{ running: false }})];
-        }})()"##
-        );
-        let (ok, seen, stderr) = run_browser_env(
-            &viewer,
-            &chrome,
-            Some(&probe),
-            None,
-            None,
-            &[("RALLY_BROWSER_PAGE", page)],
-        );
-        assert!(ok, "{seen}\n{stderr}");
-        assert_eq!(
-            seen["probe"],
-            json!([
-                ["Waiting for the Watchman to start it", false],
-                ["Not running", true]
-            ]),
-            "{page}: {seen}"
-        );
-    }
-}
-
 /// With no rally yet, it doesn't send anyone to a Watchman's terminal that isn't there.
 #[test]
 fn before_a_rally_the_main_screen_says_where_the_watchman_is() {
@@ -1842,6 +1799,49 @@ fn before_a_rally_the_main_screen_says_where_the_watchman_is() {
         ]),
         "{seen}"
     );
+}
+
+/// After a restart, a team the Watchman hasn't started yet is only waiting; one that died is red (RAL-311).
+#[test]
+fn a_team_not_started_yet_isn_t_drawn_as_one_that_stopped() {
+    let Some(chrome) = browser() else { return };
+    let viewer = start();
+    for (page, item) in [("/", "#teams li"), ("/board", "#columns li")] {
+        let probe = format!(
+            r##"(async () => {{
+            const until = Date.now() + 20000;
+            while (!status?.lantern && Date.now() < until) await new Promise((r) => setTimeout(r, 50));
+            const story = {{ id: "APP-1", title: "One", state: "claimed", team: "team-1", at_ms: 1 }};
+            const look = (team) => {{
+                status.lantern = {{ ...status.lantern, phase: "open", total: 1, checked: 0,
+                    goals: [{{ name: "APP", stories: [story] }}],
+                    teams: [{{ name: "team-1", story: "APP-1", title: "One", state: "claimed", at_ms: 1, ...team }}] }};
+                draw(true);
+                const item = document.querySelector("{item}");
+                return [[...item.querySelectorAll("small")].at(-1).textContent,
+                    item.classList.contains("off") || !!item.querySelector(".wrong")];
+            }};
+            return [look({{ running: null, not_started: "waiting" }}), look({{ running: false }})];
+        }})()"##
+        );
+        let (ok, seen, stderr) = run_browser_env(
+            &viewer,
+            &chrome,
+            Some(&probe),
+            None,
+            None,
+            &[("RALLY_BROWSER_PAGE", page)],
+        );
+        assert!(ok, "{seen}\n{stderr}");
+        assert_eq!(
+            seen["probe"],
+            json!([
+                ["Waiting for the Watchman to start it", false],
+                ["Not running", true]
+            ]),
+            "{page}: {seen}"
+        );
+    }
 }
 
 /// RAL-90, in the browser: ages tick between polls, the live indicator shows, Verified is green
