@@ -316,10 +316,11 @@ fn asks(inbox: &Value) -> Vec<Value> {
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|item| item["closed"].is_null())
+        // An answer is kept a while after its item, so that the person sees whether it was sent.
+        .filter(|item| item["closed"].is_null() || item["answer"].is_object())
         .collect();
-    // A notice only informs, so it comes after what somebody waits on.
-    asks.sort_by_key(|item| item["item"] == json!("notice"));
+    // A notice only informs, and an answered item waits on nobody, so both come after the rest.
+    asks.sort_by_key(|item| (item["answer"].is_object(), item["item"] == json!("notice")));
     asks.into_iter()
         .map(|item| {
             json!({
@@ -328,7 +329,7 @@ fn asks(inbox: &Value) -> Vec<Value> {
                 "kind": if item["from"] == json!("question") { &item["from"] } else { &item["item"] },
                 "text": item["note"], "ask": item["ask"], "urgent": item["urgent"],
                 "at_ms": item["at_ms"], "answerable": item["answerable"] == json!(true),
-                "story": item["holds_up"]["story"],
+                "story": item["holds_up"]["story"], "answer": item["answer"],
             })
         })
         .collect()
@@ -410,6 +411,25 @@ mod tests {
             (&json!("question"), &json!(true))
         );
         assert_eq!(asks[1]["kind"], "notice");
+
+        let mut answered = ledger();
+        answered["inbox"]["items"][1]["answer"] =
+            json!({"seq": 9, "text": "This one", "delivery": "waiting"});
+        answered["inbox"]["items"][2]["answer"] =
+            json!({"seq": 5, "text": "Yes", "delivery": "sent"});
+        let got = drawn(&answered, &Value::Null, 0);
+        let seqs: Vec<&Value> = got["asks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| &a["seq"])
+            .collect();
+        assert_eq!(
+            seqs,
+            [&json!(1), &json!(8), &json!(3)],
+            "answered last, a closed one kept"
+        );
+        assert_eq!(got["asks"][1]["answer"]["text"], "This one");
     }
 
     #[test]

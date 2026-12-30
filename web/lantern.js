@@ -404,10 +404,12 @@ function drawLamplighter(data) {
 function answerBox(ask) {
   const draft = drafts.get(ask.seq);
   if (!draft) {
-    const open = h("button", "", "Answer");
+    const open = h("button", ask.answer ? "quiet" : "", ask.answer ? "Change" : "Answer");
     open.type = "button";
     open.addEventListener("click", () => {
-      drafts.set(ask.seq, { text: "", key: newKey(), said: "" });
+      // `replaces` is the answer on the screen now, so nobody replaces one they haven't seen.
+      drafts.set(ask.seq, { text: ask.answer ? String(ask.answer.text || "") : "", key: newKey(), said: "",
+        replaces: ask.answer ? ask.answer.seq : undefined });
       drawAsks(true);
       const box = document.querySelector(`[data-answer="${ask.seq}"]`);
       if (box) box.focus();
@@ -417,11 +419,16 @@ function answerBox(ask) {
   const text = h("textarea");
   text.maxLength = 2000;
   text.value = draft.text;
+  text.readOnly = Boolean(draft.sending);
   text.dataset.answer = ask.seq;
   text.setAttribute("aria-label", "Your answer");
   const send = h("button", "", draft.sending ? "Sending…" : "Send");
   send.type = "submit";
   send.disabled = Boolean(draft.sending) || !draft.text.trim();
+  const cancel = h("button", "quiet", "Cancel");
+  cancel.type = "button";
+  cancel.disabled = Boolean(draft.sending);
+  cancel.addEventListener("click", () => { drafts.delete(ask.seq); drawAsks(true); });
   text.addEventListener("input", () => {
     // Other words are another answer, so a retry of them mustn't be taken for the first.
     draft.text = text.value;
@@ -430,44 +437,68 @@ function answerBox(ask) {
   });
   const said = h("small", "", draft.said);
   said.setAttribute("role", "status");
-  const form = h("form", "", text, send, said);
+  const form = h("form", "", text, send, cancel, said);
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
     if (draft.sending) return;
     draft.sending = true;
+    draft.said = "";
     drawAsks(true);
     try {
       const reply = await fetch("/api/answer", { method: "POST",
         headers: { "content-type": "application/json", "x-rally-tick": status.tick.token },
-        body: JSON.stringify({ item: ask.seq, answer: draft.text.trim(), key: draft.key }) });
+        body: JSON.stringify({ item: ask.seq, answer: draft.text.trim(), key: draft.key, replaces: draft.replaces }) });
       const body = await reply.json().catch(() => ({}));
-      if (reply.ok) { drafts.delete(ask.seq); refresh(); } else draft.said = body.error || "Rally refused it.";
+      if (reply.ok) {
+        drafts.delete(ask.seq);
+      } else {
+        draft.said = String(body.error || "Rally refused it.");
+        if (body.answer) {
+          // Shown here, so sending again is a choice to replace it.
+          draft.said += " It says: “" + String(body.answer.text || "") + "”. Send again to replace it.";
+          draft.replaces = body.answer.seq;
+          draft.key = newKey();
+        }
+      }
     } catch (error) {
       draft.said = "Rally didn't reply. Press Send again: it's recorded only once.";
     }
     draft.sending = false;
     drawAsks(true);
+    refresh();
   });
   return form;
 }
 
+// What the person answered, and only what Rally knows of its delivery.
+function answered(answer) {
+  const note = answer.delivery_note ? ": " + answer.delivery_note : "";
+  const went = answer.delivery === "sent" ? "Sent " : answer.delivery === "waiting" ? "Recorded, not sent yet" + note : "Recorded, but it can't be sent" + note;
+  return [h("p", "mine", String(answer.text || "")),
+    answer.delivery === "sent" ? timed(went, answer.at_ms, " ago") : h("small", "wrong", went)];
+}
+
 function drawAsks(force) {
   const asks = (status.lantern && status.lantern.asks) || [];
-  const can = Boolean(status.tick && status.tick.available);
+  const can = Boolean(status.answers && status.answers.available && status.tick && status.tick.token);
   const now = JSON.stringify([asks, can]);
   if (now === asksDrawn && !force) return false;
   const was = document.activeElement && document.activeElement.dataset ? document.activeElement.dataset.answer : null;
   asksDrawn = now;
+  // An item that has gone takes its draft with it.
+  for (const seq of drafts.keys()) if (!asks.some((ask) => ask.seq === seq)) drafts.delete(seq);
   const box = byId("asks");
   const hidden = box.hidden;
   box.hidden = asks.length === 0;
   box.replaceChildren(...asks.map((ask) => {
-    const says = { question: "asks you", notice: "tells you" }[ask.kind] || "needs you";
+    const done = ask.answer && typeof ask.answer === "object";
+    const says = done ? "asked you" : { question: "asks you", notice: "tells you" }[ask.kind] || "needs you";
     const link = h("a", "", "Details");
     link.href = "/details#/inbox/" + ask.seq;
-    return h("article", "ask" + (ask.urgent ? " urgent" : ask.kind === "notice" ? " notice" : ""),
-      h("b", "", (ask.urgent ? "Urgent: " : "") + (ask.from || "Someone") + " " + says),
+    return h("article", "ask" + (done || ask.kind === "notice" ? " notice" : ask.urgent ? " urgent" : ""),
+      h("b", "", (ask.urgent && !done ? "Urgent: " : "") + (ask.from || "Someone") + " " + says),
       h("p", "", String(ask.text || "")), ask.ask ? h("p", "", String(ask.ask)) : null,
+      ...(done ? answered(ask.answer) : []),
       ask.answerable && can ? answerBox(ask) : h("small", "", link));
   }));
   const again = was && document.querySelector(`[data-answer="${was}"]`);
