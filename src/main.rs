@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 
 use rally::access::{Pairing, StateDir, write_private};
 use rally::client;
+use rally::last_check;
 use rally::ledger::{State, TeamStatus};
 use rally::record::{Kind, Record, Source};
 use rally::serve::{parse_window, read_github_token};
@@ -215,6 +216,10 @@ enum Command {
         #[arg(long, env = "RALLY_ROSTER_FROM", value_delimiter = ',',
               default_values_t = web::DEFAULT_ROSTER_FROM.map(String::from))]
         roster_from: Vec<String>,
+        /// Rally's home, when `rally` started this viewer: the main screen then shows which
+        /// sessions and parts are running (RAL-282).
+        #[arg(long)]
+        home: Option<PathBuf>,
     },
     /// Open the viewer in your browser, or with --window in a window of its own (RAL-208), signed
     /// in, starting it first if it isn't running (RAL-82).
@@ -1351,11 +1356,22 @@ fn launcher(command: Option<&Command>, with_db: bool) -> Option<Result<(), Strin
         }),
         Some(Command::Attach { who }) => run(&|home| launch::attach(home, who)),
         Some(Command::Status { json }) => run(&|home| {
-            let status = launch::status(home)?;
+            let mut status = launch::status(home)?;
+            // The check before this one, for the Lamplighter itself.
+            let last = last_check::read(home);
+            let now_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |since| since.as_millis() as i64);
+            if std::env::var("RALLY_NAME").is_ok_and(|name| name == launch::LAMPLIGHTER) {
+                // Not being able to keep it is no reason to hide the status.
+                let _ = last_check::note(home, &status, now_ms);
+            }
             if *json {
+                status["last_check"] = json!(last);
                 println!("{status:#}");
             } else {
                 print!("{}", launch::status_words(&status));
+                print!("{}", last_check::words(last.as_ref(), now_ms));
             }
             Ok(())
         }),
@@ -4868,6 +4884,7 @@ fn run(cli: Cli, command: Command) -> Result<String, Box<dyn std::error::Error>>
             new_key,
             code_seconds,
             roster_from,
+            home,
         } => {
             let config = config_path(cli.config)?;
             let key_file = key_file.unwrap_or_else(|| config.with_file_name("web-key"));
@@ -4924,6 +4941,7 @@ fn run(cli: Cli, command: Command) -> Result<String, Box<dyn std::error::Error>>
                 backup,
                 web::LocalReads {
                     local,
+                    home: home.map(rally::home::Home::at),
                     roster_from,
                     projects_file: projects,
                 },
@@ -4984,6 +5002,7 @@ fn run(cli: Cli, command: Command) -> Result<String, Box<dyn std::error::Error>>
                     .collect(),
                 watchman_summaries: absolute(watchman_summaries),
                 key_file: absolute(key_file),
+                home: None,
             };
             let open = if window {
                 Open::Window(at)

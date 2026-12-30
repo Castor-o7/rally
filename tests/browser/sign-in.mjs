@@ -368,6 +368,12 @@ const after = await evaluate(`(async () => {
     status: response.status,
   };
 })()`);
+// The board is the details page since RAL-282; a test of another page names it in RALLY_BROWSER_PAGE.
+if (process.env.RALLY_BROWSER_PROBE) {
+  const details = loaded();
+  await send("Page.navigate", { url: new URL(process.env.RALLY_BROWSER_PAGE || "/details", url).href });
+  await details;
+}
 // A test can look further at the signed-in board: RALLY_BROWSER_PROBE names a file holding one
 // JavaScript expression, which may be async, evaluated in the page; its value is printed as `probe`.
 // With RALLY_BROWSER_SCHEMES, a comma-separated list such as "light,dark", the probe runs once under

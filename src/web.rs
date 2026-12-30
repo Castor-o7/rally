@@ -37,6 +37,10 @@ use crate::views::UNTRUSTED_TEXT;
 const INDEX: &str = include_str!("../web/index.html");
 const APP_JS: &str = include_str!("../web/app.js");
 const APP_CSS: &str = include_str!("../web/app.css");
+/// The main screen (RAL-282). The tables above are its details page.
+const LANTERN: &str = include_str!("../web/lantern.html");
+const LANTERN_JS: &str = include_str!("../web/lantern.js");
+const LANTERN_CSS: &str = include_str!("../web/lantern.css");
 const SIGN_IN: &str = include_str!("../web/sign-in.html");
 
 /// A fingerprint of the page code this viewer serves (RAL-112): the first 16 hex digits of the
@@ -46,7 +50,7 @@ pub fn page_code() -> &'static str {
     static CODE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
         use sha2::{Digest, Sha256};
         let mut hash = Sha256::new();
-        for part in [INDEX, APP_JS, APP_CSS] {
+        for part in [INDEX, APP_JS, APP_CSS, LANTERN, LANTERN_JS, LANTERN_CSS] {
             hash.update((part.len() as u64).to_le_bytes());
             hash.update(part.as_bytes());
         }
@@ -62,6 +66,13 @@ fn index_page() -> &'static str {
     &PAGE
 }
 
+/// The main screen, stamped the same way.
+fn lantern_page() -> &'static str {
+    static PAGE: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(|| LANTERN.replace("PAGE_CODE", page_code()));
+    &PAGE
+}
+
 /// The projects shown by default.
 pub const DEFAULT_PROJECTS: &str = include_str!("../web/projects.json");
 
@@ -73,6 +84,8 @@ const SIGN_IN_CSP: &str =
 const LIVE_EVERY: Duration = Duration::from_secs(30);
 /// How often the viewer looks at the ledger's change mark, between full reads (RAL-234).
 const MARK_EVERY: Duration = Duration::from_secs(3);
+/// How often the viewer looks at what the launcher started.
+const LOCAL_EVERY: Duration = Duration::from_secs(5);
 const ROADMAPS_EVERY: Duration = Duration::from_secs(300);
 const COMMAND_LIMIT: Duration = Duration::from_secs(20);
 
@@ -1023,6 +1036,8 @@ struct Snapshot {
     ledger: Option<Value>,
     roster: Option<Value>,
     backup: Option<Value>,
+    /// What the launcher says is running here (RAL-282), or `None` without `--home`.
+    local: Option<Value>,
     /// Counts the ledger's reads, so the page can ask cheaply whether to fetch the status again
     /// (RAL-234).
     generation: u64,
@@ -2064,6 +2079,8 @@ pub struct LocalReads {
     /// The projects file the viewer was started with, watched for changes (RAL-133), or `None`
     /// for the built-in list.
     pub projects_file: Option<std::path::PathBuf>,
+    /// Rally's home, when the launcher started this viewer: it says which sessions and parts run.
+    pub home: Option<crate::home::Home>,
     /// The commands the roster is read with, the first that gives one (RAL-116).
     pub roster_from: Vec<String>,
 }
@@ -2216,6 +2233,7 @@ pub async fn serve(
         local,
         roster_from,
         projects_file,
+        home,
     } = reads;
     let projects_seen = ProjectsSeen {
         modified: projects_file.as_deref().and_then(modified_at),
@@ -2245,6 +2263,10 @@ pub async fn serve(
     });
     let refresher = app.clone();
     std::thread::spawn(move || refresh_forever(&refresher, &ledger));
+    if let Some(home) = home {
+        let watcher = app.clone();
+        std::thread::spawn(move || watch_local(&watcher, &home));
+    }
     if let Some(mark) = mark {
         let watcher = app.clone();
         std::thread::spawn(move || watch_mark(&watcher, &mark));
@@ -2253,7 +2275,19 @@ pub async fn serve(
     let router = Router::new()
         .route(
             "/",
+            get(|| async { page("text/html; charset=utf-8", lantern_page()) }),
+        )
+        .route(
+            "/details",
             get(|| async { page("text/html; charset=utf-8", index_page()) }),
+        )
+        .route(
+            "/lantern.js",
+            get(|| async { page("text/javascript", LANTERN_JS) }),
+        )
+        .route(
+            "/lantern.css",
+            get(|| async { page("text/css", LANTERN_CSS) }),
         )
         .route("/app.js", get(|| async { page("text/javascript", APP_JS) }))
         .route("/app.css", get(|| async { page("text/css", APP_CSS) }))
@@ -2446,6 +2480,25 @@ fn watch_mark(app: &App, mark: &MarkReader) {
             last = Some(now);
         }
         std::thread::sleep(MARK_EVERY);
+    }
+}
+
+/// Looks at what runs here every [`LOCAL_EVERY`], so that a part that stops shows at once. When it
+/// can't be read, it's unknown.
+fn watch_local(app: &App, home: &crate::home::Home) {
+    loop {
+        let local = crate::launch::status(home).ok().map(|mut status| {
+            status["last_check"] = json!(crate::last_check::read(home));
+            status
+        });
+        {
+            let mut snapshot = app.snapshot.lock().expect("no panics");
+            if snapshot.local != local {
+                snapshot.local = local;
+                snapshot.generation += 1;
+            }
+        }
+        std::thread::sleep(LOCAL_EVERY);
     }
 }
 
@@ -2659,7 +2712,17 @@ async fn status(State(app): State<Arc<App>>, headers: axum::http::HeaderMap) -> 
         .backup
         .clone()
         .unwrap_or_else(|| json!({"watched": false}));
+    let lantern = crate::lantern::lantern(
+        &ledger,
+        &rally,
+        &rally["board"],
+        &projects,
+        &roster,
+        snapshot.local.as_ref().unwrap_or(&Value::Null),
+        now_ms() as i64,
+    );
     Json(json!({
+        "lantern": lantern,
         "untrusted_text": UNTRUSTED_TEXT,
         "page_code": page_code(),
         "ledger": ledger,

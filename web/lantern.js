@@ -1,0 +1,486 @@
+// Rally's main screen (RAL-282). It only draws what /api/status calls `lantern`; what's true is
+// worked out there. Recorded text is written by agents, so everything goes in through textContent.
+"use strict";
+
+// The tables' addresses moved to the details page, and links to them still come here.
+const toDetails = () => { if (location.hash.length > 1) location.replace("/details" + location.hash); };
+toDetails();
+window.addEventListener("hashchange", toDetails);
+
+const SVG = "http://www.w3.org/2000/svg";
+const STALE_MS = 3 * 60 * 1000;
+const WORDS = {
+  verified: "Checked, not by its own team", in_review: "Handed in, waiting for a check", claimed: "Being built",
+  sent_back: "Sent back to be fixed", ready: "Not started",
+};
+const STRIPED = ["claimed", "in_review", "sent_back"];
+const byId = (id) => document.getElementById(id);
+
+function h(tag, className, ...kids) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  node.append(...kids.filter((kid) => kid !== null && kid !== undefined));
+  return node;
+}
+function s(tag, attributes, ...kids) {
+  const node = document.createElementNS(SVG, tag);
+  for (const [name, value] of Object.entries(attributes)) node.setAttribute(name, value);
+  node.append(...kids);
+  return node;
+}
+
+function lasted(ms) {
+  const minutes = Math.floor(Math.max(0, Date.now() - ms) / 60000);
+  if (minutes < 1) return "under a minute";
+  if (minutes < 120) return minutes + " min";
+  return minutes < 2880 ? Math.floor(minutes / 60) + " h" : Math.floor(minutes / 1440) + " days";
+}
+// Words around a time that keep themselves current.
+function timed(before, ms, after, className) {
+  const node = h("small", className || "");
+  node.timed = () => { node.textContent = before + (ms ? lasted(ms) + after : ""); };
+  node.dataset.timed = "";
+  node.timed();
+  return node;
+}
+
+let status = null;
+let problem = false;
+let drawn = "";
+let asksDrawn = "";
+const drafts = new Map(); // Each open answer's text and key, by the item's record number.
+
+const narrow = () => window.matchMedia("(max-width: 900px)").matches;
+const fillOf = (state) => state === "verified" ? "var(--verified)" : STRIPED.includes(state) ? "url(#h-" + state + ")" : "none";
+const colourOf = (state) => WORDS[state] ? "var(--" + state + ")" : "var(--dim)";
+
+function patterns() {
+  const defs = s("defs", {});
+  for (const state of STRIPED) {
+    // One way, the other, and crossed, so the three differ without their colours.
+    const turn = state === "in_review" ? "rotate(-45)" : "rotate(45)";
+    const pattern = s("pattern", { id: "h-" + state, width: 7, height: 7, patternUnits: "userSpaceOnUse", patternTransform: turn },
+      s("rect", { width: 7, height: 7, fill: colourOf(state), "fill-opacity": 0.13 }),
+      s("rect", { width: state === "sent_back" ? 1.8 : 2.6, height: 7, fill: colourOf(state) }));
+    if (state === "sent_back") pattern.append(s("rect", { width: 7, height: 1.8, fill: colourOf(state) }));
+    defs.append(pattern);
+  }
+  defs.append(s("filter", { id: "blur", x: "-60%", y: "-60%", width: "220%", height: "220%" }, s("feGaussianBlur", { stdDeviation: 9 })));
+  return defs;
+}
+
+function eye(watchman) {
+  const off = watchman.running === false;
+  return s("svg", { viewBox: "0 0 72 40", "aria-hidden": "true", class: off ? "off" : watchman.waiting ? "look" : "" },
+    s("path", { class: "eye", d: "M2 20Q36 -8 70 20Q36 48 2 20Z" }),
+    s("circle", { class: "pupil", cx: 36, cy: 20, r: 9 }));
+}
+
+// The middle of the ring: how far along the work is, or the story being pointed at.
+function middle(data, story) {
+  const box = byId("middle");
+  if (!box) return;
+  if (story) {
+    const team = story.team && story.state !== "ready" ? h("p", "dim", String(story.team)) : null;
+    box.replaceChildren(h("p", "dim", story.id), h("p", "title", story.title || "No title"),
+      h("p", "", WORDS[story.state] || "State not known"), team || "");
+    return;
+  }
+  if (data.phase === "unknown") {
+    box.replaceChildren(h("p", "title", "Can't read Rally's record"), h("p", "dim", String(data.reason || "No reason was given.")));
+    return;
+  }
+  if (data.phase === "none") {
+    box.replaceChildren(eye(data.watchman), h("p", "dim", "Watchman"), h("p", "title", "No rally yet"),
+      h("p", "dim", "Tell the Watchman, in its terminal, what you want built."));
+    return;
+  }
+  if (!data.total) {
+    box.replaceChildren(eye(data.watchman), h("p", "dim", "Watchman"), h("p", "title", "No stories yet"),
+      h("p", "dim", data.phase === "open" ? "They appear here as the Watchman adds them." : "This rally closed without any."));
+    return;
+  }
+  const watch = data.watchman;
+  let watched = h("p", "dim", "Watchman");
+  const doing = data.phase === "closed" ? "Tell the Watchman what's next"
+    : watch.running === false ? "Watchman isn't running"
+      : watch.waiting ? watch.waiting + " to check" : "Nothing to check";
+  if (data.phase === "closed" || watch.running === false) watched = null;
+  box.replaceChildren(h("p", "count", String(data.checked)), h("p", "dim", "of " + data.total + (data.incomplete ? " or more" : "") + " checked"),
+    eye(watch), watched, h("p", "", doing));
+}
+
+function drawRing(data, width, height, small) {
+  const cx = width / 2, cy = height / 2;
+  const r = small ? width / 2 - 24 : Math.min(224, height / 2 - 110, width / 2 - 210);
+  const half = small ? 13 : 15;
+  const P = (a, q) => [cx + q * Math.sin(a), cy - q * Math.cos(a)];
+  const picture = s("svg", { viewBox: `0 0 ${width} ${height}`, role: "group",
+    "aria-label": data.total ? `${data.checked} of ${data.total} stories checked. Arrow keys move between stories.` : "No stories" });
+  const defs = patterns();
+  picture.append(defs);
+  const at = new Map();
+  if (!data.total) {
+    picture.append(s("circle", { class: "empty", cx, cy, r }));
+    return { picture, at, cx, cy, r, P, segments: [] };
+  }
+  const goals = data.goals;
+  const gap = goals.length > 1 ? Math.min(0.13, 1.2 / goals.length) : 0;
+  const step = (2 * Math.PI - goals.length * gap) / data.total;
+  const between = Math.min(0.022, step * 0.22);
+  const segments = [];
+  // One story alone is a whole ring, which an arc can't draw, so it stops just short.
+  const arc = (a, b, i, o) => {
+    const long = b - a > Math.PI ? 1 : 0;
+    return `M${P(a, o)}A${o} ${o} 0 ${long} 1 ${P(b, o)}L${P(b, i)}A${i} ${i} 0 ${long} 0 ${P(a, i)}Z`;
+  };
+  let a = -Math.PI * 0.64;
+  goals.forEach((goal, index) => {
+    a += gap / 2;
+    const from = a;
+    for (const story of goal.stories) {
+      const [b, c] = [a + between / 2, a + step - between / 2];
+      const shape = arc(b, c, r - half, r + half);
+      if (story.state === "verified") picture.append(s("path", { d: shape, fill: "var(--verified)", filter: "url(#blur)", opacity: "var(--shine)" }));
+      const segment = s("path", { class: "seg", d: shape, fill: fillOf(story.state), stroke: colourOf(story.state),
+        tabindex: segments.length ? -1 : 0, role: "link", "data-id": story.id, "pointer-events": "all",
+        "aria-label": `${story.id}, ${story.title || "no title"}: ${WORDS[story.state] || "state not known"}${story.team ? ", " + story.team : ""}` });
+      segment.story = story;
+      if (data.total > 60) segment.style.strokeWidth = "0.8";
+      segments.push(segment);
+      picture.append(segment);
+      at.set(story.id, (b + c) / 2);
+      a += step;
+    }
+    const mid = (from + a) / 2;
+    const low = Math.cos(mid) < -0.2;
+    const q = low ? r - half - 9 : r - half - 19;
+    const done = goal.stories.filter((story) => story.state === "verified").length;
+    const count = `  ${done} of ${goal.stories.length}`;
+    // Written along the inside of its own stretch, so it's cut to fit, and left out where it can't.
+    const span = Math.min(a - from + gap / 2, Math.PI * 0.9);
+    const room = Math.floor(span * q / (small ? 6.6 : 7.2)) - count.length;
+    const name = String(goal.name || "");
+    if (room >= 4) {
+      const [start, end] = [mid - span / 2, mid + span / 2];
+      const [one, two] = low ? [P(end, q), P(start, q)] : [P(start, q), P(end, q)];
+      defs.append(s("path", { id: "goal-" + index, d: `M${one}A${q} ${q} 0 0 ${low ? 0 : 1} ${two}` }));
+      const words = (name.length > room ? name.slice(0, room - 1).trimEnd() + "…" : name) + count;
+      const path = s("textPath", { href: "#goal-" + index, startOffset: "50%", "text-anchor": "middle" }, words);
+      picture.append(s("text", { class: "goal" }, path));
+    }
+    a += gap / 2;
+  });
+  return { picture, at, cx, cy, r, P, segments };
+}
+
+function wireRing(data, segments) {
+  const rest = () => middle(data, document.activeElement && document.activeElement.story || null);
+  segments.forEach((segment, index) => {
+    const open = () => { location.href = "/details#/story/" + encodeURIComponent(segment.story.id); };
+    segment.addEventListener("mouseenter", () => middle(data, segment.story));
+    segment.addEventListener("mouseleave", rest);
+    segment.addEventListener("focus", () => middle(data, segment.story));
+    segment.addEventListener("blur", () => middle(data, null));
+    // A tap shows the story first; the second opens it.
+    let ready = false;
+    segment.addEventListener("pointerdown", (event) => { ready = event.pointerType === "mouse" || document.activeElement === segment; });
+    segment.addEventListener("click", () => { if (ready) open(); else segment.focus(); });
+    segment.addEventListener("keydown", (event) => {
+      const move = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[event.key];
+      if (event.key === "Enter") open();
+      if (!move) return;
+      event.preventDefault();
+      const next = segments[(index + move + segments.length) % segments.length];
+      segment.setAttribute("tabindex", -1);
+      next.setAttribute("tabindex", 0);
+      next.focus();
+    });
+  });
+}
+
+function teamWords(team) {
+  if (team.running === false) return timed("Not running", null, "", "wrong");
+  const stopped = team.stopped;
+  if (stopped && stopped.on_you) return timed("Waiting for you, ", stopped.at_ms, "", "you");
+  if (stopped) return timed("Waiting" + (stopped.on ? " for " + stopped.on : "") + ", ", stopped.at_ms, "");
+  const before = { claimed: "Building, ", sent_back: "Sent back ", in_review: "Handed in " }[team.state];
+  if (!before) return timed("Free", null, "");
+  return timed(before, team.at_ms, team.state === "claimed" ? "" : " ago");
+}
+
+// Where each team goes: on the side its story is on, in the same order down the page, so that no two
+// threads cross, and pushed apart until none overlap.
+function placeTeams(teams, ring, height) {
+  const sides = { left: [], right: [] };
+  const idle = [];
+  for (const team of teams) {
+    const angle = team.story ? ring.at.get(team.story) : undefined;
+    if (angle === undefined) { idle.push({ team, y: height }); continue; }
+    sides[Math.sin(angle) >= 0 ? "right" : "left"].push({ team, angle, y: ring.cy - (ring.r + 60) * Math.cos(angle) });
+  }
+  const most = Math.max(Math.ceil(teams.length / 2), 1);
+  for (const [from, to] of [["left", "right"], ["right", "left"]]) {
+    while (sides[from].length > most) {
+      // The one nearest the top or bottom crosses over with the shortest thread.
+      const near = sides[from].reduce((best, spot) => Math.abs(Math.sin(spot.angle)) < Math.abs(Math.sin(best.angle)) ? spot : best);
+      sides[from].splice(sides[from].indexOf(near), 1);
+      sides[to].push(near);
+    }
+  }
+  for (const spot of idle) sides[sides.left.length <= sides.right.length ? "left" : "right"].push(spot);
+  for (const side of ["left", "right"]) {
+    const list = sides[side].sort((a, b) => a.y - b.y);
+    const top = 36, bottom = height - 36;
+    const apart = Math.min(92, (bottom - top) / Math.max(list.length - 1, 1));
+    // With nobody on a story, they stand evenly beside the ring.
+    if (idle.length === teams.length) list.forEach((spot, i) => { spot.y = ring.cy + (i - (list.length - 1) / 2) * apart; });
+    list.forEach((spot, i) => { spot.y = Math.max(spot.y, top + i * apart, i ? list[i - 1].y + apart : top); });
+    for (let i = list.length - 1; i >= 0; i--) list[i].y = Math.min(list[i].y, bottom - (list.length - 1 - i) * apart);
+    const reach = ring.r + 74;
+    for (const spot of list) {
+      const dy = spot.y - ring.cy;
+      const out = Math.max(Math.sqrt(Math.max(0, reach * reach - dy * dy)), 96);
+      spot.x = ring.cx + (side === "right" ? out : -out);
+      spot.side = side;
+    }
+  }
+  return [...sides.left, ...sides.right];
+}
+
+// From a story to its team. Where they're far apart it goes round the outside, each in its own lane,
+// so that it never crosses the ring.
+function thread(ring, angle, x, y, lane) {
+  const start = ring.P(angle, ring.r + 17);
+  let turn = Math.atan2(x - ring.cx, ring.cy - y) - angle;
+  while (turn > Math.PI) turn -= 2 * Math.PI;
+  while (turn < -Math.PI) turn += 2 * Math.PI;
+  if (Math.abs(turn) < 0.5) return `M${start}Q${ring.P(angle, ring.r + 56)} ${x} ${y}`;
+  const q = ring.r + 24 + (lane % 9) * 4;
+  const ease = Math.sign(turn) * 0.1;
+  return `M${start}Q${ring.P(angle, q)} ${ring.P(angle + ease, q)}`
+    + `A${q} ${q} 0 ${Math.abs(turn) - 0.2 > Math.PI ? 1 : 0} ${turn > 0 ? 1 : 0} ${ring.P(angle + turn - ease, q)}`
+    + `Q${ring.P(angle + turn, q)} ${x} ${y}`;
+}
+
+function drawTeams(data, ring, width, height, small) {
+  const list = h("ul", data.teams.length > 8 ? "many" : "");
+  list.id = "teams";
+  list.setAttribute("aria-label", "Teams");
+  const spots = small ? data.teams.map((team) => ({ team })) : placeTeams(data.teams, ring, height);
+  let lane = 0;
+  for (const { team, angle, x, y, side } of spots) {
+    const off = team.running === false;
+    const colour = off ? "var(--wrong)" : colourOf(team.state);
+    const item = h("li", "team" + (side ? " " + side : "") + (off ? " off" : ""), h("b", "", String(team.name)),
+      team.story ? h("p", "", String(team.title || team.story)) : null, teamWords(team));
+    if (team.stopped && team.stopped.note) item.title = String(team.stopped.note);
+    item.style.setProperty("--state", colour);
+    if (!small) {
+      item.style.top = y + "px";
+      item.style.width = Math.min(230, (side === "right" ? width - x : x) - 24) + "px";
+      if (side === "right") item.style.left = x + 22 + "px"; else item.style.right = width - x + 22 + "px";
+      if (angle !== undefined) {
+        ring.picture.append(s("path", { class: "thread", stroke: colour, d: thread(ring, angle, x, y, lane++) }));
+      }
+      if (team.story && !off) ring.picture.append(s("circle", { class: "halo", cx: x, cy: y, r: 19, fill: colour, filter: "url(#blur)" }));
+      const orb = s("circle", { class: "orb", cx: x, cy: y, r: 10, stroke: colour });
+      if (off) orb.setAttribute("stroke-dasharray", "4 3");
+      ring.picture.append(orb);
+      if (off) ring.picture.append(s("path", { d: `M${x - 3.5} ${y - 3.5}l7 7m0 -7l-7 7`, stroke: colour, "stroke-width": 2 }));
+      else if (team.stopped) ring.picture.append(s("path", { d: `M${x - 3} ${y - 4}v8M${x + 3} ${y - 4}v8`, stroke: colour, "stroke-width": 2 }));
+    }
+    list.append(item);
+  }
+  return list;
+}
+
+function drawLamplighter(data) {
+  const box = byId("lamplighter");
+  const parts = data.parts, lamp = data.lamplighter;
+  if (!parts || !lamp) return box.replaceChildren();
+  const wrong = parts.ok === false || lamp.running === false;
+  const flame = parts.ok === null && lamp.check === "unknown" ? "unknown"
+    : parts.ok && lamp.check === "fresh" && lamp.running !== false ? "lit" : "low";
+  const words = lamp.running === false ? "Lamplighter isn't running"
+    : parts.ok === false ? parts.stopped.join(", ") + " stopped"
+      : parts.ok ? "Everything is running" : "Lamplighter";
+  const check = lamp.check === "unknown" ? timed(parts.ok === null ? "Not known" : "No check yet", null, "")
+    : timed("Last check ", lamp.at_ms, lamp.check === "late" ? " ago, late" : " ago", lamp.check === "late" ? "wrong" : "");
+  box.replaceChildren(
+    s("svg", { viewBox: "0 0 18 26", role: "img", "aria-label": "Lamplighter" },
+      s("path", { class: "flame " + flame, d: "M9 1C14 8 17 12 17 17a8 8 0 0 1-16 0C1 12 6 9 9 1Z" })),
+    h("div", "", h("span", wrong ? "wrong" : "", words), check));
+}
+
+function answerBox(ask) {
+  const draft = drafts.get(ask.seq);
+  if (!draft) {
+    const open = h("button", "", "Answer");
+    open.type = "button";
+    open.addEventListener("click", () => {
+      drafts.set(ask.seq, { text: "", key: crypto.randomUUID(), said: "" });
+      drawAsks(true);
+      const box = document.querySelector(`[data-answer="${ask.seq}"]`);
+      if (box) box.focus();
+    });
+    return open;
+  }
+  const text = h("textarea");
+  text.maxLength = 2000;
+  text.value = draft.text;
+  text.dataset.answer = ask.seq;
+  text.setAttribute("aria-label", "Your answer");
+  const send = h("button", "", draft.sending ? "Sending…" : "Send");
+  send.type = "submit";
+  send.disabled = Boolean(draft.sending) || !draft.text.trim();
+  text.addEventListener("input", () => {
+    // Other words are another answer, so a retry of them mustn't be taken for the first.
+    draft.text = text.value;
+    draft.key = crypto.randomUUID();
+    send.disabled = !draft.text.trim();
+  });
+  const said = h("small", "", draft.said);
+  said.setAttribute("role", "status");
+  const form = h("form", "", text, send, said);
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (draft.sending) return;
+    draft.sending = true;
+    drawAsks(true);
+    try {
+      const reply = await fetch("/api/answer", { method: "POST",
+        headers: { "content-type": "application/json", "x-rally-tick": status.tick.token },
+        body: JSON.stringify({ item: ask.seq, answer: draft.text.trim(), key: draft.key }) });
+      const body = await reply.json().catch(() => ({}));
+      if (reply.ok) { drafts.delete(ask.seq); refresh(); } else draft.said = body.error || "Rally refused it.";
+    } catch (error) {
+      draft.said = "Rally didn't reply. Press Send again: it's recorded only once.";
+    }
+    draft.sending = false;
+    drawAsks(true);
+  });
+  return form;
+}
+
+function drawAsks(force) {
+  const asks = (status.lantern && status.lantern.asks) || [];
+  const can = Boolean(status.tick && status.tick.available);
+  const now = JSON.stringify([asks, can]);
+  if (now === asksDrawn && !force) return false;
+  const was = document.activeElement && document.activeElement.dataset ? document.activeElement.dataset.answer : null;
+  asksDrawn = now;
+  const box = byId("asks");
+  const hidden = box.hidden;
+  box.hidden = asks.length === 0;
+  box.replaceChildren(...asks.map((ask) => {
+    const says = { question: "asks you", notice: "tells you" }[ask.kind] || "needs you";
+    const link = h("a", "", "Details");
+    link.href = "/details#/inbox/" + ask.seq;
+    return h("article", "ask" + (ask.urgent ? " urgent" : ask.kind === "notice" ? " notice" : ""),
+      h("b", "", (ask.urgent ? "Urgent: " : "") + (ask.from || "Someone") + " " + says),
+      h("p", "", String(ask.text || "")), ask.ask ? h("p", "", String(ask.ask)) : null,
+      ask.answerable && can ? answerBox(ask) : h("small", "", link));
+  }));
+  const again = was && document.querySelector(`[data-answer="${was}"]`);
+  if (again) { again.focus(); again.setSelectionRange(again.value.length, again.value.length); }
+  return hidden !== box.hidden;
+}
+
+function draw(force) {
+  if (!status) return;
+  const data = status.lantern || { phase: "unknown", reason: "This viewer is older than its page." };
+  const { read_at_ms: _, ...rest } = data;
+  const now = JSON.stringify(rest);
+  if (drawAsks(false)) force = true; // The sky's width changed with it.
+  if (now === drawn && !force) return;
+  drawn = now;
+  byId("name").replaceChildren(String(data.name || "Rally"),
+    data.phase === "closed" ? timed("Closed ", data.closed_at_ms, " ago") : "");
+  document.title = (data.name ? data.name + " · " : "") + "Rally";
+  drawLamplighter(data);
+  const focused = document.activeElement && document.activeElement.dataset ? document.activeElement.dataset.id : null;
+  const sky = byId("sky"), small = narrow();
+  const width = small ? Math.min(460, document.documentElement.clientWidth - 32) : sky.clientWidth;
+  const height = small ? width : sky.clientHeight;
+  const ring = drawRing(data, width, height, small);
+  const centre = h("div");
+  centre.id = "middle";
+  // Clear of the goals' names along the inside of the ring.
+  centre.style.width = Math.min(250, 1.5 * (ring.r - 42)) + "px";
+  if (ring.r < 185) centre.className = "tight";
+  const teams = data.teams && data.teams.length ? drawTeams(data, ring, width, height, small) : null;
+  if (small) {
+    const holder = h("div", "", ring.picture, centre);
+    holder.id = "ring";
+    centre.style.left = centre.style.top = "50%";
+    sky.replaceChildren(holder, ...(teams ? [teams] : []));
+  } else {
+    centre.style.left = ring.cx + "px";
+    centre.style.top = ring.cy + "px";
+    sky.replaceChildren(ring.picture, centre, ...(teams ? [teams] : []));
+  }
+  middle(data, null);
+  wireRing(data, ring.segments);
+  const again = focused && ring.segments.find((segment) => segment.dataset.id === focused);
+  if (again) again.focus();
+  byId("key").className = data.total ? "" : "none";
+}
+
+function drawKey() {
+  const mark = (state, words) => h("span", "",
+    s("svg", { viewBox: "0 0 22 12", "aria-hidden": "true" }, s("rect", { x: 1, y: 1, width: 20, height: 10, rx: 2, fill: fillOf(state), stroke: colourOf(state), "stroke-width": 1.2 })), words);
+  byId("key").replaceChildren(mark("verified", "Solid: checked, not by its own team"), mark("claimed", "Striped: the team says so. Being built"),
+    mark("in_review", "Waiting for a check"), mark("sent_back", "Sent back"), mark("ready", "Not started"));
+}
+
+function tick() {
+  document.querySelectorAll("[data-timed]").forEach((node) => node.timed());
+  const data = status && status.lantern;
+  const read = data && data.read_at_ms;
+  const stale = problem || !read || Date.now() - read > STALE_MS;
+  const live = byId("live");
+  const words = problem ? "Can't reach Rally" + (read ? ", as it was " + lasted(read) + " ago" : "")
+    : !read ? (status ? "Not live" : "Loading") : stale ? "Not live, as it was " + lasted(read) + " ago" : "Live";
+  if (live.textContent !== words) live.textContent = words;
+  live.className = stale ? "stale" : "";
+  document.body.classList.toggle("stale", stale);
+}
+
+async function refresh() {
+  try {
+    const reply = await fetch("/api/status", { cache: "no-store" });
+    if (!reply.ok) throw new Error("status " + reply.status);
+    status = await reply.json();
+    problem = false;
+  } catch (error) {
+    problem = true;
+    tick();
+    return;
+  }
+  const code = document.querySelector('meta[name="rally-page-code"]').content;
+  const writing = [...drafts.values()].some((draft) => draft.text);
+  if (status.page_code && status.page_code !== code && !writing) return location.reload();
+  draw(false);
+  tick();
+}
+
+let seen = null;
+async function checkFresh() {
+  try {
+    const reply = await fetch("/api/fresh", { cache: "no-store" });
+    if (!reply.ok) return;
+    const { generation } = await reply.json();
+    const moved = seen !== null && generation !== seen;
+    seen = generation;
+    if (moved) refresh();
+  } catch (error) { /* The 30-second refresh says when the viewer can't be reached. */ }
+}
+
+let resizing = 0;
+window.addEventListener("resize", () => { clearTimeout(resizing); resizing = setTimeout(() => draw(true), 120); });
+drawKey();
+refresh();
+setInterval(refresh, 30000);
+setInterval(checkFresh, 3000);
+setInterval(tick, 1000);

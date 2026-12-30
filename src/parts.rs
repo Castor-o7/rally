@@ -988,6 +988,7 @@ impl<'a> Set<'a> {
             view::read_json(&pairings.join(view::SETTINGS_FILE))?.unwrap_or_default();
         let settings = view::Settings {
             bind: Some(address(written, "viewer")?),
+            home: Some(self.root.clone()),
             ..saved
         };
         write_whole(&pairings.join(view::SETTINGS_FILE), &settings)?;
