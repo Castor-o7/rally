@@ -174,6 +174,16 @@ struct Written {
     processes: BTreeMap<String, Process>,
 }
 
+/// Refuses root, whose database Postgres won't run.
+pub fn not_as_root() -> Result<(), String> {
+    if rustix::process::geteuid().is_root() {
+        return Err(
+            "Rally can't run as root, because its database refuses to. Run it as your own user, without sudo".into(),
+        );
+    }
+    Ok(())
+}
+
 /// Starts what isn't running, and returns once every part answers. Safe to repeat.
 pub fn start(home: &Home) -> Result<Parts, String> {
     Set::new(home, &Programs::find()?).start()
@@ -265,12 +275,7 @@ impl<'a> Set<'a> {
     }
 
     fn may_start(&self) -> Result<(), String> {
-        if rustix::process::geteuid().is_root() {
-            return Err(
-                "Rally can't run as root, because its database refuses to. Run it as your own user, without sudo"
-                    .into(),
-            );
-        }
+        not_as_root()?;
         for dir in [
             &self.dir,
             &self.logs,
