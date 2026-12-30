@@ -1,0 +1,45 @@
+name: Postgres
+
+# The Postgres that Rally ships (RAL-274), built from the official source and tried after being moved. Only when
+# its scripts change, or by hand; the release job will use the same scripts.
+on:
+  pull_request:
+    branches: [main]
+    paths: ["scripts/release/*postgres.sh", ".github/workflows/postgres.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The oldest Ubuntu runner: what's built here needs glibc 2.35 or later.
+          - { target: linux-x86_64, os: ubuntu-22.04 }
+          - { target: macos-arm64, os: macos-14 }
+          - { target: macos-x86_64, os: macos-15-intel }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "13.0"
+    steps:
+      - uses: actions/checkout@v4
+      - run: scripts/release/build-postgres.sh "$RUNNER_TEMP/postgres" "$RUNNER_TEMP/work"
+      - run: scripts/release/test-postgres.sh "$RUNNER_TEMP/postgres"
+      - name: The oldest system it runs on
+        run: |
+          if [ "$(uname)" = Darwin ]; then
+            otool -l "$RUNNER_TEMP/postgres/bin/postgres" | grep -A3 LC_BUILD_VERSION
+          else
+            objdump -T "$RUNNER_TEMP"/postgres/bin/* | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -1
+          fi
+      # A tar keeps the programs' permissions and links, which an artifact alone doesn't.
+      - run: tar -czf "$RUNNER_TEMP/postgres-${{ matrix.target }}.tar.gz" -C "$RUNNER_TEMP" postgres
+      - uses: actions/upload-artifact@v4
+        with:
+          name: postgres-${{ matrix.target }}
+          path: ${{ runner.temp }}/postgres-${{ matrix.target }}.tar.gz
+          retention-days: 7
