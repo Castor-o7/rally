@@ -4066,11 +4066,11 @@ fn config_path(config: Option<PathBuf>) -> Result<PathBuf, Box<dyn std::error::E
     match config {
         Some(path) => Ok(path),
         // The default is a hand-made setup's pairing, never the one of the Rally that started them.
-        None if std::env::var_os(rally::launch::AGENT_ENV).is_some() => Err(format!(
-            "this session was started by Rally, and has no pairing with its ledger: \
-             RALLY_CONFIG isn't set. Tell the person, who can type `rally stop` and then `rally`."
-        )
-        .into()),
+        None if std::env::var_os(rally::launch::AGENT_ENV).is_some() => {
+            Err("this session was started by Rally, and has no pairing with its ledger: \
+                 RALLY_CONFIG isn't set. Tell the person, who can type `rally stop` and then `rally`."
+                .into())
+        }
         None => {
             let home = std::env::var_os("HOME").ok_or("HOME isn't set; use --config")?;
             Ok(PathBuf::from(home).join(".config/rally/client.json"))
