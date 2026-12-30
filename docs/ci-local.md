@@ -311,11 +311,14 @@ and reads only: it never restarts the runner.
   polled, when the next poll is due, how many heads it's working on, and the job that has waited
   longest without starting: its head, its name, and when its head was found. It's per job, not per
   head: on 12-21 marshal main's one-second `dependency-audit` ran at once while its `check` waited
-  from 10:53 to past 11:16, and a per-head queue would have called that head started.
+  from 10:53 to past 11:16, and a per-head queue would have called that head started. It also says what's
+  running, since when and with what time limit, and which line has stood still longest (RAL-300).
 - **What's a problem**: `ci-local.service` isn't active; the heartbeat is missing, or its next poll
-  is more than `STALE_AFTER` (5 minutes) overdue; or a job has waited more than `QUEUE_LIMIT`
-  (45 minutes; a check takes about 5, and a full queue on 12-21 about 25) without starting. A long backoff isn't a stall: the heartbeat says when the next
-  poll is due.
+  is more than `STALE_AFTER` (5 minutes) overdue; a line has stood still for `STALL_LIMIT` (45 minutes):
+  jobs wait in it, none in it is running, and none has started or ended; or a job runs more than
+  `OVER_LIMIT` (10 minutes) past its own time limit. A line is one repository's one job. A long line that
+  moves isn't a problem, however long one job has waited (RAL-300: on 12-30 a check 47 minutes in line
+  raised an urgent item). A long backoff isn't a stall: the heartbeat says when the next poll is due.
 - **One item, raised once.** While there's a problem it keeps one urgent action in the operator's
   Rally inbox, under the team `ci-local-watchdog`, and tells the watchman through Marshal
   (`marshal-shim tell`), once as it goes up and once as it clears. It closes its own item when the
@@ -329,8 +332,8 @@ and reads only: it never restarts the runner.
   note says so, and the message is tried again on the next run. `WATCHMAN` overrides it.
 - **Status**: `~/.local/state/ci-local-watchdog/status.json`, in marshal-pin-check's shape
   (`at_ms`, `ok`, `problems`, `alarms`), for the lamplighter's health report.
-- **Install (Josh)**, from a merged main, after the runner itself is updated (its heartbeat comes
-  with this change):
+- **Install (Josh)**, from a merged main, after the runner itself is updated and restarted: the check
+  reads what the runner's heartbeat says, and calls an older runner's a problem:
   ```bash
   install -D -m 644 -t ~/.local/share/ci-local scripts/ci-local/ci_local_watchdog.py && install -D -m 644 -t ~/.config/systemd/user deploy/murph/ci-local-watchdog.{service,timer} && systemctl --user daemon-reload && systemctl --user enable --now ci-local-watchdog.timer
   ```

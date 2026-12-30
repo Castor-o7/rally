@@ -8,7 +8,7 @@ is, and `rally restart <part>` starts one again.
 | `database` | A Postgres of Rally's own, for the ledger and for Marshal's messages |
 | `messages` | Marshal, which carries messages between the agents |
 | `service` | The ledger's service |
-| `viewer` | The page that shows the ledger, with a pairing that can't write |
+| `viewer` | The page that shows the ledger. Its pairing can tick off your inbox items and record your answers, and nothing else |
 | `digest` | Tells the Watchman what the teams record, within about a minute |
 | `checks` | While a rally is open, tells the Watchman every 10 minutes and the Lamplighter every 15 that a check is due, unless they haven't read the last one |
 | `backups` | Copies the ledger each day |

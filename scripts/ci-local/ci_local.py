@@ -1334,7 +1334,7 @@ def run_commit(name: str, full: str, sha: str, gh: GitHub | None,
                order: int | None = None, track=None) -> bool | None:
     """Runs every job for one commit, posting statuses when `gh` is given. True when all passed;
     None when the commit predates local CI, and nothing was run or posted. `track(job, event)` is
-    told each job's "queued", "started" and "ended" (RAL-259: the watchdog's queue is per job, since
+    told each job's "queued", "started" (with its time limit, in seconds) and "ended" (RAL-259: the watchdog's queue is per job, since
     a head's short job can start while its check starves)."""
     stop = stop or threading.Event()
 
@@ -1384,7 +1384,7 @@ def run_commit(name: str, full: str, sha: str, gh: GitHub | None,
     def started(job: Job) -> None:
         post(f"local/{job.name}", "pending", "running on Murph")
         if track is not None:
-            track(job.name, "started")
+            track(job.name, "started", int(job.timeout_min * 60))
 
     def one(job: Job) -> None:
         try:
@@ -1464,12 +1464,44 @@ class State:
 QUEUED_HEAD = "*"   # a head found whose jobs aren't listed yet (it's being fetched)
 
 
+def stalled_line(queued: dict[tuple[str, str], tuple[str, float]],
+                 working: dict[tuple[str, str], tuple[str, float, int]],
+                 progress: dict[tuple[str, str], float]) -> dict | None:
+    """The line that has gone longest without moving (RAL-300), or None when every line moves. A line
+    is one repository's one job, since those run one at a time. It isn't moving when jobs wait in it
+    and none is running; it last moved when a job in it started or ended, or when the oldest one
+    waiting was found, whichever is later. A long line that moves isn't here, however long one job has
+    waited; one that starves while other lines run is. A head whose jobs aren't listed yet waits in no
+    line, so it's one of its own."""
+    lines: dict[tuple[str, str], list[tuple[float, str, str]]] = {}
+    for (key, job), (ref, since) in queued.items():
+        line = (key, job) if job == QUEUED_HEAD else (key.split("@", 1)[0], job)
+        lines.setdefault(line, []).append((since, key, ref))
+    busy = {(key.split("@", 1)[0], job) for key, job in working}
+    still = []
+    for line, waiting in lines.items():
+        if line in busy:
+            continue
+        since, key, ref = min(waiting)
+        still.append((max(since, progress.get(line, 0.0)), key, line[1], ref, len(waiting)))
+    if not still:
+        return None
+    since, key, job, ref, waiting = min(still)
+    return {"head": key, "job": None if job == QUEUED_HEAD else job, "ref": ref,
+            "since": int(since), "waiting": waiting}
+
+
 def write_heartbeat(path: Path, at: float, next_poll_at: float,
-                    queued: dict[tuple[str, str], tuple[str, float]], running: int) -> None:
+                    queued: dict[tuple[str, str], tuple[str, float]], running: int,
+                    working: dict[tuple[str, str], tuple[str, float, int]] | None = None,
+                    progress: dict[tuple[str, str], float] | None = None) -> None:
     """RAL-259: what the watchdog reads to tell a stuck runner from a quiet one. `queued` is each job
     that hasn't started, as (head key, job) -> (ref, when its head was found), the job QUEUED_HEAD
     standing for a head whose jobs aren't listed yet; `running` counts the heads being worked on,
-    queued ones included. Written by rename, so it's never read half-written."""
+    queued ones included. `working` is each job that's running, as (head key, job) -> (ref, when it
+    started, its time limit in seconds), and `progress` when each (repository, job) line last had one
+    start or end (RAL-300). Written by rename, so it's never read half-written."""
+    working, progress = working or {}, progress or {}
     oldest = min(queued.items(), key=lambda kv: kv[1][1], default=None)
     beat = {
         "at": int(at),
@@ -1480,6 +1512,9 @@ def write_heartbeat(path: Path, at: float, next_poll_at: float,
         "oldest_queued": None if oldest is None else
             {"head": oldest[0][0], "job": None if oldest[0][1] == QUEUED_HEAD else oldest[0][1],
              "ref": oldest[1][0], "since": int(oldest[1][1])},
+        "stalled": stalled_line(queued, working, progress),
+        "running": [{"head": key, "job": job, "ref": ref, "since": int(since), "limit": limit}
+                    for (key, job), (ref, since, limit) in working.items()],
     }
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -1705,6 +1740,9 @@ def serve(repos: dict[str, str], gh: GitHub, state: State, once: bool = False,
     found = itertools.count()       # the order heads were found in: first-come within a class
     # Each job not started yet (RAL-259): (key, job) -> (ref, when its head was found).
     queued: dict[tuple[str, str], tuple[str, float]] = {}
+    # Each job running now, and when each (repository, job) line last moved (RAL-300).
+    working: dict[tuple[str, str], tuple[str, float, int]] = {}
+    progress: dict[tuple[str, str], float] = {}
     pool = concurrent.futures.ThreadPoolExecutor(max_workers=64)
     log(f"ci-local watching {', '.join(repos.values())} every {POLL_SECONDS}s; "
         f"slots from {SLOTS_FILE} (default {DEFAULT_SLOTS}); logs under {ROOT}")
@@ -1724,12 +1762,18 @@ def serve(repos: dict[str, str], gh: GitHub, state: State, once: bool = False,
             log(f"artifacts: prune failed: {e!r}")
 
     def tracker(key: str, ref: str, found_at: float):
-        def track(job: str, event: str) -> None:
+        def track(job: str, event: str, limit: int = 0) -> None:
             if event == "queued":
                 queued.pop((key, QUEUED_HEAD), None)
                 queued[(key, job)] = (ref, found_at)
-            else:
-                queued.pop((key, job), None)
+                return
+            line = (key.split("@", 1)[0], job)
+            if event == "started":
+                working[(key, job)] = (ref, clock(), limit)
+                progress[line] = clock()
+            elif working.pop((key, job), None) is not None:
+                progress[line] = clock()        # one dropped while it waited moves nothing
+            queued.pop((key, job), None)
         return track
 
     def work(name: str, full: str, sha: str, key: str, ref: str, drop: Drop, order: int,
@@ -1757,7 +1801,8 @@ def serve(repos: dict[str, str], gh: GitHub, state: State, once: bool = False,
             if wait:
                 log(f"rate limit: {gh.remaining} requests left; backing off {int(wait)}s "
                     f"until GitHub's reset")
-                write_heartbeat(heartbeat, clock(), clock() + wait, dict(queued), len(running))
+                write_heartbeat(heartbeat, clock(), clock() + wait, dict(queued), len(running),
+                                dict(working), dict(progress))
                 sleep(wait)
                 log("rate limit: resuming")
             if time.time() - pruned_at >= PRUNE_EVERY:
@@ -1844,7 +1889,8 @@ def serve(repos: dict[str, str], gh: GitHub, state: State, once: bool = False,
                 # Every repository forbidden: that's the token, whatever the code says.
                 pause = alarm.refused("every repository",
                                       RuntimeError("HTTP 403 on every repository"))
-            write_heartbeat(heartbeat, clock(), clock() + pause, dict(queued), len(running))
+            write_heartbeat(heartbeat, clock(), clock() + pause, dict(queued), len(running),
+                            dict(working), dict(progress))
             if once:
                 break
             if polls is not None:
