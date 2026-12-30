@@ -253,6 +253,7 @@ fn teams(
                     "on": blocker["on_team"].as_str().or(blocker["on_story"].as_str()),
                 })),
                 "running": running(&folded, local, roster),
+                "not_started": local["not_started"][&folded],
             })
         })
         .collect()
@@ -500,6 +501,22 @@ mod tests {
         assert_eq!(
             drawn(&ledger(), &local, 20 * MINUTE)["lamplighter"]["check"],
             "fresh"
+        );
+    }
+
+    #[test]
+    fn a_team_the_watchman_hasn_t_started_yet_hasn_t_stopped() {
+        let local = json!({"agents": [{"name": "watchman", "ok": true}], "not_started": {"team-1": "waiting"}});
+        let got = drawn(&ledger(), &local, 0);
+        let one = team(&got, "team-1");
+        assert_eq!(
+            (&one["running"], &one["not_started"]),
+            (&Value::Null, &json!("waiting"))
+        );
+        let two = team(&got, "team-2");
+        assert_eq!(
+            (&two["running"], &two["not_started"]),
+            (&json!(false), &Value::Null)
         );
     }
 

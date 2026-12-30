@@ -427,6 +427,13 @@ fn another_agent_runs_every_role_from_its_own_command() {
     trial.wait_for(&[]);
     trial.type_rally("two", "app");
     trial.wait_for(&["lamplighter 0", "watchman 1"]);
+    // The team ran before the stop: the Watchman hasn't started it yet, so it hasn't stopped.
+    let not_started = || {
+        let status = said(&trial.rally(&["status", "--json"]));
+        let status: serde_json::Value = serde_json::from_str(&status).unwrap();
+        status["not_started"]["team-1"].clone()
+    };
+    assert_eq!(not_started(), "waiting");
     let starts = trial.starts(5);
     let told = |starts: &[Vec<String>]| {
         let mut told: Vec<String> = starts.iter().map(|start| start[2].clone()).collect();
@@ -464,6 +471,18 @@ fn another_agent_runs_every_role_from_its_own_command() {
     for agent in status["agents"].as_array().unwrap() {
         assert!(agent["address"].is_null(), "{status}");
     }
+
+    // Started since, and gone: it has stopped.
+    assert!(not_started().is_null());
+    let killed = Command::new("tmux")
+        .arg("-S")
+        .arg(trial.path("h/sessions/tmux.sock"))
+        .args(["kill-session", "-t", "=team-1"])
+        .output()
+        .unwrap();
+    assert!(killed.status.success(), "{}", said(&killed));
+    trial.wait_for(&["lamplighter 0", "watchman 1"]);
+    assert!(not_started().is_null());
 }
 
 /// Claude Code would ask about a folder that isn't a worktree of the project, and leave it out.
