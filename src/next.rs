@@ -359,6 +359,49 @@ fn shell_quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', r"'\''"))
 }
 
+/// Why a story is offered when nothing else puts it first.
+const ROADMAP_ORDER: &str = "next in roadmap order";
+const LEDGER_ORDER: &str = "the first free story in the ledger, by number";
+
+/// The ledger's own stories, for a project with no roadmap file (RAL-277): those with one of
+/// `prefixes` (every story, when it's `None`), by prefix and then number. Verified and dropped
+/// ones are left out, since nothing is left to do on them. The ledger's story list gives no
+/// titles, so they're empty here.
+pub fn ledger_items(
+    stories: &serde_json::Map<String, Value>,
+    prefixes: Option<&[String]>,
+) -> Vec<Item> {
+    let mut found: Vec<(&str, u64, &str)> = stories
+        .iter()
+        .filter(|(_, story)| !matches!(story["state"].as_str(), Some("verified" | "dropped")))
+        .filter_map(|(id, _)| {
+            let (prefix, number) = id.rsplit_once('-')?;
+            let wanted =
+                prefixes.is_none_or(|list| list.iter().any(|p| p.eq_ignore_ascii_case(prefix)));
+            wanted.then_some((prefix, number.parse().ok()?, id.as_str()))
+        })
+        .collect();
+    found.sort();
+    found
+        .into_iter()
+        .map(|(_, _, id)| Item {
+            id: id.to_owned(),
+            title: String::new(),
+            ticked: false,
+            text: String::new(),
+        })
+        .collect()
+}
+
+/// Rewords a pick made over [`ledger_items`], which has no roadmap to be in the order of.
+pub fn say_ledger_order(result: &mut Value) {
+    for key in ["next", "after_shelving"] {
+        if result[key]["why"] == ROADMAP_ORDER {
+            result[key]["why"] = json!(LEDGER_ORDER);
+        }
+    }
+}
+
 /// The team's next story and everything that bears on it, as JSON. `window_ms` is the window
 /// agreed with the operator, or `None` while there isn't one; `now_ms` is the reader's time.
 pub fn pick(
@@ -593,7 +636,8 @@ pub fn pick(
         let title = roadmap
             .iter()
             .find(|item| item.id == id)
-            .map(|item| item.title.clone());
+            .map(|item| item.title.clone())
+            .filter(|title| !title.is_empty());
         json!({"story": id, "title": title, "why": why})
     };
     let mut waiting_on_operator = Vec::new();
@@ -615,7 +659,7 @@ pub fn pick(
             "the operator answered the question it was shelved on",
         ))
     } else if let Some(first) = candidates.first() {
-        let mut next = pick_of(&first.id, "next in roadmap order");
+        let mut next = pick_of(&first.id, ROADMAP_ORDER);
         if let Some((question, start)) = asking.get(&first.id) {
             let due_at = window_ms.map(|window| start.saturating_add(window as i64));
             let due = due_at.is_some_and(|due_at| now_ms >= due_at);
@@ -637,7 +681,7 @@ pub fn pick(
             waiting_on_operator.push(wait);
             next["why"] = json!("it waits on the operator's answer, and isn't skipped for that");
             if let Some(then) = candidates.get(1) {
-                after_shelving = pick_of(&then.id, "next in roadmap order");
+                after_shelving = pick_of(&then.id, ROADMAP_ORDER);
             }
         }
         Some(next)
@@ -1261,5 +1305,40 @@ Story IDs are `DSM-N` (see DSM-1).
         assert!(result["next"].is_null());
         assert_eq!(result["nothing_left"], true);
         assert_eq!(result["skipped"], json!([]));
+    }
+
+    /// RAL-277: with no roadmap file, the ledger's own stories are picked from.
+    #[test]
+    fn without_a_roadmap_the_ledgers_stories_are_offered_by_number() {
+        let rows = stories(json!({
+            "APP-10": {"state": "ready"},
+            "APP-9": {"state": "ready"},
+            "APP-1": {"state": "verified", "team": "team-1"},
+            "APP-2": {"state": "claimed", "team": "team-2"},
+            "APP-3": {"state": "dropped"},
+            "WEB-1": {"state": "ready"},
+        }));
+        let ids = |prefixes: Option<&[String]>| -> Vec<String> {
+            ledger_items(&rows, prefixes)
+                .into_iter()
+                .map(|item| item.id)
+                .collect()
+        };
+        let app = ["app".to_owned()];
+        assert_eq!(ids(Some(&app)), ["APP-2", "APP-9", "APP-10"]);
+        assert_eq!(ids(None), ["APP-2", "APP-9", "APP-10", "WEB-1"]);
+
+        let ledger = Ledger {
+            stories: &rows,
+            blockers: &[],
+            away: None,
+        };
+        let items = ledger_items(&rows, Some(&app));
+        let mut result = pick("team-1", &items, &ledger, None, 0);
+        say_ledger_order(&mut result);
+        assert_eq!(result["next"]["story"], "APP-9");
+        assert_eq!(result["next"]["why"], LEDGER_ORDER);
+        assert!(result["next"]["title"].is_null());
+        assert_eq!(result["skipped"][0]["reason"], "claimed by team-2");
     }
 }
