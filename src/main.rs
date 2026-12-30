@@ -6685,6 +6685,22 @@ mod tests {
 
     /// RAL-244: a 429 after the client's one wait is said as the rate limit, with when to retry;
     /// any other refusal isn't.
+    /// A command renamed here would quietly go back to asking.
+    #[test]
+    fn every_command_agents_may_run_unasked_exists() {
+        for who in ["watchman", "lamplighter", "team-1"] {
+            for allowed in rally::settings::allowed_commands(who) {
+                let mut command = Cli::command();
+                for word in allowed.split(' ') {
+                    command = command
+                        .find_subcommand(word)
+                        .unwrap_or_else(|| panic!("there's no `rally {allowed}`"))
+                        .clone();
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_rate_limited_error_says_when_to_retry() {
         let refused = |status, retry_after_ms| rally::retry::Refused {
