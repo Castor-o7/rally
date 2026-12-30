@@ -1239,3 +1239,59 @@ fn settings_the_viewer_cant_start_with_are_set_aside_and_good_ones_kept() {
     assert_eq!(kept("view-settings.json")["watchman_summaries"], folder);
     assert_eq!(asides(), 2);
 }
+
+/// RAL-303: after a long stop, the digest is never shown as failing while it starts, and one that ends is.
+#[test]
+fn a_digest_started_after_a_long_stop_isnt_shown_as_stopped() {
+    let scratch = Scratch::new();
+    let root = scratch.root("one");
+    let set = Stop(scratch.set("one"));
+    let digest = || {
+        let parts = set.0.health();
+        parts
+            .into_iter()
+            .find(|part| part.name == "digest")
+            .unwrap()
+    };
+    let looks = root.join("parts/pairing/digest.json");
+    set.0.start().unwrap();
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !std::fs::read_to_string(&looks).is_ok_and(|text| text.contains("last_pass_ms")) {
+        assert!(std::time::Instant::now() < until, "it never looked");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    set.0.stop().unwrap();
+    let mut kept: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&looks).unwrap()).unwrap();
+    let last = kept["watchman"]["last_pass_ms"].as_i64().unwrap();
+    kept["watchman"]["last_pass_ms"] = (last - 3_600_000).into();
+    std::fs::write(&looks, kept.to_string()).unwrap();
+
+    let mut red = Vec::new();
+    std::thread::scope(|s| {
+        let start = s.spawn(|| scratch.set("one").start().unwrap());
+        while !start.is_finished() {
+            let part = digest();
+            // Until it's launched, it isn't running.
+            if !part.ok && part.detail != "not running" {
+                red.push(part.detail);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    });
+    assert!(red.is_empty(), "{red:?}");
+    assert!(digest().ok, "{:?}", digest());
+
+    let pid = pids(&root)["digest"]["pid"].to_string();
+    let killed = Command::new("kill").args(["-KILL", &pid]).status();
+    assert!(killed.unwrap().success());
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while digest().ok {
+        assert!(
+            std::time::Instant::now() < until,
+            "it's gone, and shown as well"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert_eq!(digest().detail, "not running");
+}
