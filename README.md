@@ -22,6 +22,9 @@ use it up faster.
 
 ## Install
 
+**For now, use Rally only on a computer where nobody else has an account.** Another account on it could read Rally's
+messages and answer in your name. The next version is meant to fix that.
+
 ```sh
 curl -fsSL https://github.com/Castor-o7/rally/releases/latest/download/install.sh | sh
 ```
