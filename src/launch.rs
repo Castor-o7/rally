@@ -588,6 +588,15 @@ fn role_text(
         .replace("{{EVIDENCE}}", evidence))
 }
 
+/// Whether `who` is one of Rally's own agents, started as one that can't be sent messages.
+pub fn cannot_hear(home: &Home, who: &str) -> bool {
+    is_ours(who) && !started_as(home, who).hears
+}
+
+fn is_ours(who: &str) -> bool {
+    who == WATCHMAN || who == LAMPLIGHTER || team_number(who).is_some()
+}
+
 /// Where Marshal delivers to `who`: the id its session was started with. `None`: it
 /// has never been started in the project now being worked on, or its agent can't be sent messages.
 pub fn address(home: &Home, who: &str) -> Option<String> {
@@ -607,10 +616,9 @@ pub fn address(home: &Home, who: &str) -> Option<String> {
 /// [`address`], for something `who` did at `at_ms` (RAL-289). Every project's first team is `team-1`, so it's
 /// `None` when another project was being worked on then: today's `team-1` isn't the one that did it.
 pub fn address_of_then(home: &Home, who: &str, at_ms: i64) -> Option<String> {
-    let ours = who == WATCHMAN || who == LAMPLIGHTER || team_number(who).is_some();
     let now = read_running(home).ok()??;
     let then = now.before.iter().find(|(_, until)| at_ms < *until);
-    if !ours || then.is_some_and(|(project, _)| *project != now.project) {
+    if !is_ours(who) || then.is_some_and(|(project, _)| *project != now.project) {
         return None;
     }
     address(home, who)
@@ -992,6 +1000,42 @@ mod tests {
         save_running(&home, one).unwrap();
         assert_eq!(found(until - 1).as_deref(), Some("id-one"), "back to it");
         assert_eq!(found(until), None);
+    }
+
+    /// An answer for one is recorded, and never tried again (RAL-290).
+    #[test]
+    fn an_answer_waits_in_the_record_for_an_agent_that_can_t_be_sent_messages() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().join("home"));
+        let project = Path::new("/work/one");
+        let ours = home.sessions().unwrap().join(slug(project));
+        std::fs::create_dir_all(&ours).unwrap();
+        std::fs::write(
+            ours.join("team-1.json"),
+            r#"{"hears": false, "to_paste": null}"#,
+        )
+        .unwrap();
+        save_running(&home, project).unwrap();
+        assert!(cannot_hear(&home, "team-1") && !cannot_hear(&home, "team-2"));
+        assert!(!cannot_hear(&home, "calm-otter"));
+
+        let send = |names: &[&str]| {
+            let asker = crate::answers::Asker {
+                names: names.iter().map(|name| (*name).to_owned()).collect(),
+                at_ms: 5,
+            };
+            // Nothing listens there: it's said without asking Marshal.
+            let nowhere = "ws://127.0.0.1:1";
+            crate::answers::through_marshal(nowhere, Some(&home), &asker, &json!({}), "blue")
+        };
+        let crate::marshal::Sent::Failed(why) = send(&["team-1"]) else {
+            panic!("it would be tried again");
+        };
+        assert!(why.contains("can't be sent messages"), "{why}");
+        assert!(matches!(
+            send(&["team-2"]),
+            crate::marshal::Sent::NotHere(_)
+        ));
     }
 
     #[test]

@@ -458,6 +458,14 @@ pub fn through_marshal(
     open: &Value,
     body: &str,
 ) -> Sent {
+    if let (Some(home), Some(first)) = (home, asker.names.first())
+        && crate::launch::cannot_hear(home, first)
+    {
+        return Sent::Failed(
+            "This team's agent can't be sent messages. The team will see the answer when it next looks"
+                .into(),
+        );
+    }
     let roster = match crate::marshal::roster_at(address, Duration::from_secs(5)) {
         Ok(roster) => roster,
         Err(why) => {
