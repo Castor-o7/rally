@@ -26,6 +26,10 @@ pub struct Settings {
     pub summaries: Vec<String>,
     pub watchman_summaries: Option<PathBuf>,
     pub key_file: Option<PathBuf>,
+    /// Rally's home, when the launcher started the viewer (RAL-282). Left out when it isn't set, so
+    /// that an older build still reads the file.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub home: Option<PathBuf>,
 }
 
 pub const DEFAULT_BIND: &str = "127.0.0.1:7300";
@@ -63,6 +67,7 @@ impl Settings {
                 .clone()
                 .or_else(|| self.watchman_summaries.clone()),
             key_file: given.key_file.clone().or_else(|| self.key_file.clone()),
+            home: given.home.clone().or_else(|| self.home.clone()),
         }
     }
 
@@ -87,6 +92,7 @@ impl Settings {
         path("--backup-dir", &self.backup_dir);
         path("--watchman-summaries", &self.watchman_summaries);
         path("--key-file", &self.key_file);
+        path("--home", &self.home);
         for pair in &self.summaries {
             args.push("--summaries".to_owned());
             args.push(pair.clone());
@@ -191,8 +197,27 @@ pub fn is_viewer(args: &[String], bind: &str) -> bool {
     is_rally && bound == bind
 }
 
+/// Whether a command line is a viewer reading with a pairing in the folder `pairings`.
+pub fn reads_from(args: &[String], pairings: &Path) -> bool {
+    let is_rally = args
+        .first()
+        .is_some_and(|name| Path::new(name).file_name().is_some_and(|n| n == "rally"));
+    let web = args.iter().any(|a| a == "web");
+    let asks = args.iter().any(|a| a == "--login" || a == "--new-key");
+    let config = args
+        .iter()
+        .position(|a| a == "--config")
+        .and_then(|i| args.get(i + 1));
+    is_rally && web && !asks && config.is_some_and(|c| Path::new(c).parent() == Some(pairings))
+}
+
 /// This user's viewer processes serving at `bind`, found by command line in `/proc`.
 pub fn find_viewers(bind: &str) -> Vec<u32> {
+    find(|args| is_viewer(args, bind))
+}
+
+/// This user's other processes whose command line `wanted` picks.
+pub fn find(wanted: impl Fn(&[String]) -> bool) -> Vec<u32> {
     use std::os::unix::fs::MetadataExt;
     let me = std::fs::metadata("/proc/self").map(|m| m.uid()).ok();
     let Ok(entries) = std::fs::read_dir("/proc") else {
@@ -211,7 +236,7 @@ pub fn find_viewers(bind: &str) -> Vec<u32> {
                 .filter(|a| !a.is_empty())
                 .map(|a| String::from_utf8_lossy(a).into_owned())
                 .collect();
-            is_viewer(&args, bind).then_some(pid)
+            wanted(&args).then_some(pid)
         })
         .collect()
 }
@@ -408,6 +433,21 @@ mod tests {
         assert!(!is_viewer(&args("rally web --login"), bind));
         assert!(!is_viewer(&args("rally show"), bind));
         assert!(!is_viewer(&args("vim web"), bind));
+
+        let ours = Path::new("/h/parts/pairing");
+        assert!(reads_from(
+            &args("/x/rally --config /h/parts/pairing/viewer.json web --bind 127.0.0.1:1"),
+            ours
+        ));
+        for other in [
+            "/x/rally --config /h2/parts/pairing/viewer.json web",
+            "/x/rally --config /h/parts/pairing/client.json digest",
+            "/x/rally --config /h/parts/pairing/client.json web --login",
+            "/x/rally web --home /h",
+            "vim --config /h/parts/pairing/viewer.json web",
+        ] {
+            assert!(!reads_from(&args(other), ours), "{other}");
+        }
         assert!(!is_viewer(&[], bind));
     }
 }

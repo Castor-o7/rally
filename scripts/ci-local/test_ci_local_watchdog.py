@@ -85,21 +85,30 @@ class Rig:
 		with open(self.unit_file, "w") as f:
 			f.write(state + "\n")
 
-	def beat(self, ago=10, due_in=50, queued_for=None, job="check"):
+	def beat(self, ago=10, due_in=50, queued_for=None, job="check", stalled_for=None, running_for=None,
+			limit=2400, old=False):
 		"""A heartbeat written `ago` seconds back, its next poll due `due_in` from now, and a job
-		queued `queued_for` seconds, if given (job None: a head whose jobs aren't listed yet)."""
+		queued `queued_for` seconds, if given (job None: a head whose jobs aren't listed yet). Its line
+		has stood still `stalled_for` seconds, if given, and a job has run `running_for` seconds of its
+		`limit`, if given. `old`: from a runner older than RAL-300."""
 		now = time.time()
 		oldest = None if queued_for is None else {"head": HEAD, "job": job, "ref": "pull/7",
 			"since": int(now - queued_for)}
 		with open(self.heartbeat, "w") as f:
-			json.dump({"at": int(now - ago), "next_poll_at": int(now + due_in), "pid": 1,
+			beat = {"at": int(now - ago), "next_poll_at": int(now + due_in), "pid": 1,
 				"heads": 0 if oldest is None else 1, "queued": 0 if oldest is None else 1,
-				"oldest_queued": oldest}, f)
+				"oldest_queued": oldest}
+			if not old:
+				beat["stalled"] = None if stalled_for is None else {"head": HEAD, "job": job, "ref": "pull/7",
+					"since": int(now - stalled_for), "waiting": 3}
+				beat["running"] = [] if running_for is None else [{"head": HEAD, "job": job, "ref": "pull/7",
+					"since": int(now - running_for), "limit": limit}]
+			json.dump(beat, f)
 
 	def run(self, **env):
 		base = {k: v for k, v in os.environ.items()
 			if k not in ("CI_LOCAL_UNIT", "CI_LOCAL_HEARTBEAT", "WATCHDOG_STATE", "STALE_AFTER",
-				"QUEUE_LIMIT", "SYSTEMCTL", "RALLY", "TELL", "WATCHMAN", "CLOSE_OWN_ALARM")}
+				"STALL_LIMIT", "OVER_LIMIT", "SYSTEMCTL", "RALLY", "TELL", "WATCHMAN", "CLOSE_OWN_ALARM")}
 		base.update({
 			"CI_LOCAL_HEARTBEAT": self.heartbeat,
 			"WATCHDOG_STATE": self.state,
@@ -201,28 +210,43 @@ class WatchdogTests(unittest.TestCase):
 		self.assertIn("no heartbeat it can read", said)
 		self.assertEqual(len(self.adds()), 1)
 
-	def test_a_check_starving_while_its_head_s_short_job_ran_is_stuck(self):
+	def test_a_line_that_stands_still_is_stuck(self):
 		# 12-21: marshal main's one-second dependency-audit ran while its check waited from 10:53 to
-		# past 11:16. The heartbeat names the check (its head's short job isn't queued any more), and
-		# past the 45-minute default that's the item.
-		self.rig.beat(queued_for=50 * 60, job="check")
+		# past 11:16. The heartbeat names the check's line, whatever other lines did.
+		self.rig.beat(queued_for=60 * 60, stalled_for=50 * 60)
 		said = self.go(1)
-		self.assertIn("job check of " + HEAD + " (pull/7) has waited 50 min, not started", said)
+		self.assertIn("nothing in rally's check line has started or ended for 50 min, and none is running; "
+			"3 waiting, first " + HEAD + " (pull/7)", said)
 		[add] = self.adds()
-		self.assertIn("job check of " + HEAD, add[add.index("--note") + 1])
+		self.assertIn("rally's check line", add[add.index("--note") + 1])
 
-	def test_a_job_queued_within_the_limit_is_fine(self):
-		self.rig.beat(queued_for=30 * 60)       # today's full queue was about 25 minutes
+	def test_a_long_line_that_moves_is_not_stuck(self):
+		# 12-30: a check 47 minutes in line, with others passing ahead of it, raised an urgent item.
+		self.rig.beat(queued_for=47 * 60, running_for=3 * 60)
 		self.assertIn("1 job(s) queued", self.go(0))
+		self.rig.beat(queued_for=3 * 3600, stalled_for=60)     # between two jobs
+		self.go(0)
 		self.assertEqual(self.adds(), [])
+		self.assertEqual(self.rig.tells(), [])
 
 	def test_a_head_whose_jobs_are_not_listed_yet_counts_too(self):
-		self.rig.beat(queued_for=50 * 60, job=None)
-		self.assertIn(HEAD + ", its jobs not listed yet, (pull/7) has waited 50 min", self.go(1))
+		self.rig.beat(queued_for=50 * 60, stalled_for=50 * 60, job=None)
+		self.assertIn(HEAD + " (pull/7) was found 50 min ago and its jobs aren't listed yet", self.go(1))
 
-	def test_queue_limit_is_a_setting(self):
-		self.rig.beat(queued_for=50 * 60)
-		self.go(0, QUEUE_LIMIT="3600")
+	def test_a_job_past_its_time_limit_is_stuck(self):
+		self.rig.beat(running_for=45 * 60, limit=40 * 60)      # inside OVER_LIMIT's 10 minutes
+		self.go(0)
+		self.rig.beat(running_for=55 * 60, limit=40 * 60)
+		self.assertIn("job check of " + HEAD + " (pull/7) is still running 15 min past its 40 min limit", self.go(1))
+		self.assertEqual(len(self.adds()), 1)
+
+	def test_the_limits_are_settings(self):
+		self.rig.beat(stalled_for=50 * 60, running_for=55 * 60, limit=40 * 60)
+		self.go(0, STALL_LIMIT="3600", OVER_LIMIT="1800")
+
+	def test_an_older_runner_s_heartbeat_is_said_not_passed(self):
+		self.rig.beat(old=True)
+		self.assertIn("the runner is older than this check", self.go(1))
 
 	def test_it_closes_its_own_item_and_tells_the_watchman_when_it_clears(self):
 		self.rig.set_unit("inactive")

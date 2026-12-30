@@ -107,6 +107,8 @@ struct Service {
     /// Whether a submit may carry its diff against the default branch (RAL-226). Off until the
     /// operator sets `--submit-diffs`.
     submit_diffs: bool,
+    /// Whether the person's answers are taken (RAL-284): off unless the operator sets `--answers`.
+    answers: bool,
     /// The open rally's room on Marshal (RAL-233), once started under `--rally-rooms`.
     rooms: std::sync::OnceLock<Arc<RoomService>>,
     state_dir: StateDir,
@@ -299,6 +301,8 @@ pub struct Rules {
     pub request_keys: bool,
     /// Take a submit's diff against the default branch into its record (RAL-226).
     pub submit_diffs: bool,
+    /// Take the person's answers, from the dashboard's pairing (RAL-284).
+    pub answers: bool,
     /// Keep the open rally's room on Marshal and serve `rally broadcast` (RAL-233).
     pub rally_rooms: bool,
 }
@@ -376,6 +380,7 @@ fn router(
         rally_openers,
         request_keys,
         submit_diffs,
+        answers,
         rally_rooms,
     } = rules;
     let service = Arc::new(Service {
@@ -388,6 +393,7 @@ fn router(
         rally_openers,
         request_keys,
         submit_diffs,
+        answers,
         rooms: std::sync::OnceLock::new(),
         state_dir,
         limit,
@@ -487,6 +493,10 @@ async fn guard(State(service): State<Arc<Service>>, mut request: Request, next: 
     if !matches!(*request.method(), Method::GET | Method::HEAD) {
         if identity.read_only {
             return failure(StatusCode::FORBIDDEN, "this credential is read-only");
+        }
+        // The dashboard's pairing writes records alone, and of those only two (RAL-284).
+        if identity.viewer && request.uri().path() != "/v1/records" {
+            return failure(StatusCode::FORBIDDEN, VIEWER_WRITES);
         }
         if !service.allow(&identity.credential, Bucket::Write) {
             return service.limited(&identity.credential, Bucket::Write, "too many writes");
@@ -853,6 +863,25 @@ async fn write_record(
         );
     }
     let mut body = request.body;
+    // An answer is the person's own word, so no agent's pairing may write one, backfilled or not;
+    // and the dashboard's pairing writes nothing but an answer and a tick (RAL-284).
+    if applied_change(&body) == "answer" {
+        if !identity.viewer {
+            return failure(
+                StatusCode::FORBIDDEN,
+                "only the dashboard records the person's answers",
+            );
+        }
+        if !service.answers {
+            return failure(
+                StatusCode::BAD_REQUEST,
+                "this service doesn't take answers yet: start it with --answers",
+            );
+        }
+    }
+    if identity.viewer && !viewer_may_write(request.kind, &body) {
+        return failure(StatusCode::FORBIDDEN, VIEWER_WRITES);
+    }
     // A submit's diff is kept only once the operator turns it on (RAL-226), so no record holds one
     // before a build that reads it is the one to roll back to. Backfilled entries too.
     let submit = if body["change"] == "backfill" {
@@ -1410,6 +1439,7 @@ async fn whoami(
         "request_keys": service.request_keys,
         // Whether a submit may carry its diff (RAL-226): the CLI sends it only then.
         "submit_diffs": service.submit_diffs,
+        "answers": service.answers, "viewer": identity.viewer,
     }))
     .into_response()
 }
@@ -1576,6 +1606,24 @@ async fn list_standings(
     Query(query): Query<ReadQuery>,
 ) -> Response {
     view(service, identity, query, views::standings).await
+}
+
+/// The refusal of anything else from the dashboard's pairing (RAL-284).
+const VIEWER_WRITES: &str = "the dashboard's pairing only ticks an inbox item off or answers one";
+
+/// Whether the dashboard's pairing may write `body` (RAL-284): an answer, or a tick, which closes
+/// an item in the viewer or a question with the tick's own note.
+fn viewer_may_write(kind: Kind, body: &Value) -> bool {
+    kind == Kind::Declared
+        && match body["change"].as_str() {
+            Some("answer") => true,
+            Some("close_item") => body["via"] == "viewer",
+            Some("unblock") => {
+                body["note"] == crate::inbox::VIEWER_TICK_NOTE
+                    && body["answer"] == json!({"from": "direct"})
+            }
+            _ => false,
+        }
 }
 
 /// The change a record's body applies: a backfill applies the entry inside it (RAL-30), so a

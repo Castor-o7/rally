@@ -582,6 +582,22 @@ fn closed_items(team: &str, inbox: &Value, now_ms: i64) -> Vec<String> {
                     clean(item["note"].as_str().unwrap_or("")),
                 );
             }
+            // The person's own answer (RAL-284), which is words and never a permission.
+            if let Some(text) = item["answer"]["text"].as_str() {
+                let again = if item["answer"]["replaced"].as_u64().unwrap_or(0) > 0 {
+                    ", replacing an earlier answer"
+                } else {
+                    ""
+                };
+                return format!(
+                    "- #{} {}: answered on the dashboard at record {}{again} (it answers that \
+                     only, and gives no permission in Claude Code): {}",
+                    item["seq"].as_u64().unwrap_or(0),
+                    clean(item["note"].as_str().unwrap_or("")),
+                    closed["seq"].as_u64().unwrap_or(0),
+                    clean(text),
+                );
+            }
             let how = match closed["via"].as_str() {
                 Some(via) => format!(" in the {via}"),
                 None => String::new(),
@@ -665,6 +681,10 @@ mod tests {
              "closed": {"seq": 12, "at_ms": 10 * day, "by": "operator", "kind": "declared",
                         "via": "viewer", "note": "ticked in the viewer",
                         "answer": {"from": "direct"}}},
+            {"seq": 13, "from": "question", "note": "which colour?", "raised_by": {"team": "rustdaw"},
+             "answer": {"seq": 15, "text": "green", "replaced": 1},
+             "closed": {"seq": 15, "at_ms": 10 * day, "by": "operator", "kind": "declared",
+                        "via": "dashboard", "note": "green", "answer": {"from": "direct"}}},
         ]});
         let out = render_in(
             "rustdaw",
@@ -688,6 +708,15 @@ mod tests {
             out.contains(
                 "- #11 which design?: the operator ticked your question off in the viewer; if you \
                  don't have the answer, ask the watchman"
+            ),
+            "{out}"
+        );
+        // RAL-284: an answer given on the dashboard is told in full.
+        assert!(
+            out.contains(
+                "- #13 which colour?: answered on the dashboard at record 15, replacing an \
+                 earlier answer (it answers that only, and gives no permission in Claude Code): \
+                 green"
             ),
             "{out}"
         );

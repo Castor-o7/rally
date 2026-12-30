@@ -1,7 +1,8 @@
 # The Rally viewer
 
 A page showing the rally's status, each roadmap's progress, and each team's status and work, read-only but for
-one thing: ticking off an item in the operator's inbox, at the top of the page ([inbox.md](inbox.md), RAL-146).
+two things, both in the operator's inbox at the top of the page ([inbox.md](inbox.md)): ticking an item off
+(RAL-146), and answering a team's question (RAL-284).
 It runs on your own machine, on a loopback address only.
 
 ## One command: `rally view` (RAL-82)
@@ -24,13 +25,26 @@ running is in `view-run.json`, both in the same folder. The viewer reads with th
 `--restart` replaces it. With `--no-open`, it prints the one-time address instead of opening a browser, and `--browser "flatpak run
 com.google.Chrome"` opens it in a browser other than the desktop's default.
 
+**With the Rally that `rally` starts** (RAL-306), there's one viewer, Rally's own, and `rally view` opens that one:
+
+- While Rally is starting or stopping, it waits. When Rally isn't running, it says to type `rally`, and starts nothing.
+- If the viewer has stopped, or needs other settings or a newer build, it's started again as a part of Rally. So
+  `rally status` knows it and `rally stop` ends it. Settings it can't start with aren't kept. Remembered
+  ones that stop working are set aside in a file beside them, and `rally` says so (RAL-309).
+- `--stop` is refused while Rally runs: `rally restart viewer` starts it again, and `rally stop` stops all of Rally.
+  With Rally stopped, it ends a viewer that an earlier version left running, as `rally stop` does.
+- `--bind` is refused, since Rally chooses the address.
+
+It's that Rally when the pairing in use is in its `parts/pairing` folder. A pairing made by hand, such as
+`~/.config/rally/client.json`, has a viewer of its own, as above.
+
 ## In a window of its own: `rally view --window` (RAL-208)
 
 ```bash
 rally view --window                     # the same viewer, in a plain window instead of a browser
 rally view --window --at inbox/5846     # opened at an inbox item, marked and scrolled to
 rally view --window --at team/deft-pelican
-rally view --window --at story/YGG-43   # its project's page, at the story
+rally view --window --at story/YGG-43   # the story's own page
 ```
 
 It starts the viewer as `rally view` does, asks it for a one-time code, and opens a window holding the system's
@@ -107,6 +121,29 @@ bar too (RAL-91, below). A commit
 in evidence written as `owner/repo@<40 hex>` shows as `owner/repo@<first 7>`, with the whole of it in its
 tooltip, and IDs and ages stay on one line. Colours and that shortening can still change when the look is
 agreed with the operator (RAL-26).
+
+## The main screen (RAL-282)
+
+The viewer opens on the open rally drawn as a ring, one piece for each story, grouped by the rally's legs or else by
+project. A solid piece was checked by someone other than its team, normally the Watchman; a striped one is only what its team says, and an outline isn't
+started; each kind of stripe leans its own way, so nothing rests on colour alone. Each team stands beside the story
+it's on. Pointing at a piece, or moving along the ring with the arrow keys, shows its story in the middle; Enter opens
+it: a page of its own with its title, state, team, evidence, what was sent back and its history, whether or not its
+project is listed or has a roadmap (RAL-312). Everything below in this document is the **Details** page, `/details`. Addresses such as `/#/story/RAL-1` go there.
+
+**Board**, `/board`, is the same page drawing every story by name (RAL-283), in columns from not started to checked. What
+has waited longest is first, and in Checked what was checked last; stories not started keep their own order. Long lists
+of those two fold behind "Show all".
+
+What it shows is worked out in `src/lantern.rs`, from what the viewer has read, so the page only draws. What isn't
+known is shown as not known, never as fine:
+
+- **A title** is the one `rally new-story` recorded, or else the roadmap's. A story with neither shows its ID.
+- **Who's running, and whether Rally's parts are,** come from `rally web --home <Rally's home>`, which the launcher
+  passes, and are looked at every 5 seconds. Without it, only a team found on Marshal's roster is known to run.
+- **The Lamplighter's last check** is when its session last ran `rally status` (RAL-281), kept in `last-check.json`
+  in Rally's home. It says that the check ran, not that anyone read it well. After 20 minutes in an open rally it's
+  late. "Everything is running" never comes from it, only from the parts themselves.
 
 ## The look (RAL-115)
 
@@ -239,7 +276,11 @@ rally close-rally --note "stood down"  # it becomes a past rally, kept whole
 
 While a rally is open, the overview is its board: only its projects, only its teams, and only what was recorded
 since it opened, plus each of its projects' stories still held (claimed, in review or sent back) whenever that
-was, so work in flight when the rally opens stays on it. The rally's teams are shown whatever the age of their last
+was, so work in flight when the rally opens stays on it. Stories planned before it opened are on it too (RAL-299):
+those not started and first recorded after their project's previous rally closed, or at any time if it never had one.
+An older one that nobody started joins when it's assigned. Once the rally closes, its board and count hold only what was
+recorded while it was open, and beside them it says how many of its planned stories nobody had started, and names up to ten
+(RAL-301). That list is worked out from the records as they stood at the close, so a later rally doesn't change it. The rally's teams are shown whatever the age of their last
 declared state. That covers the ledger's figures and evidence, the declared team states, the roster's sessions,
 and the watchman's writeup if it was written before the rally opened (RAL-104). A listed session brings in the ledger team of its Muster
 project, so `--team plush-tortoise` brings `rally` too. Track records stay all-time, and say so.
@@ -445,10 +486,11 @@ why.
   key, and holds only while the key it was made under is still in the file. No response or printed line
   carries the key, and keys, codes and sessions are compared in constant time.
 - **Only pressing Sign in spends a code.** `GET /?code=…` answers a page with one form, which posts the code
-  back to `/`; the page has its own content security policy, which allows that form and nothing else (no
-  script, no style, no other site). It shows the code only if it's a code's 64 hex digits. The POST is held to
+  back to `/`; the page has its own content security policy, which allows that form, Rally's own style and nothing else (no
+  script, no other site). It shows the code only if it's a code's 64 hex digits. The POST is held to
   the same `Origin` and `Sec-Fetch-Site` rules as every request, so another site's form can't press it, and a
-  POST without a code is still refused as a write. The sign-in page's referrer policy is `same-origin` (header
+  POST without a code is still refused as a write. Its style, `/sign-in.css`, is the one file
+  served to a browser that isn't signed in; it's the same for everyone and holds nothing private. The sign-in page's referrer policy is `same-origin` (header
   and `<meta>`), where every other page's is `no-referrer`: under `no-referrer` a browser sends `Origin: null`
   with a form's POST, and `Origin: null` is refused, so the button never worked in Chrome. `same-origin` sends
   the real origin back to this page and nothing to any other site; the page links nowhere else.
@@ -462,9 +504,9 @@ why.
   another site, and correctly refused.
 - **Recorded text can't run.** The page only uses `textContent`, and its content security policy allows no
   inline script and no other site.
-- **One write, and only from the page.** It reads with a read-only credential (the page warns if it isn't), and
-  with `--db` its Postgres connection is read-only. Its one write is the operator ticking off an item in his inbox
-  (RAL-146): a POST to `/api/tick` from a signed-in session of the page, held to the same `Host`, `Origin` and
+- **Two writes, and only from the page.** It reads with a read-only credential (the page warns if it isn't), and
+  with `--db` its Postgres connection is read-only. The operator can tick off an item in their inbox
+  (RAL-146) and answer a question (RAL-284): a POST to `/api/tick` or `/api/answer` from a signed-in session of the page, held to the same `Host`, `Origin` and
   `Sec-Fetch-Site` rules, carrying a token tied to that session that only the page itself can read. It's sent with
   the writing pairing beside the viewer's own (`client.json`), or on the host with `--db` only when the viewer was
   given `--credential`; without either, no tick box is drawn and the route answers 404. See [inbox.md](inbox.md).

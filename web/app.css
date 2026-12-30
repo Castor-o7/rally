@@ -508,3 +508,9 @@ tr[data-focus="yes"] {
 tr[data-focus="yes"] > td {
   background: rgba(0, 166, 200, 0.16);
 }
+
+/* A story's own page (RAL-312). Notes keep their line breaks, and a long word can't widen the page. */
+.story-note { margin: 4px 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.story-history p { margin: 2px 0; overflow-wrap: anywhere; }
+/* Its title is a sentence, not a heading of the page's own. */
+#story-page h2 { overflow-wrap: anywhere; font-size: 20px; line-height: 1.35; text-transform: none; letter-spacing: normal; }

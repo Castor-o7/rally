@@ -32,12 +32,18 @@ use axum::routing::get;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::answers::{Answers, Asked};
 use crate::views::UNTRUSTED_TEXT;
 
 const INDEX: &str = include_str!("../web/index.html");
 const APP_JS: &str = include_str!("../web/app.js");
 const APP_CSS: &str = include_str!("../web/app.css");
+/// The main screen (RAL-282). The tables above are its details page.
+const LANTERN: &str = include_str!("../web/lantern.html");
+const LANTERN_JS: &str = include_str!("../web/lantern.js");
+const LANTERN_CSS: &str = include_str!("../web/lantern.css");
 const SIGN_IN: &str = include_str!("../web/sign-in.html");
+const SIGN_IN_CSS: &str = include_str!("../web/sign-in.css");
 
 /// A fingerprint of the page code this viewer serves (RAL-112): the first 16 hex digits of the
 /// SHA-256 of its index page, script and stylesheet. The page is stamped with it and every status
@@ -46,7 +52,7 @@ pub fn page_code() -> &'static str {
     static CODE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
         use sha2::{Digest, Sha256};
         let mut hash = Sha256::new();
-        for part in [INDEX, APP_JS, APP_CSS] {
+        for part in [INDEX, APP_JS, APP_CSS, LANTERN, LANTERN_JS, LANTERN_CSS] {
             hash.update((part.len() as u64).to_le_bytes());
             hash.update(part.as_bytes());
         }
@@ -62,17 +68,26 @@ fn index_page() -> &'static str {
     &PAGE
 }
 
+/// The main screen, stamped the same way.
+fn lantern_page() -> &'static str {
+    static PAGE: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(|| LANTERN.replace("PAGE_CODE", page_code()));
+    &PAGE
+}
+
 /// The projects shown by default.
 pub const DEFAULT_PROJECTS: &str = include_str!("../web/projects.json");
 
 const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; \
                    base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
-/// The sign-in page's policy: the same, except that its one form may post back here.
-const SIGN_IN_CSP: &str =
-    "default-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
+/// The sign-in page's policy: no script at all, and its one form may post back here.
+const SIGN_IN_CSP: &str = "default-src 'none'; style-src 'self'; base-uri 'none'; \
+                           form-action 'self'; frame-ancestors 'none'";
 const LIVE_EVERY: Duration = Duration::from_secs(30);
 /// How often the viewer looks at the ledger's change mark, between full reads (RAL-234).
 const MARK_EVERY: Duration = Duration::from_secs(3);
+/// How often the viewer looks at what the launcher started.
+const LOCAL_EVERY: Duration = Duration::from_secs(5);
 const ROADMAPS_EVERY: Duration = Duration::from_secs(300);
 const COMMAND_LIMIT: Duration = Duration::from_secs(20);
 
@@ -849,8 +864,8 @@ fn opened_rally(open: &Value, roster: &Value) -> Value {
         "projects_changed": open["project_changes"].as_array().cloned().unwrap_or_default(),
         "opened_with": open["opened_with"],
         "rule": "This rally's board: its projects and teams as declared when it opened or since, \
-                 and only what was recorded since it opened. Earlier work is kept in the ledger and \
-                 under past rallies.",
+                 and only what was recorded since it opened, or planned for it since the project's \
+                 previous rally. Earlier work is kept in the ledger and under past rallies.",
     })
 }
 
@@ -916,6 +931,57 @@ pub fn board(rally: &Value, ledger: &Value) -> Value {
         })
         .unwrap_or_default();
     json!({"stories": stories, "teams": teams})
+}
+
+/// The open rally's board: [`board`], and the ready stories planned for it before it opened
+/// (RAL-299), which are those first recorded after their project's previous rally closed, or at any
+/// time if it never had one. An older backlog stays off until it's assigned.
+fn open_board(rally: &Value, ledger: &Value) -> Value {
+    let mut board = board(rally, ledger);
+    let listed: BTreeSet<&str> = board["stories"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    let past = ledger["rallies"]["rallies"].as_array();
+    // The record each project's previous rally closed at: 0 when it never had one.
+    let closed_at: BTreeMap<&str, u64> = rally["prefixes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(|prefix| {
+            let closed = past
+                .into_iter()
+                .flatten()
+                .filter(|rally| {
+                    rally["projects"]
+                        .as_array()
+                        .is_some_and(|list| list.iter().any(|p| p == prefix))
+                })
+                .filter_map(|rally| rally["closed"]["seq"].as_u64())
+                .max();
+            (prefix, closed.unwrap_or(0))
+        })
+        .collect();
+    let stories: Vec<&String> = ledger["stories"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(id, story)| {
+            let prefix = id.split_once('-').map_or("", |(p, _)| p);
+            listed.contains(id.as_str())
+                || story["state"] == "ready"
+                    && closed_at.get(prefix).is_some_and(|closed| {
+                        story["first"].as_u64().is_some_and(|first| first > *closed)
+                    })
+        })
+        .map(|(id, _)| id)
+        .collect();
+    let stories = json!(stories);
+    board["stories"] = stories;
+    board
 }
 
 /// With no rally open, RAL-69's reading of what's in play from Muster's roster.
@@ -1023,6 +1089,12 @@ pub const TICK_PATH: &str = "/api/tick";
 /// The header a tick carries its token in (RAL-146).
 const TICK_HEADER: &str = "x-rally-tick";
 
+/// Where an answer is posted (RAL-284), the viewer's other write.
+pub const ANSWER_PATH: &str = "/api/answer";
+
+/// The most an answer's body may be: its characters, each escaped as JSON can, and the rest.
+const ANSWER_BODY_LIMIT: usize = 32 * 1024;
+
 /// The most a tick's body may be: `{"item": <record number>}`.
 const TICK_BODY_LIMIT: usize = 256;
 
@@ -1031,9 +1103,21 @@ const TICK_BODY_LIMIT: usize = 256;
 pub struct LedgerAccess {
     pub read: LedgerReader,
     pub tick: Option<Ticker>,
+    /// Whether ticking needs this viewer's own pairing to be the dashboard's (RAL-284), as there's
+    /// no other that can write.
+    pub tick_as_viewer: bool,
+    /// The person's answers (RAL-284), when the viewer reads through the service.
+    pub answers: Option<Arc<Answers>>,
     /// Looked at every few seconds, when given, so a change shows within seconds (RAL-234).
     pub mark: Option<MarkReader>,
+    /// Reads one story whole, for its own page (RAL-312).
+    pub story: StoryReader,
 }
+
+/// Where the viewer reads one story with a page of its history: the newest entries, or those before
+/// a record. `None` when the ledger has no such story.
+pub type StoryReader =
+    Arc<dyn Fn(&str, Option<u64>) -> Result<Option<Value>, String> + Send + Sync>;
 
 /// Where the viewer reads the ledger as it stood at a past record, with the corrections made to
 /// it since (RAL-28).
@@ -1048,6 +1132,8 @@ struct Snapshot {
     ledger: Option<Value>,
     roster: Option<Value>,
     backup: Option<Value>,
+    /// What the launcher says is running here (RAL-282), or `None` without `--home`.
+    local: Option<Value>,
     /// Counts the ledger's reads, so the page can ask cheaply whether to fetch the status again
     /// (RAL-234).
     generation: u64,
@@ -2068,10 +2154,14 @@ struct App {
     backup: Option<BackupWatch>,
     /// Reads a past state. Held by one read at a time, since each is a replay (RAL-28).
     past: Mutex<PastReader>,
+    story: StoryReader,
     /// The commands the roster is read with, first that gives one (RAL-116).
     roster_from: Vec<String>,
     /// How an item in the operator's inbox is ticked off, when this viewer can write (RAL-146).
     tick: Option<Ticker>,
+    tick_as_viewer: bool,
+    /// How the person answers an item in it (RAL-284).
+    answers: Option<Arc<Answers>>,
     /// Set after a tick, so the ledger is read again at once rather than at the next poll.
     reread: (Mutex<bool>, std::sync::Condvar),
 }
@@ -2084,6 +2174,8 @@ pub struct LocalReads {
     /// The projects file the viewer was started with, watched for changes (RAL-133), or `None`
     /// for the built-in list.
     pub projects_file: Option<std::path::PathBuf>,
+    /// Rally's home, when the launcher started this viewer: it says which sessions and parts run.
+    pub home: Option<crate::home::Home>,
     /// The commands the roster is read with, the first that gives one (RAL-116).
     pub roster_from: Vec<String>,
 }
@@ -2230,12 +2322,16 @@ pub async fn serve(
     let LedgerAccess {
         read: ledger,
         tick,
+        tick_as_viewer,
+        answers,
         mark,
+        story,
     } = ledger;
     let LocalReads {
         local,
         roster_from,
         projects_file,
+        home,
     } = reads;
     let projects_seen = ProjectsSeen {
         modified: projects_file.as_deref().and_then(modified_at),
@@ -2259,12 +2355,27 @@ pub async fn serve(
         code_ttl: sign_in.code_ttl,
         backup,
         past: Mutex::new(past),
+        story,
         roster_from,
         tick,
+        tick_as_viewer,
+        answers,
         reread: (Mutex::new(false), std::sync::Condvar::new()),
     });
     let refresher = app.clone();
     std::thread::spawn(move || refresh_forever(&refresher, &ledger));
+    if let Some(home) = home {
+        let watcher = app.clone();
+        std::thread::spawn(move || watch_local(&watcher, &home));
+    }
+    if let Some(answers) = app.answers.clone() {
+        std::thread::spawn(move || {
+            loop {
+                std::thread::sleep(crate::answers::TRY_EVERY);
+                answers.send_waiting(now_ms() as i64);
+            }
+        });
+    }
     if let Some(mark) = mark {
         let watcher = app.clone();
         std::thread::spawn(move || watch_mark(&watcher, &mark));
@@ -2273,13 +2384,31 @@ pub async fn serve(
     let router = Router::new()
         .route(
             "/",
+            get(|| async { page("text/html; charset=utf-8", lantern_page()) }),
+        )
+        // The same page: it draws every story by name there (RAL-283).
+        .route(
+            "/board",
+            get(|| async { page("text/html; charset=utf-8", lantern_page()) }),
+        )
+        .route(
+            "/details",
             get(|| async { page("text/html; charset=utf-8", index_page()) }),
+        )
+        .route(
+            "/lantern.js",
+            get(|| async { page("text/javascript", LANTERN_JS) }),
+        )
+        .route(
+            "/lantern.css",
+            get(|| async { page("text/css", LANTERN_CSS) }),
         )
         .route("/app.js", get(|| async { page("text/javascript", APP_JS) }))
         .route("/app.css", get(|| async { page("text/css", APP_CSS) }))
         .route("/api/status", get(status))
         .route("/api/fresh", get(fresh))
         .route("/api/past", get(past_view))
+        .route("/api/story", get(story_view))
         .layer(middleware::from_fn_with_state(app.clone(), guard))
         .with_state(app);
     listener.set_nonblocking(true)?;
@@ -2472,6 +2601,25 @@ fn watch_mark(app: &App, mark: &MarkReader) {
     }
 }
 
+/// Looks at what runs here every [`LOCAL_EVERY`], so that a part that stops shows at once. When it
+/// can't be read, it's unknown.
+fn watch_local(app: &App, home: &crate::home::Home) {
+    loop {
+        let local = crate::launch::status(home).ok().map(|mut status| {
+            status["last_check"] = json!(crate::last_check::read(home));
+            status
+        });
+        {
+            let mut snapshot = app.snapshot.lock().expect("no panics");
+            if snapshot.local != local {
+                snapshot.local = local;
+                snapshot.generation += 1;
+            }
+        }
+        std::thread::sleep(LOCAL_EVERY);
+    }
+}
+
 /// Wakes the refresher to read the ledger now.
 fn ask_reread(app: &App) {
     let (asked, ready) = &app.reread;
@@ -2538,6 +2686,13 @@ pub fn past_board(record: &Value, past: &Value) -> Value {
     rally["closed"] = json!(true);
     rally["closed_seq"] = record["closed"]["seq"].clone();
     rally["closed_at_ms"] = record["closed"]["at_ms"].clone();
+    rally["planned_not_started"] = record["planned_not_started"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(|id| json!({"id": id, "title": past["stories"][id]["title"]}))
+        .collect();
     rally["note"] = record["closed"]["note"].clone();
     rally["closed_by"] = record["closed"]["source"]["declared_name"].clone();
     rally["rule"] = json!(
@@ -2634,22 +2789,71 @@ async fn past_view(
     }
 }
 
+#[derive(serde::Deserialize)]
+struct StoryQuery {
+    id: String,
+    before: Option<u64>,
+}
+
+/// One story as `rally show <ID>` gives it, whether or not its project is listed (RAL-312).
+async fn story_view(
+    State(app): State<Arc<App>>,
+    query: Result<axum::extract::Query<StoryQuery>, axum::extract::rejection::QueryRejection>,
+) -> Response {
+    let query = match query {
+        Ok(axum::extract::Query(query)) if is_story_id(&query.id) => query,
+        _ => {
+            return (
+                StatusCode::BAD_REQUEST,
+                "id is a story's, such as APP-1, and before a record number",
+            )
+                .into_response();
+        }
+    };
+    let read = app.story.clone();
+    let id = query.id.clone();
+    match tokio::task::spawn_blocking(move || read(&query.id, query.before)).await {
+        Ok(Ok(Some(value))) => Json(value).into_response(),
+        Ok(Ok(None)) => {
+            (StatusCode::NOT_FOUND, format!("{id} isn't in the ledger")).into_response()
+        }
+        Ok(Err(reason)) => (StatusCode::BAD_GATEWAY, reason).into_response(),
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "the read failed").into_response(),
+    }
+}
+
+fn is_story_id(id: &str) -> bool {
+    id.len() <= 64
+        && id.split_once('-').is_some_and(|(prefix, number)| {
+            !prefix.is_empty()
+                && !number.is_empty()
+                && prefix.bytes().all(|b| b.is_ascii_alphanumeric())
+                && number.bytes().all(|b| b.is_ascii_digit())
+        })
+}
+
 async fn status(State(app): State<Arc<App>>, headers: axum::http::HeaderMap) -> Response {
     // Projects before the snapshot, the order `check_projects_file` takes them in, so a reload
     // and a request can't wait on each other (the watchman's read of RAL-133).
     let app_projects = app.projects.lock().expect("no panics").clone();
     let snapshot = app.snapshot.lock().expect("no panics");
-    let ledger = snapshot
+    let mut ledger = snapshot
         .ledger
         .clone()
         .unwrap_or_else(|| json!({"available": false, "reason": "still reading it."}));
+    if let Some(answers) = &app.answers
+        && ledger["inbox"].is_object()
+    {
+        answers.decorate(&mut ledger["inbox"], now_ms() as i64);
+    }
+    let tick = tick_status(&app, &headers, &ledger);
     let roster = snapshot
         .roster
         .clone()
         .unwrap_or_else(|| json!({"available": false, "reason": "still reading it."}));
     let mut rally = current_rally(&app_projects, &ledger, &roster);
     if rally["opened"] == json!(true) {
-        rally["board"] = board(&rally, &ledger);
+        rally["board"] = open_board(&rally, &ledger);
     }
     let projects: Vec<Value> = app_projects
         .iter()
@@ -2696,7 +2900,17 @@ async fn status(State(app): State<Arc<App>>, headers: axum::http::HeaderMap) -> 
         .backup
         .clone()
         .unwrap_or_else(|| json!({"watched": false}));
+    let lantern = crate::lantern::lantern(
+        &ledger,
+        &rally,
+        &rally["board"],
+        &projects,
+        &roster,
+        snapshot.local.as_ref().unwrap_or(&Value::Null),
+        now_ms() as i64,
+    );
     Json(json!({
+        "lantern": lantern,
         "untrusted_text": UNTRUSTED_TEXT,
         "page_code": page_code(),
         "ledger": ledger,
@@ -2706,15 +2920,22 @@ async fn status(State(app): State<Arc<App>>, headers: axum::http::HeaderMap) -> 
         "projects_file": projects_file_status(&app),
         "rally": rally,
         "muster_summary": muster_summary,
-        "tick": tick_status(&app, &headers),
+        "tick": tick,
+        "answers": app.answers.as_ref().map_or_else(
+            || json!({"available": false,
+                "reason": "this viewer reads the ledger itself, and answers go through the service"}),
+            |answers| answers.status(),
+        ),
     }))
     .into_response()
 }
 
 /// Whether this viewer can tick inbox items off, and the token a tick from this session carries
 /// (RAL-146). Only this page reads it: the status is served same-origin to a signed-in session.
-fn tick_status(app: &App, headers: &axum::http::HeaderMap) -> Value {
-    match (&app.tick, cookie_key(headers)) {
+fn tick_status(app: &App, headers: &axum::http::HeaderMap, ledger: &Value) -> Value {
+    let tick = app.tick.as_ref();
+    let tick = tick.filter(|_| !app.tick_as_viewer || ledger["viewer"] == true);
+    match (tick, cookie_key(headers)) {
         (Some(_), Some(session)) => json!({"available": true, "token": tick_token(session)}),
         (Some(_), None) => json!({"available": false, "reason": "not signed in"}),
         (None, _) => json!({"available": false,
@@ -2735,16 +2956,7 @@ async fn ticked(app: Arc<App>, request: Request) -> Response {
     if app.tick.is_none() {
         return refused(StatusCode::NOT_FOUND, "this viewer can't tick items off");
     }
-    let token_good = match (
-        cookie_key(request.headers()),
-        request.headers().get(TICK_HEADER),
-    ) {
-        (Some(session), Some(offered)) => offered
-            .to_str()
-            .is_ok_and(|offered| same_key(offered, &tick_token(session))),
-        _ => false,
-    };
-    if !token_good {
+    if !from_this_page(request.headers()) {
         return refused(StatusCode::FORBIDDEN, "that tick isn't from this page");
     }
     let Ok(body) = axum::body::to_bytes(request.into_body(), TICK_BODY_LIMIT).await else {
@@ -2772,6 +2984,47 @@ async fn ticked(app: Arc<App>, request: Request) -> Response {
             StatusCode::INTERNAL_SERVER_ERROR,
             "the tick couldn't be sent",
         ),
+    }
+}
+
+/// Whether a write carries the token of its session of this page (RAL-146).
+fn from_this_page(headers: &axum::http::HeaderMap) -> bool {
+    match (cookie_key(headers), headers.get(TICK_HEADER)) {
+        (Some(session), Some(offered)) => offered
+            .to_str()
+            .is_ok_and(|offered| same_key(offered, &tick_token(session))),
+        _ => false,
+    }
+}
+
+/// The person's answer to an inbox item (RAL-284), under a tick's own protections: a signed-in
+/// session of this page, with its token. Its body is an [`Asked`].
+async fn answered(app: Arc<App>, request: Request) -> Response {
+    let refused = |status: u16, body: Value| {
+        let status = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
+        (status, Json(body)).into_response()
+    };
+    let Some(answers) = app.answers.clone() else {
+        return refused(404, json!({"error": "this viewer can't answer"}));
+    };
+    if !from_this_page(request.headers()) {
+        return refused(403, json!({"error": "that answer isn't from this page"}));
+    }
+    let Ok(body) = axum::body::to_bytes(request.into_body(), ANSWER_BODY_LIMIT).await else {
+        return refused(413, json!({"error": "that answer is too long"}));
+    };
+    let Ok(asked) = serde_json::from_slice::<Asked>(&body) else {
+        return refused(
+            400,
+            json!({"error": "an answer is {\"item\", \"answer\", \"key\", \"replaces\"}"}),
+        );
+    };
+    let done = tokio::task::spawn_blocking(move || answers.answer(&asked, now_ms() as i64)).await;
+    ask_reread(&app);
+    match done {
+        Ok(Ok(answer)) => Json(answer).into_response(),
+        Ok(Err(no)) => refused(no.status, no.body),
+        Err(_) => refused(500, json!({"error": "the answer couldn't be sent"})),
     }
 }
 
@@ -2817,14 +3070,20 @@ async fn guard(State(app): State<Arc<App>>, request: Request, next: Next) -> Res
         mint_code(&app, request.headers())
     } else if *request.method() == Method::POST && request.uri().path() == "/" {
         sign_in_posted(&app, request).await
-    } else if *request.method() == Method::POST && request.uri().path() == TICK_PATH {
-        // The viewer's one write (RAL-146), only from a signed-in session of this page.
+    } else if *request.method() == Method::POST
+        && matches!(request.uri().path(), TICK_PATH | ANSWER_PATH)
+    {
+        // The viewer's two writes (RAL-146, RAL-284), only from a signed-in session of this page.
         if signed_in(&app, request.headers()) {
-            ticked(app.clone(), request).await
+            if request.uri().path() == TICK_PATH {
+                ticked(app.clone(), request).await
+            } else {
+                answered(app.clone(), request).await
+            }
         } else {
             refused(
                 StatusCode::UNAUTHORIZED,
-                "sign in: run `rally web --login` and open the address it prints",
+                "sign in: type `rally view` in a terminal",
             )
         }
     } else if !matches!(*request.method(), Method::GET | Method::HEAD) {
@@ -2833,10 +3092,13 @@ async fn guard(State(app): State<Arc<App>>, request: Request, next: Next) -> Res
         && let Some(offered) = query_code(request.uri().query())
     {
         sign_in_page(offered)
+    } else if request.uri().path() == "/sign-in.css" {
+        // The one file served before signing in, since that page needs it. It's the same for everyone.
+        page("text/css", SIGN_IN_CSS)
     } else if !signed_in(&app, request.headers()) {
         refused(
             StatusCode::UNAUTHORIZED,
-            "sign in: run `rally web --login` and open the address it prints",
+            "sign in: type `rally view` in a terminal",
         )
     } else {
         next.run(request).await
@@ -2963,7 +3225,7 @@ fn sign_in_page(offered: &str) -> Response {
     if !is_key(offered) {
         return (
             StatusCode::UNAUTHORIZED,
-            "that code isn't good: it was used, it expired, or it's wrong; run rally web --login",
+            "that code isn't good: it was used, it expired, or it's wrong; type `rally view` in a terminal for a new one",
         )
             .into_response();
     }
@@ -3010,7 +3272,7 @@ fn sign_in(app: &App, offered: &str) -> Response {
     let (Some(_), Some(key)) = (found, current_key(app)) else {
         return refused(
             StatusCode::UNAUTHORIZED,
-            "that code isn't good: it was used, it expired, or it's wrong; run rally web --login",
+            "that code isn't good: it was used, it expired, or it's wrong; type `rally view` in a terminal for a new one",
         );
     };
     let Ok(session) = new_key() else {
@@ -4221,6 +4483,33 @@ mod tests {
         }, "teams": {"rally": {"seq": 3}}});
         let rally = json!({"since_seq": 105, "prefixes": ["RAL"], "active_teams": ["rally"]});
         assert_eq!(board(&rally, &ledger)["stories"], json!(["RAL-79"]));
+    }
+
+    #[test]
+    fn stories_planned_before_a_rally_opens_are_on_its_board() {
+        let mut ledger = json!({"stories": {
+            "APP-1": {"state": "ready", "first": 1, "last": 1},
+            "APP-2": {"state": "ready", "first": 2, "last": 2},
+            "WEB-1": {"state": "ready", "first": 3, "last": 3},
+        }, "teams": {}, "rallies": {"rallies": [{"projects": ["APP"], "seq": 5, "closed": null}]}});
+        let rally = json!({"since_seq": 5, "prefixes": ["APP"], "active_teams": []});
+        let shown = |rally: &Value, ledger: &Value| open_board(rally, ledger)["stories"].clone();
+        assert_eq!(shown(&rally, &ledger), json!(["APP-1", "APP-2"]));
+        // As it stood, a past rally's board is what it always was.
+        assert_eq!(board(&rally, &ledger)["stories"], json!([]));
+
+        // The next rally: a leftover stays out until it's assigned, even one touched since.
+        ledger["rallies"]["rallies"] = json!([
+            {"projects": ["APP"], "seq": 30, "closed": null},
+            {"projects": ["WEB"], "seq": 24, "closed": {"seq": 28}},
+            {"projects": ["APP"], "seq": 5, "closed": {"seq": 20}}]);
+        ledger["stories"]["APP-2"]["last"] = json!(22);
+        ledger["stories"]["APP-3"] = json!({"state": "ready", "first": 25, "last": 25});
+        ledger["stories"]["APP-4"] = json!({"state": "verified", "first": 26, "last": 27});
+        let next = json!({"since_seq": 30, "prefixes": ["APP"], "active_teams": []});
+        assert_eq!(shown(&next, &ledger), json!(["APP-3"]));
+        ledger["stories"]["APP-1"]["last"] = json!(31);
+        assert_eq!(shown(&next, &ledger), json!(["APP-1", "APP-3"]));
     }
 
     #[test]

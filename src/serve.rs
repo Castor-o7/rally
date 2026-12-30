@@ -109,6 +109,11 @@ pub struct Args {
     /// once a build that reads it is the one a rollback would go to. See docs/service.md.
     #[arg(long, env = "RALLY_SUBMIT_DIFFS")]
     pub submit_diffs: bool,
+    /// Take the person's answers to the inbox's questions from the dashboard's own pairing
+    /// (RAL-284). Off by default, as `--request-keys` is: turn it on only once a build that reads
+    /// them is the one a rollback would go to. See docs/service.md.
+    #[arg(long, env = "RALLY_ANSWERS")]
+    pub answers: bool,
     /// Keep the open rally's room on Marshal, `rally:<seq>`, holding each team's live session,
     /// and serve `rally broadcast` to it (RAL-233). Off by default: it needs a Marshal daemon
     /// that has SetRoomMembers and CloseRoom (MAR-110). See docs/service.md.
@@ -150,6 +155,7 @@ pub fn run(location: Option<Location>, args: Args) -> Result<String, Box<dyn std
         rally_openers,
         request_keys,
         submit_diffs,
+        answers,
         rally_rooms,
         evidence_ci_wait,
         evidence_poll,
@@ -260,6 +266,7 @@ pub fn run(location: Option<Location>, args: Args) -> Result<String, Box<dyn std
             rally_openers: parse_rally_openers(rally_openers.as_deref())?,
             request_keys,
             submit_diffs,
+            answers,
             rally_rooms,
         },
         evidence,
@@ -295,6 +302,7 @@ fn run_service(
     "evidence_checked_with_token": evidence_checked,
     "request_keys": rules.request_keys,
     "submit_diffs": rules.submit_diffs,
+    "answers": rules.answers,
     "rally_rooms": rules.rally_rooms,
     "rally_openers": rules.rally_openers.as_ref().map_or_else(
         || json!("any paired credential: set --rally-openers"),

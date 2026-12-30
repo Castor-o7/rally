@@ -33,7 +33,7 @@ struct Owned {
 }
 
 /// The directory holding `initdb` and `pg_ctl`.
-fn bin_dir() -> PathBuf {
+pub fn bin_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("RALLY_TEST_PG_BIN") {
         return PathBuf::from(dir);
     }

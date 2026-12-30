@@ -725,6 +725,21 @@ fn another_site_cant_press_the_button() {
     assert_eq!(press_sign_in(&viewer, &path, "").0, 303);
 }
 
+/// The sign-in page's style is the one file anyone may read, and it's the same for everyone.
+#[test]
+fn only_the_sign_in_pages_style_is_served_before_signing_in() {
+    let viewer = start();
+    let (status, text) = bare(&viewer, "GET", "/sign-in.css", &viewer.address, "");
+    assert_eq!(status, 200, "{text}");
+    for path in ["/app.css", "/lantern.css", "/lantern.js", "/api/status"] {
+        let (status, text) = bare(&viewer, "GET", path, &viewer.address, "");
+        assert_eq!(status, 401, "{path}");
+        assert!(text.contains("rally view"), "{text}");
+    }
+    let elsewhere = bare(&viewer, "GET", "/sign-in.css", "evil.example", "");
+    assert_eq!(elsewhere.0, 403);
+}
+
 #[test]
 fn a_huge_sign_in_body_is_refused() {
     let viewer = start();
@@ -1612,6 +1627,503 @@ fn a_real_browser_signs_in_through_the_button() {
             .as_str()
             .unwrap_or_default()
             .contains("other sites can't read this page"),
+        "{seen}"
+    );
+}
+
+/// RAL-282: the main screen draws the open rally from the ledger, says what it doesn't know, takes
+/// the keyboard, and runs nothing an agent wrote.
+#[test]
+fn the_main_screen_draws_the_open_rally() {
+    let Some(chrome) = browser() else { return };
+    let viewer = start_after("[]", None, 60, |db, dir| {
+        let run = |args: &[&str]| {
+            let out = on(db, dir)
+                .args(["--credential", "a1", "--as", "team-1"])
+                .args(args)
+                .output()
+                .unwrap();
+            let why = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "{args:?}: {why}");
+        };
+        run(&[
+            "open-rally",
+            "--name",
+            "Launch",
+            "--project",
+            "APP",
+            "--team",
+            "team-1",
+        ]);
+        run(&[
+            "new-story",
+            "APP",
+            "--title",
+            ATTACK,
+            "--roadmap",
+            "/dev/null",
+        ]);
+        run(&[
+            "new-story",
+            "APP",
+            "--title",
+            "Second",
+            "--roadmap",
+            "/dev/null",
+        ]);
+        run(&["claim", "APP-1", "--team", "team-1"]);
+    });
+    let probe = r##"(async () => {
+        const until = Date.now() + 20000;
+        while (!document.querySelector(".seg") && Date.now() < until) await new Promise((r) => setTimeout(r, 50));
+        const middle = () => document.getElementById("middle").innerText;
+        const text = document.body.innerText;
+        const whole = middle();
+        const segments = [...document.querySelectorAll(".seg")];
+        // A page in the background gets no focus events, so this points at the first piece instead.
+        segments[0].dispatchEvent(new MouseEvent("mouseenter"));
+        const first = middle();
+        segments[0].focus();
+        segments[0].dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+        const second = document.activeElement.getAttribute("aria-label");
+        const fills = segments.map((segment) => segment.getAttribute("fill"));
+        const markup = document.querySelectorAll("#sky img, #sky script").length;
+        const asked = performance.getEntriesByType("resource").map((entry) => new URL(entry.name).pathname);
+        const order = asked.filter((path) => path.startsWith("/api/")).slice(0, 2);
+        const goals = document.querySelectorAll(".goal").length;
+        return { text, whole, first, second, fills, markup, order, goals };
+    })()"##;
+    let (ok, seen, stderr) = run_browser_env(
+        &viewer,
+        &chrome,
+        Some(probe),
+        None,
+        None,
+        &[("RALLY_BROWSER_PAGE", "/")],
+    );
+    assert!(ok, "{seen}\n{stderr}");
+    let probe = &seen["probe"];
+    let has = |key: &str, text: &str| {
+        let whole = probe[key].as_str().unwrap_or_default();
+        assert!(whole.contains(text), "{key} has no {text:?}: {seen}");
+    };
+    has("text", "Launch");
+    has("text", "Not known");
+    has("text", "Building");
+    has("whole", "of 2 checked");
+    has("first", ATTACK);
+    has("second", "Second");
+    assert_eq!(probe["fills"], json!(["url(#h-claimed)", "none"]), "{seen}");
+    // A story added while the page loads shows in seconds, not at the next full read.
+    assert_eq!(
+        probe["order"],
+        json!(["/api/fresh", "/api/status"]),
+        "{seen}"
+    );
+    // Its one goal has no name of its own, only the prefix APP.
+    assert_eq!(probe["goals"], 0, "{seen}");
+    assert_eq!(probe["markup"], 0, "{seen}");
+
+    // RAL-283: the Board names the same stories, each in its column, and opens their details.
+    let board = r##"(async () => {
+        const until = Date.now() + 20000;
+        while (!document.querySelector("#columns li") && Date.now() < until) await new Promise((r) => setTimeout(r, 50));
+        return {
+            columns: [...document.querySelectorAll("#columns section")].map((s) =>
+                [s.querySelector("h2").firstChild.textContent, ...[...s.querySelectorAll("a")].map((a) => a.textContent)]),
+            link: document.querySelector("#columns a").getAttribute("href"),
+            here: document.querySelector("nav [aria-current]").textContent,
+            markup: document.querySelectorAll("#sky img, #sky script").length,
+        };
+    })()"##;
+    let (ok, seen, stderr) = run_browser_env(
+        &viewer,
+        &chrome,
+        Some(board),
+        None,
+        None,
+        &[("RALLY_BROWSER_PAGE", "/board")],
+    );
+    assert!(ok, "{seen}\n{stderr}");
+    assert_eq!(
+        seen["probe"],
+        json!({
+            "columns": [["Not started", "Second"], ["Being built", ATTACK], ["Waiting for a check"], ["Checked"]],
+            "link": "/details#/story/APP-2", "here": "Board", "markup": 0,
+        }),
+        "{seen}"
+    );
+}
+
+/// RAL-301: a closed rally says what was planned and never started, by name, on each page, beside a count
+/// that stays as it was. Names are text, whatever they hold.
+#[test]
+fn a_closed_rally_names_what_was_planned_and_never_started() {
+    const ATTACK: &str = "<img src=x onerror=alert(1)>";
+    let titles = || {
+        let more = (2..=12).map(|n| format!("Story {n}"));
+        std::iter::once(ATTACK.to_owned())
+            .chain(more)
+            .collect::<Vec<_>>()
+    };
+    let Some(chrome) = browser() else { return };
+    let viewer = start_after("[]", None, 60, |db, dir| {
+        let write = |args: &[&str]| {
+            let out = on(db, dir)
+                .args(["--credential", "a1", "--as", "author"])
+                .args(args)
+                .output()
+                .unwrap();
+            let why = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "{args:?}: {why}");
+        };
+        for title in titles() {
+            write(&[
+                "new-story",
+                "APP",
+                "--title",
+                &title,
+                "--roadmap",
+                "/dev/null",
+            ]);
+        }
+        write(&["open-rally", "--name", "First", "--project", "APP"]);
+        write(&["close-rally", "--note", "stood down"]);
+    });
+    let look = |page: &str, wait: &str, probe: &str| {
+        let probe = format!(
+            r##"(async () => {{
+                const until = Date.now() + 20000;
+                while (!document.querySelector("{wait}") && Date.now() < until) await new Promise((r) => setTimeout(r, 50));
+                const texts = (what) => [...document.querySelectorAll(what)].map((n) => n.textContent);
+                return {{ shown: {probe}, markup: document.querySelectorAll("img[src=x]").length }};
+            }})()"##
+        );
+        let env = [("RALLY_BROWSER_PAGE", page)];
+        let (ok, seen, stderr) = run_browser_env(&viewer, &chrome, Some(&probe), None, None, &env);
+        assert!(ok, "{seen}\n{stderr}");
+        assert_eq!(seen["probe"]["markup"], 0, "{page}: {seen}");
+        seen["probe"]["shown"].clone()
+    };
+    for page in ["/", "/board"] {
+        assert_eq!(
+            look(
+                page,
+                ".planned",
+                r##"[...texts("#middle .title"), ...texts(".planned p, .planned li")]"##
+            ),
+            json!([
+                "Nothing was started",
+                "12 planned, not started",
+                ATTACK,
+                "Story 2",
+                "Story 3",
+                "and 9 more"
+            ]),
+            "{page}"
+        );
+    }
+    let details = look("/details#/rally/13", ".planned", r##"texts(".planned")"##);
+    assert_eq!(
+        details,
+        json!([format!(
+            "12 planned, not started: APP-1 {ATTACK}; {}; and 2 more",
+            (2..=10)
+                .map(|n| format!("APP-{n} Story {n}"))
+                .collect::<Vec<_>>()
+                .join("; ")
+        )])
+    );
+    // With some work done, the middle keeps its count, and the Board names the first ten.
+    let counted = r##"(() => {
+        const story = { id: "APP-9", title: "Done", state: "verified" };
+        status.lantern = { ...status.lantern, total: 1, checked: 1, goals: [{ name: "APP", stories: [story] }] };
+        draw(true);
+        return texts("#middle p, #board > p, .planned p, .planned li");
+    })()"##;
+    let ring = look("/", ".planned", counted);
+    let ring = ring.as_array().unwrap();
+    assert!(
+        ring.contains(&json!("of 1 checked")) && ring.contains(&json!("12 planned, not started")),
+        "{ring:?}"
+    );
+    assert_eq!(
+        look("/board", ".planned", counted),
+        json!(
+            [
+                "1 of 1 checked".to_owned(),
+                "12 planned, not started".to_owned()
+            ]
+            .into_iter()
+            .chain(titles().into_iter().take(10))
+            .chain(["and 2 more".to_owned()])
+            .collect::<Vec<_>>()
+        )
+    );
+}
+
+/// With no rally yet, it doesn't send anyone to a Watchman's terminal that isn't there.
+#[test]
+fn before_a_rally_the_main_screen_says_where_the_watchman_is() {
+    let Some(chrome) = browser() else { return };
+    let viewer = start();
+    let probe = r##"(async () => {
+        const until = Date.now() + 20000;
+        while (!document.querySelector("#middle .title") && Date.now() < until) await new Promise((r) => setTimeout(r, 50));
+        return [{ running: true }, { running: null, not_started: "starting" }, { running: false }].map((watchman) => {
+            status.lantern = { ...status.lantern, watchman: { waiting: 0, ...watchman } };
+            draw(true);
+            return [...document.querySelectorAll("#middle p")].map((line) => line.textContent);
+        });
+    })()"##;
+    let (ok, seen, stderr) = run_browser_env(
+        &viewer,
+        &chrome,
+        Some(probe),
+        None,
+        None,
+        &[("RALLY_BROWSER_PAGE", "/")],
+    );
+    assert!(ok, "{seen}\n{stderr}");
+    assert_eq!(
+        seen["probe"],
+        json!([
+            [
+                "Watchman",
+                "No rally yet",
+                "Tell the Watchman, in its terminal, what you want built."
+            ],
+            [
+                "Watchman is starting",
+                "No rally yet",
+                "Once it's up, tell it what you want built."
+            ],
+            [
+                "Watchman isn't running",
+                "No rally yet",
+                "Type rally in a terminal to start it. Then tell the Watchman what you want built."
+            ],
+        ]),
+        "{seen}"
+    );
+}
+
+/// After a restart, a team the Watchman hasn't started yet is only waiting; one that died is red (RAL-311).
+#[test]
+fn a_team_not_started_yet_isn_t_drawn_as_one_that_stopped() {
+    let Some(chrome) = browser() else { return };
+    let viewer = start();
+    for (page, item) in [("/", "#teams li"), ("/board", "#columns li")] {
+        let probe = format!(
+            r##"(async () => {{
+            const until = Date.now() + 20000;
+            while (!status?.lantern && Date.now() < until) await new Promise((r) => setTimeout(r, 50));
+            const story = {{ id: "APP-1", title: "One", state: "claimed", team: "team-1", at_ms: 1 }};
+            const look = (team) => {{
+                status.lantern = {{ ...status.lantern, phase: "open", total: 1, checked: 0,
+                    goals: [{{ name: "APP", stories: [story] }}],
+                    teams: [{{ name: "team-1", story: "APP-1", title: "One", state: "claimed", at_ms: 1, ...team }}] }};
+                draw(true);
+                const item = document.querySelector("{item}");
+                return [[...item.querySelectorAll("small")].at(-1).textContent,
+                    item.classList.contains("off") || !!item.querySelector(".wrong")];
+            }};
+            return [look({{ running: null, not_started: "waiting" }}), look({{ running: false }})];
+        }})()"##
+        );
+        let (ok, seen, stderr) = run_browser_env(
+            &viewer,
+            &chrome,
+            Some(&probe),
+            None,
+            None,
+            &[("RALLY_BROWSER_PAGE", page)],
+        );
+        assert!(ok, "{seen}\n{stderr}");
+        assert_eq!(
+            seen["probe"],
+            json!([
+                ["Waiting for the Watchman to start it", false],
+                ["Not running", true]
+            ]),
+            "{page}: {seen}"
+        );
+    }
+}
+
+/// A click on a story opens it, though its project isn't listed and has no roadmap (RAL-312). What
+/// agents wrote stays text.
+#[test]
+fn a_story_opens_on_a_page_of_its_own() {
+    let sha = "0123456789abcdef0123456789abcdef01234567";
+    let viewer = start_after("[]", None, 60, |db, dir| {
+        let write = |credential: &str, name: &str, args: &[&str]| {
+            let out = on(db, dir)
+                .args(["--credential", credential, "--as", name])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        let title = format!("Export {ATTACK}");
+        let evidence = format!("local:app@{sha}");
+        write("a1", "watchman", &["new-story", "APP", "--title", &title]);
+        write("a1", "team-1", &["claim", "APP-1", "--team", "team-1"]);
+        let submit = [
+            "submit",
+            "APP-1",
+            "--team",
+            "team-1",
+            "--evidence",
+            &evidence,
+        ];
+        let untested = ["--untested", "Phones", "--not-checkable"];
+        write("a1", "team-1", &[&submit[..], &untested].concat());
+        let note = format!("Empty when there are no notes {ATTACK}");
+        write("b2", "watchman", &["send-back", "APP-1", "--note", &note]);
+        write(
+            "a1",
+            "team-1",
+            &[
+                "block",
+                "--team",
+                "team-1",
+                "--story",
+                "APP-1",
+                "--on-team",
+                "operator",
+                "--note",
+                "Which format?",
+            ],
+        );
+    });
+    let (code, text) = get(&viewer, "/api/story?id=APP-1");
+    assert_eq!(code, 200, "{text}");
+    assert_eq!(get(&viewer, "/api/story?id=APP-2").0, 404);
+    for bad in ["", "?id=APP", "?id=../APP-1", "?id=APP-1&before=x"] {
+        assert_eq!(get(&viewer, &format!("/api/story{bad}")).0, 400, "{bad}");
+    }
+    assert_eq!(
+        bare(&viewer, "GET", "/api/story?id=APP-1", &viewer.address, "").0,
+        401
+    );
+
+    let Some(chrome) = browser() else { return };
+    let probe = r##"(async () => {
+        const wait = async (ready) => {
+            const until = Date.now() + 20000;
+            while (!ready() && Date.now() < until) await new Promise((r) => setTimeout(r, 50));
+        };
+        const page = document.getElementById("story-page");
+        await wait(() => page.querySelector(".story-history li"));
+        const texts = (chosen) => [...page.querySelectorAll(chosen)].map((node) => node.textContent);
+        const seen = {
+            title: texts("h2"), panels: texts("h3"), did: texts(".story-history b"),
+            words: page.textContent, note: document.getElementById("focus-note").hidden,
+            alone: document.getElementById("overview").hidden && document.getElementById("project-page").hidden,
+            markup: page.querySelectorAll("img, script").length,
+        };
+        location.hash = "#/story/APP-2";
+        await wait(() => page.querySelector(".warning"));
+        return { ...seen, missing: texts(".warning") };
+    })()"##;
+    let (ok, seen, stderr) = run_browser_env(
+        &viewer,
+        &chrome,
+        Some(probe),
+        None,
+        None,
+        &[("RALLY_BROWSER_PAGE", "/details#/story/APP-1")],
+    );
+    assert!(ok, "{seen}\n{stderr}");
+    let seen = &seen["probe"];
+    assert_eq!(seen["title"], json!([format!("Export {ATTACK}")]), "{seen}");
+    assert_eq!(
+        seen["panels"],
+        json!([
+            "What was sent back",
+            "What it waits on",
+            "The work",
+            "History"
+        ])
+    );
+    assert_eq!(
+        seen["did"],
+        json!(["Sent back", "Handed in", "Taken", "Planned"]),
+        "{seen}"
+    );
+    let words = seen["words"].as_str().unwrap();
+    for part in [
+        "Sent back to be fixed",
+        "Empty when there are no notes",
+        "Waiting for you: Which format?",
+        "Phones",
+        sha,
+    ] {
+        assert!(words.contains(part), "{part}: {words}");
+    }
+    assert_eq!(
+        (&seen["note"], &seen["alone"], &seen["markup"]),
+        (&json!(true), &json!(true), &json!(0))
+    );
+    let missing = seen["missing"].to_string();
+    assert!(missing.contains("APP-2 isn't in the ledger"), "{missing}");
+}
+
+/// "Everything is running" is said only when it is, and Rally can be reached (RAL-312).
+#[test]
+fn everything_is_running_is_said_only_when_it_is() {
+    let Some(chrome) = browser() else { return };
+    let viewer = start();
+    let probe = r##"(async () => {
+        const until = Date.now() + 20000;
+        while (!status?.lantern && Date.now() < until) await new Promise((r) => setTimeout(r, 50));
+        const team = (name, more) => ({ name, story: null, state: null, running: true, ...more });
+        const look = (teams, more) => {
+            status.lantern = { ...status.lantern, phase: "open", read_at_ms: Date.now(), parts: { ok: true, stopped: [] },
+                lamplighter: { running: true, check: "fresh", at_ms: Date.now() }, watchman: { waiting: 0, running: true }, teams, ...more };
+            draw(true);
+            return document.querySelector("#lamplighter span").textContent;
+        };
+        const down = { running: false };
+        const seen = [look([team("team-1")]), look([team("team-1"), team("team-2", down)]),
+            look([team("team-1", down), team("team-2", down)]),
+            look([team("team-1", { running: null, not_started: "waiting" })]),
+            look([team("team-1")], { watchman: { waiting: 0, running: false } }),
+            look([team("team-1", down)], { phase: "closed", closed_at_ms: 1 })];
+        problem = true;
+        tick();
+        seen.push(document.querySelector("#lamplighter div").textContent);
+        problem = false;
+        tick();
+        seen.push(document.querySelector("#lamplighter span").textContent);
+        return seen;
+    })()"##;
+    let (ok, seen, stderr) = run_browser_env(
+        &viewer,
+        &chrome,
+        Some(probe),
+        None,
+        None,
+        &[("RALLY_BROWSER_PAGE", "/")],
+    );
+    assert!(ok, "{seen}\n{stderr}");
+    assert_eq!(
+        seen["probe"],
+        json!([
+            "Everything is running",
+            "team-2 isn't running",
+            "2 teams aren't running",
+            "Teams not started yet",
+            "Watchman isn't running",
+            "Everything is running",
+            "Not known nowIf Rally is stopped, type rally in a terminal",
+            "Everything is running"
+        ]),
         "{seen}"
     );
 }
@@ -3362,17 +3874,26 @@ fn start_ticking() -> Viewer {
 }
 
 /// The status, once the viewer has read the inbox and it shows `open` items.
+///
+/// Only for a change that moves that count. For any other, name what changed, with [`status_when`].
 fn inbox_status(viewer: &Viewer, open: u64) -> Value {
+    status_when(viewer, &format!("{open} open"), |status| {
+        status["ledger"]["inbox"]["open"] == open
+    })
+}
+
+/// The status, once the viewer has read what makes `shows` true. `what` names it if it never does.
+fn status_when(viewer: &Viewer, what: &str, shows: impl Fn(&Value) -> bool) -> Value {
     let mut status = Value::Null;
     for _ in 0..200 {
         let (_, text) = get(viewer, "/api/status");
         status = serde_json::from_str(body_of(&text)).unwrap_or(Value::Null);
-        if status["ledger"]["inbox"]["open"] == open {
+        if shows(&status) {
             return status;
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
-    panic!("the inbox never showed {open} open: {status}");
+    panic!("the status never showed {what}: {status}");
 }
 
 /// A tick as the page sends it, with these extra headers.
@@ -4097,4 +4618,225 @@ fn a_route_marks_the_item_it_names_or_says_it_isnt_there() {
     );
     assert_eq!(p["home"]["marked"], json!([]), "{seen}");
     assert_eq!(p["home"]["note"], Value::Null, "{seen}");
+}
+
+/// A child killed when it goes out of scope.
+struct Stopped(std::process::Child);
+
+impl Drop for Stopped {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Starts `command` and gives what its first line says.
+fn started(command: &mut Command) -> (std::process::Child, Value) {
+    let mut child = command.stdout(Stdio::piped()).spawn().unwrap();
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    (child, serde_json::from_str(&line).unwrap())
+}
+
+/// RAL-284, through a real service: a viewer with the dashboard's own pairing (`add-machine
+/// --viewer`) and nothing beside it ticks and answers, an answer comes only from its page, and one
+/// Marshal can't take is kept, shown as waiting, and found by the team at `rally next`.
+#[test]
+fn the_page_answers_a_question_through_the_dashboards_own_pairing() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = scratch_pg::shared().database();
+    let state = dir.path().join("state");
+    let (service, said) = started(
+        on(&db, dir.path())
+            .args([
+                "serve",
+                "--bind",
+                "127.0.0.1:0",
+                "--min-free-bytes",
+                "0",
+                "--answers",
+            ])
+            .args([
+                "--burst",
+                "1000",
+                "--write-burst",
+                "1000",
+                "--heavy-burst",
+                "1000",
+            ])
+            .arg("--state-dir")
+            .arg(&state),
+    );
+    let _service = Stopped(service);
+    let at = said["listening"].as_str().unwrap().to_owned();
+    for _ in 0..600 {
+        if TcpStream::connect(&at).is_ok() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let pair = |name: &str, flags: &[&str]| {
+        let code = dir.path().join(format!("{name}.pair"));
+        let out = rally()
+            .args(["add-machine", name, "--address", &at])
+            .args(flags)
+            .arg("--state-dir")
+            .arg(&state)
+            .arg("--out")
+            .arg(&code)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let pairing = rally::access::Pairing::parse(&std::fs::read_to_string(&code).unwrap());
+        let config = dir.path().join(format!("{name}.json"));
+        std::fs::write(&config, serde_json::to_string(&pairing.unwrap()).unwrap()).unwrap();
+        config
+    };
+    let team = pair("a1", &[]);
+    let dashboard = pair("dashboard", &["--viewer"]);
+    let elsewhere = tempfile::tempdir().unwrap();
+    let as_team = |args: &[&str]| -> Value {
+        let out = rally()
+            .env("RALLY_CONFIG", &team)
+            .env("RALLY_NAME", "calm-otter")
+            .current_dir(elsewhere.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    as_team(&[
+        "block",
+        "--team",
+        "ral",
+        "--on-team",
+        "operator",
+        "--note",
+        "which colour?",
+    ]);
+    as_team(&[
+        "inbox",
+        "add",
+        "--team",
+        "ral",
+        "--action",
+        "--note",
+        "restart it",
+    ]);
+
+    let projects = dir.path().join("projects.json");
+    std::fs::write(&projects, "[]").unwrap();
+    let key_file = dir.path().join("web-key");
+    let (child, said) = started(
+        rally()
+            .env("RALLY_CONFIG", &dashboard)
+            .args(["web", "--bind", "127.0.0.1:0", "--projects"])
+            .arg(&projects)
+            .arg("--key-file")
+            .arg(&key_file),
+    );
+    let mut viewer = Viewer {
+        child,
+        address: said["listening"].as_str().unwrap().to_owned(),
+        key: std::fs::read_to_string(&key_file).unwrap(),
+        key_file,
+        session: String::new(),
+        _db: db,
+        _dir: dir,
+    };
+    viewer.session = sign_in(&viewer);
+
+    let status = inbox_status(&viewer, 2);
+    assert_eq!(status["answers"]["available"], true, "{status}");
+    assert_eq!(status["tick"]["available"], true, "{status}");
+    assert_eq!(status["ledger"]["inbox"]["items"][0]["answerable"], true);
+    let token = format!(
+        "x-rally-tick: {}\r\n",
+        status["tick"]["token"].as_str().unwrap()
+    );
+    let post = |origin: &str, extra: &str, body: &Value| {
+        let body = body.to_string();
+        let headers = format!(
+            "Cookie: rally_view={}\r\nOrigin: {origin}\r\nContent-Length: {}\r\n{extra}",
+            viewer.session,
+            body.len()
+        );
+        let (code, text) = bare_with_body(
+            &viewer,
+            "POST",
+            "/api/answer",
+            &viewer.address,
+            &headers,
+            &body,
+        );
+        let said = serde_json::from_str(body_of(&text)).unwrap_or(Value::Null);
+        (code, said)
+    };
+    let here = format!("http://{}", viewer.address);
+    let blue = json!({"item": 1, "answer": "blue", "key": "0123456789abcdef"});
+    assert_eq!(post(&here, "", &blue).0, 403, "without the page's token");
+    assert_eq!(post("http://evil.example", &token, &blue).0, 403);
+
+    let (code, said) = post(&here, &token, &blue);
+    assert_eq!(
+        (code, &said["delivery"]),
+        (200, &json!("waiting")),
+        "{said}"
+    );
+    assert_eq!(said["recorded"], 3, "{said}");
+    assert_eq!(post(&here, &token, &blue).1["repeat"], true);
+    let (code, said) = post(&here, &token, &json!({"item": 1, "answer": "red"}));
+    assert_eq!(
+        (code, &said["answer"]["text"]),
+        (409, &json!("blue")),
+        "{said}"
+    );
+    let red = json!({"item": 1, "answer": "red", "replaces": 3});
+    assert_eq!(post(&here, &token, &red).1["recorded"], 4);
+
+    // The first answer already left one open, so the count can't say that the second has been read.
+    let answered = |status: &Value| {
+        let items = status["ledger"]["inbox"]["items"].as_array()?;
+        items.iter().find(|row| row["seq"] == 1).cloned()
+    };
+    let status = status_when(&viewer, "the changed answer", |status| {
+        answered(status).is_some_and(|row| row["answer"]["text"] == "red")
+    });
+    assert_eq!(status["ledger"]["inbox"]["open"], 1, "{status}");
+    let row = answered(&status).unwrap();
+    assert_eq!(row["answer"]["replaced"], 1, "{row}");
+    assert_eq!(row["answer"]["delivery"], "waiting", "{row}");
+    let next = as_team(&["next", "--team", "ral"]);
+    let told = &next["answers"]["from_the_dashboard"][0];
+    assert_eq!(
+        (&told["asked"], &told["answer"]),
+        (&json!("which colour?"), &json!("red")),
+        "{next}"
+    );
+
+    // Its tick goes through the same pairing.
+    let (code, text) = post_tick(&viewer, 2, &token);
+    assert_eq!(code, 200, "{text}");
+    let all = as_team(&["inbox", "--all"]);
+    let ticked = all["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["seq"] == 2);
+    assert_eq!(
+        ticked.unwrap()["closed"]["credential"],
+        "dashboard",
+        "{all}"
+    );
 }

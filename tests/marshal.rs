@@ -856,3 +856,45 @@ fn rally_reads_and_digests_through_a_tls_daemon_and_names_a_bad_pin_s_file() {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+/// RAL-284, against a real daemon: an answer reaches the live session that asked, or the one
+/// recorded as succeeding it, and one for a name that isn't there is said to be nowhere, so it's
+/// tried again. Run it in a netns, as the TLS test's header says, since a hook binds a port.
+#[test]
+#[ignore = "needs Marshal's marshal-daemon"]
+fn an_answer_reaches_the_session_that_asked_through_a_real_daemon() {
+    let (_daemon, address, hooks) = daemon_with_hooks();
+    let sid = "e2e00284-0000-4000-8000-00000000a284";
+    let cwd = tempfile::tempdir().expect("a session dir");
+    let status = hook(
+        hooks,
+        "/hook/session-start",
+        &json!({"session_id": sid, "cwd": cwd.path().to_string_lossy(),
+                "hook_event_name": "SessionStart"}),
+    );
+    assert!(status.contains(" 200"), "session-start: {status}");
+    let roster = rally::marshal::roster_at(&address, Duration::from_secs(10)).expect("a roster");
+    let rows = sessions(&roster);
+    let row = rows.iter().find(|row| row["session_id"] == sid);
+    let name = row.expect("the session")["nickname"]
+        .as_str()
+        .expect("a name")
+        .to_owned();
+
+    let send = |names: &[&str], open: &Value| {
+        let names: Vec<String> = names.iter().map(|name| (*name).to_owned()).collect();
+        let asker = rally::answers::Asker { names, at_ms: 0 };
+        rally::answers::through_marshal(&address, None, &asker, open, "The answer: blue")
+    };
+    let reached = |sent: rally::marshal::Sent| match sent {
+        rally::marshal::Sent::Delivered { to_session_id, .. } => to_session_id,
+        other => panic!("not delivered: {other:?}"),
+    };
+    assert_eq!(reached(send(&["not-there", &name], &Value::Null)), sid);
+    let open = json!({"sessions": [{"seq": 9, "session": name, "succeeds": "old-otter"}]});
+    assert_eq!(reached(send(&["old-otter"], &open)), sid);
+    assert!(matches!(
+        send(&["not-there"], &Value::Null),
+        rally::marshal::Sent::NotHere(_)
+    ));
+}

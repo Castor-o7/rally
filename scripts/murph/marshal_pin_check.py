@@ -20,8 +20,10 @@ Problems (they raise one urgent inbox item):
 
 Behind (in the status file from the start; one separate, not urgent, inbox item once the
 deploy is older than BEHIND_ALARM_AFTER):
-  - a marshal-shim process on this host whose executable isn't the recorded shim (an MCP shim
-    or waiter started before the deploy);
+  - a marshal-shim process on this host, started from the installed shim's path, whose executable
+    isn't the recorded shim (an MCP shim or waiter started before the deploy). One started from
+    another path is somebody else's, such as the Marshal a Rally brings along, and is only noted
+    (RAL-308). If it does join this Marshal, the roster below shows it;
   - a connected session on the roster, any machine, whose shim declares another commit, or
     none ("unknown": a shim from before MAR-119).
 
@@ -127,7 +129,8 @@ def exe_name(proc, pid):
 
 
 def running_shims(proc, uid):
-	"""(pid, sha256, command line) of this account's marshal-shim processes."""
+	"""(pid, sha256, path) of this account's marshal-shim processes. The path is where each was started
+	from, also when a deploy has replaced the file since (/proc says " (deleted)" then)."""
 	out = []
 	for entry in os.listdir(proc):
 		if not entry.isdigit():
@@ -141,11 +144,10 @@ def running_shims(proc, uid):
 			continue
 		try:
 			sha = sha256_of(os.path.join(proc, entry, "exe"))
-			with open(os.path.join(proc, entry, "cmdline"), "rb") as f:
-				cmd = f.read().replace(b"\0", b" ").decode(errors="replace").strip()
+			path = os.readlink(os.path.join(proc, entry, "exe")).removesuffix(" (deleted)")
 		except OSError:
 			continue   # gone meanwhile
-		out.append((int(entry), sha, cmd))
+		out.append((int(entry), sha, path))
 	return sorted(out)
 
 
@@ -232,10 +234,15 @@ def check(state):
 				% (shim, short(installed), short(rec["shim"])))
 	except OSError as e:
 		problems.append("no installed shim at %s (%s)" % (shim, e.strerror))
-	old = [(p, c) for p, sha, c in running_shims(proc, os.getuid()) if sha != rec["shim"]]
+	others = [(p, path) for p, sha, path in running_shims(proc, os.getuid()) if sha != rec["shim"]]
+	own = {shim, os.path.realpath(shim)}
+	old = [p for p, path in others if path in own]
+	elsewhere = ["%d from %s" % (p, path) for p, path in others if path not in own]
 	if old:
 		behind.append("%d marshal-shim process%s here not the deployed one (pid %s)"
-			% (len(old), "" if len(old) == 1 else "es", ", ".join(str(p) for p, _ in old)))
+			% (len(old), "" if len(old) == 1 else "es", ", ".join(str(p) for p in old)))
+	if elsewhere:
+		notes.append("not this Marshal's, so not judged: marshal-shim %s" % ", ".join(elsewhere))
 	behind += roster_behind(rec, notes)
 	return problems, behind, notes, rec
 

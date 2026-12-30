@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::process::{Command, Output};
 
 use rally::scratch_pg::{self, Database};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
 const OTHER_COMMIT: &str = "fedcba9876543210fedcba9876543210fedcba98";
@@ -1582,6 +1582,103 @@ fn rally_view_never_touches_the_pairings_beside_it() {
     assert!(saved.contains("127.0.0.1:7398") && saved.contains("/p.json"));
 }
 
+/// Ends the viewer at an address however the test ends.
+struct NoViewer(String);
+impl Drop for NoViewer {
+    fn drop(&mut self) {
+        for pid in rally::view::find_viewers(&self.0) {
+            let _ = rally::view::stop(pid);
+        }
+    }
+}
+
+/// A machine with a pairing of its own (RAL-82) keeps a viewer of its own, even with a Rally that `rally`
+/// started, and stopped, in the same home (RAL-306).
+#[test]
+fn a_pairing_made_by_hand_keeps_its_own_viewer() {
+    let home = tempfile::tempdir().unwrap();
+    let ours = home.path().join(".config/rally");
+    std::fs::create_dir_all(&ours).unwrap();
+    std::fs::create_dir_all(home.path().join(".rally/parts/pairing")).unwrap();
+    std::fs::write(home.path().join(".rally/parts/parts.json"), "{}").unwrap();
+    let pairing = format!(
+        r#"{{"address":"127.0.0.1:1","fingerprint":"{}","token":"t"}}"#,
+        "0".repeat(64)
+    );
+    std::fs::write(ours.join("client.json"), pairing).unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let bind = port.local_addr().unwrap().to_string();
+    drop(port);
+    let _end = NoViewer(bind.clone());
+    let view = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_rally"))
+            .arg("view")
+            .args(args)
+            .env("HOME", home.path())
+            .env_remove("RALLY_HOME")
+            .env_remove("RALLY_CONFIG")
+            .env_remove("RALLY_AGENT")
+            .env_remove("RALLY_DB")
+            .output()
+            .unwrap();
+        let text = [out.stdout, out.stderr].concat();
+        let text = String::from_utf8_lossy(&text).into_owned();
+        assert!(out.status.success(), "{args:?}: {text}");
+        text
+    };
+    let pid = || {
+        let run = std::fs::read(ours.join("view-run.json")).unwrap();
+        serde_json::from_slice::<serde_json::Value>(&run).unwrap()["pid"].clone()
+    };
+    let started = view(&["--no-open", "--bind", &bind]);
+    assert!(started.contains("started the viewer") && started.contains(&bind));
+    let first = pid();
+    let same = view(&["--no-open"]);
+    assert!(
+        same.contains(&bind) && !same.contains("started the viewer"),
+        "{same}"
+    );
+    assert_eq!(pid(), first);
+    assert!(view(&["--no-open", "--restart"]).contains("started the viewer"));
+    assert_ne!(pid(), first);
+    assert!(view(&["--stop"]).contains("stopped the viewer"));
+    assert!(!rally::view::answering(&bind));
+    assert!(view(&["--stop"]).contains("no viewer was running"));
+    assert!(!home.path().join(".rally/sessions").exists());
+}
+
+/// RAL-306: before Rally was ever set up there's nothing to view, and nothing is started or made.
+#[test]
+fn view_before_any_rally_says_to_type_rally() {
+    let home = tempfile::tempdir().unwrap();
+    let ours = home.path().join(".config/rally");
+    std::fs::create_dir_all(&ours).unwrap();
+    // Somewhere nothing answers: this machine may have a viewer at the usual address.
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let bind = port.local_addr().unwrap().to_string();
+    drop(port);
+    let _end = NoViewer(bind.clone());
+    let settings = format!(r#"{{"bind":"{bind}"}}"#);
+    std::fs::write(ours.join("view-settings.json"), settings).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_rally"))
+        .args(["view", "--no-open"])
+        .env("HOME", home.path())
+        .env_remove("RALLY_HOME")
+        .env_remove("RALLY_CONFIG")
+        .env_remove("RALLY_AGENT")
+        .env_remove("RALLY_DB")
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(
+        !out.status.success() && said.contains("Type `rally`"),
+        "{said}"
+    );
+    assert!(!rally::view::answering(&bind));
+    let made = |folder: &std::path::Path| std::fs::read_dir(folder).unwrap().count();
+    assert_eq!((made(home.path()), made(&ours)), (1, 1));
+}
+
 /// RAL-79, modelled on DSM-37: parts are submitted and read as they land, the gate passes what a
 /// verified part's read covers, and the close waits for every part.
 #[test]
@@ -2657,4 +2754,238 @@ fn a_reader_that_has_gone_is_not_a_fault() {
         let error = String::from_utf8_lossy(&out.stderr);
         assert!(error.contains("can't write the output"), "{error}");
     }
+}
+
+/// RAL-287: a verified story whose change moved is read again or returned with the commands a
+/// reader already knows, by nobody the ledger wouldn't already let, and never once it's merged.
+#[test]
+fn a_verified_story_is_read_again_or_returned_until_its_merged() {
+    let db = Ledger::new();
+    let (a, b, c) = ("a".repeat(40), "b".repeat(40), "c".repeat(40));
+    let evidence = |commit: &str| format!("me/app@{commit}");
+    ok(&db, "t", &["ready", "APP-1"]);
+    ok(&db, "t", &["claim", "APP-1", "--team", "t"]);
+    ok(
+        &db,
+        "t",
+        &[
+            "submit",
+            "APP-1",
+            "--team",
+            "t",
+            "--evidence",
+            &evidence(&a),
+        ],
+    );
+    ok(
+        &db,
+        "w",
+        &["verify", "APP-1", "--commit", &a, "--note", "read"],
+    );
+
+    // Another reader can't add to w's verification, nor can the team touch either.
+    for name in ["x", "t"] {
+        let args = ["verify", "APP-1", "--commit", &b, "--note", "read"];
+        let why = refused(&db, name, &args);
+        assert!(why.contains("verifier"), "{name}: {why}");
+    }
+    let own = refused(&db, "t", &["send-back", "APP-1", "--note", "no"]);
+    assert!(own.contains("APP-1"), "{own}");
+    assert_eq!(
+        ok(&db, "x", &["show", "APP-1", "--brief"])["state"],
+        "verified"
+    );
+
+    let added = ok(
+        &db,
+        "w",
+        &["verify", "APP-1", "--commit", &b, "--note", "moved"],
+    );
+    assert!(
+        added["did"].as_str().unwrap().contains("stays verified"),
+        "{added}"
+    );
+    let shown = ok(&db, "x", &["show", "APP-1"]);
+    assert_eq!(shown["detail"]["also_read"], json!([b]), "{shown}");
+    let twice = refused(
+        &db,
+        "w",
+        &["verify", "APP-1", "--commit", &b, "--note", "moved"],
+    );
+    assert!(twice.contains("already covers"), "{twice}");
+
+    // Any reader but its authors can return it, as with a story in review.
+    let args = [
+        "send-back",
+        "APP-1",
+        "--commit",
+        &c,
+        "--note",
+        "no longer fits",
+    ];
+    let returned = ok(&db, "x", &args);
+    assert!(
+        returned["did"].as_str().unwrap().contains("sent back"),
+        "{returned}"
+    );
+    let shown = ok(&db, "x", &["show", "APP-1"]);
+    assert_eq!(shown["detail"]["state"], "sent_back", "{shown}");
+    assert!(shown["detail"]["verified_commit"].is_null(), "{shown}");
+    let last = shown["detail"]["history"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap();
+    assert_eq!(
+        last["change"]["note"],
+        format!("no longer fits (read at {c})")
+    );
+
+    ok(&db, "t", &["claim", "APP-1", "--team", "t"]);
+    ok(
+        &db,
+        "t",
+        &[
+            "submit",
+            "APP-1",
+            "--team",
+            "t",
+            "--evidence",
+            &evidence(&c),
+        ],
+    );
+    ok(
+        &db,
+        "w",
+        &["verify", "APP-1", "--commit", &c, "--note", "read"],
+    );
+    ok(
+        &db,
+        "t",
+        &["merge", "APP-1", "--commit", &c, "--unconfirmed"],
+    );
+    for args in [
+        ["send-back", "APP-1", "--commit", &a, "--note", "no"],
+        ["verify", "APP-1", "--commit", &a, "--note", "no"],
+    ] {
+        let why = refused(&db, "w", &args);
+        assert!(why.contains("already merged"), "{why}");
+        assert!(why.contains("file a new story"), "{why}");
+    }
+}
+
+/// RAL-287, for a story in parts: a second read names its part, one part can't be returned alone,
+/// and returning the story says it's the whole of it.
+#[test]
+fn a_verified_story_in_parts_says_which_part_is_meant() {
+    let db = Ledger::new();
+    let commit = |c: &str| c.repeat(40);
+    let evidence = |c: &str| format!("me/app@{}", c.repeat(40));
+    ok(&db, "t", &["ready", "APP-2"]);
+    ok(&db, "t", &["claim", "APP-2", "--team", "t"]);
+    for (part, c) in [("1", "a"), ("2", "b")] {
+        let (evidence, commit) = (evidence(c), commit(c));
+        let submit = [
+            "submit",
+            "APP-2",
+            "--team",
+            "t",
+            "--evidence",
+            &evidence,
+            "--part",
+            part,
+        ];
+        ok(&db, "t", &submit);
+        let read = [
+            "verify", "APP-2", "--commit", &commit, "--note", "r", "--part", part,
+        ];
+        ok(&db, "w", &read);
+    }
+    let moved = commit("d");
+    let again = |part: &'static str| {
+        [
+            "verify", "APP-2", "--commit", &moved, "--note", "r", "--part", part,
+        ]
+    };
+    let other = refused(&db, "x", &again("2"));
+    assert!(other.contains("only the verifier"), "{other}");
+    let added = ok(&db, "w", &again("2"));
+    assert!(
+        added["did"]
+            .as_str()
+            .unwrap()
+            .starts_with("APP-2 part 2 stays"),
+        "{added}"
+    );
+    let shown = ok(&db, "x", &["show", "APP-2"]);
+    assert_eq!(
+        shown["detail"]["part_list"]["2"]["also_read"],
+        json!([moved]),
+        "{shown}"
+    );
+    assert!(
+        shown["detail"]["part_list"]["1"]["also_read"].is_null(),
+        "{shown}"
+    );
+    let twice = refused(&db, "w", &again("2"));
+    assert!(twice.contains("already covers"), "{twice}");
+    let alone = refused(
+        &db,
+        "w",
+        &["send-back", "APP-2", "--note", "no", "--part", "1"],
+    );
+    assert!(alone.contains("can't be returned alone"), "{alone}");
+
+    let close = commit("c");
+    ok(
+        &db,
+        "t",
+        &[
+            "submit",
+            "APP-2",
+            "--team",
+            "t",
+            "--evidence",
+            &evidence("c"),
+        ],
+    );
+    ok(
+        &db,
+        "w",
+        &["verify", "APP-2", "--commit", &close, "--note", "all"],
+    );
+    let which = refused(
+        &db,
+        "w",
+        &["verify", "APP-2", "--commit", &moved, "--note", "r"],
+    );
+    assert!(which.contains("--part <number>"), "{which}");
+    let returned = ok(
+        &db,
+        "w",
+        &["send-back", "APP-2", "--note", "no longer fits"],
+    );
+    assert!(
+        returned["did"].as_str().unwrap().contains("as a whole"),
+        "{returned}"
+    );
+    // Its parts stay read, so the team only closes it again.
+    ok(&db, "t", &["claim", "APP-2", "--team", "t"]);
+    ok(
+        &db,
+        "t",
+        &[
+            "submit",
+            "APP-2",
+            "--team",
+            "t",
+            "--evidence",
+            &evidence("d"),
+        ],
+    );
+    ok(
+        &db,
+        "w",
+        &["verify", "APP-2", "--commit", &moved, "--note", "all"],
+    );
 }

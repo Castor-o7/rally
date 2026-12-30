@@ -37,7 +37,8 @@ class Rig:
 			os.makedirs(d)
 		self.daemon = self.binary("marshal-daemon", b"daemon v2")
 		self.shim = self.binary("marshal-shim", b"shim v2")
-		self.old_shim = self.binary("old/marshal-shim (deleted)", b"shim v1")
+		# As /proc names a window's shim once a deploy has put a new file at its path.
+		self.old_shim = self.binary("marshal-shim (deleted)", b"shim v1")
 		# The fork's line, and a commit that isn't on it.
 		os.makedirs(self.repo)
 		git(self.repo, "init", "-q", "-b", "main")
@@ -284,6 +285,28 @@ class PinCheck(unittest.TestCase):
 		self.assertEqual(out.returncode, 0, out.stdout)
 		self.assertEqual(self.rig.rally_calls()[1][2:5], ["inbox", "done", "9000"])
 		self.assertTrue(status["ok"])
+
+	def test_a_shim_started_from_elsewhere_is_noted_not_behind(self):
+		# 2026-12-30: a test run of the Marshal that Rally ships raised the "older shim" item (RAL-308).
+		self.rig.age_record(86400 + 60)
+		theirs = self.rig.binary("rally-0.1.0/marshal/marshal-shim", b"shim of a shipped Marshal")
+		self.rig.process(4310, theirs, "marshal-shim claude-hook wait")
+		out, status = self.rig.run()
+		self.assertEqual(out.returncode, 0, out.stdout)
+		self.assertTrue(status["ok"])
+		self.assertEqual(status["behind"], [])
+		self.assertEqual(self.rig.rally_calls(), [])
+		self.assertEqual(status["notes"], ["not this Marshal's, so not judged: marshal-shim 4310 from %s" % theirs])
+		# Once it joins this Marshal, the roster shows it whatever its path.
+		self.rig.set_roster([self.rig.session("guest", "Murph", "6b9bf011706a")])
+		out, status = self.rig.run()
+		self.assertEqual(status["behind"], ["guest@Murph (shim 0.61.0 6b9bf011706a)"])
+		self.assertEqual(status["alarms"], {"problems": None, "behind": 9000})
+		# A window of this Marshal's own beside it is still named, and it alone.
+		self.rig.set_roster([])
+		self.rig.process(4300, self.rig.old_shim, "marshal-shim")
+		out, status = self.rig.run()
+		self.assertEqual(status["behind"], ["1 marshal-shim process here not the deployed one (pid 4300)"])
 
 	def test_the_two_items_are_raised_and_cleared_on_their_own(self):
 		self.rig.age_record(86400 + 60)

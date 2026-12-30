@@ -9,11 +9,13 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, CommandFactory as _, FromArgMatches as _, Parser, Subcommand};
 use serde_json::{Value, json};
 
 use rally::access::{Pairing, StateDir, write_private};
 use rally::client;
+use rally::key;
+use rally::last_check;
 use rally::ledger::{State, TeamStatus};
 use rally::record::{Kind, Record, Source};
 use rally::serve::{parse_window, read_github_token};
@@ -59,7 +61,8 @@ fn out(text: std::fmt::Arguments) {
 struct Cli {
     #[command(flatten)]
     ledger: rally::store::LedgerFlags,
-    /// The pairing file. Defaults to ~/.config/rally/client.json.
+    /// The pairing file. Defaults to ~/.config/rally/client.json, or without one, to the Rally that
+    /// `rally` started. With RALLY_HOME set, it's that Rally's.
     #[arg(long, env = "RALLY_CONFIG")]
     config: Option<PathBuf>,
     /// The credential to record when writing directly with --db. The service sets its own.
@@ -88,8 +91,9 @@ struct Cli {
     /// write has a new random key.
     #[arg(long, global = true, value_parser = parse_request_key)]
     request_key: Option<String>,
+    /// Without one, `rally` starts Rally and shows the Watchman (RAL-273).
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
 /// Whether each watchman's `rally digest` looks stopped (RAL-87), for `brief` and `stalls`.
@@ -157,6 +161,70 @@ enum InboxAction {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Choose how Rally starts: the Lamplighter's place, the number of teams, and what agents may
+    /// do without asking.
+    Setup {
+        /// Take the usual answers and ask nothing.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Add, replace or remove your agent's API key. It asks for the key, and shows nothing as you
+    /// type.
+    Key {
+        /// Nothing goes here: this is only to refuse a key without showing it again.
+        #[arg(hide = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        nothing: Vec<String>,
+    },
+    /// Start a command with an agent's API key in the variable it reads. The key is on no command
+    /// line this way (RAL-291).
+    #[command(hide = true)]
+    WithKey {
+        agent: String,
+        variable: String,
+        #[arg(last = true, required = true)]
+        command: Vec<std::ffi::OsString>,
+    },
+    /// Print the API key kept for an agent. Claude Code runs this itself, from the settings Rally
+    /// gives its sessions (RAL-291).
+    #[command(hide = true)]
+    ReadKey { agent: String },
+    /// Show one agent's session in this terminal: watchman, lamplighter or team-1.
+    Attach { who: String },
+    /// Say what's running.
+    Status {
+        /// As JSON, for a program.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Stop Rally. Everything recorded is kept, and `rally` starts it again.
+    Stop {
+        /// Close only the teams' terminals.
+        #[arg(long)]
+        teams: bool,
+    },
+    /// Restart one of Rally's background parts, named as `rally status` names it.
+    Restart { part: String },
+    /// The background part that backs the ledger up each day (RAL-274). `rally` starts it.
+    #[command(hide = true)]
+    KeepBackups,
+    /// The background part that says when a check is due (RAL-294). `rally` starts it.
+    #[command(hide = true)]
+    KeepChecks,
+    /// Begin a rally, as the Watchman: open it in the ledger, then a terminal for each team. Run
+    /// again, it opens only what's missing.
+    Begin {
+        #[arg(long, required_unless_present = "teams_only")]
+        name: Option<String>,
+        /// A story prefix the rally works on, such as APP. Repeat for each.
+        #[arg(long = "project", required_unless_present = "teams_only")]
+        projects: Vec<String>,
+        /// How many teams. Without it, the number chosen in `rally setup`.
+        #[arg(long)]
+        teams: Option<u8>,
+        /// Only open the teams' terminals again; the ledger isn't touched.
+        #[arg(long, conflicts_with_all = ["name", "projects"])]
+        teams_only: bool,
+    },
     /// Run the service on this machine. Needs --db and --head-file. Prints where it's listening.
     Serve(rally::serve::Args),
     /// Run the read-only viewer on this machine's loopback address. See docs/web.md.
@@ -200,12 +268,17 @@ enum Command {
         #[arg(long, env = "RALLY_ROSTER_FROM", value_delimiter = ',',
               default_values_t = web::DEFAULT_ROSTER_FROM.map(String::from))]
         roster_from: Vec<String>,
+        /// Rally's home, when `rally` started this viewer: the main screen then shows which
+        /// sessions and parts are running (RAL-282).
+        #[arg(long)]
+        home: Option<PathBuf>,
     },
     /// Open the viewer in your browser, or with --window in a window of its own (RAL-208), signed
     /// in, starting it first if it isn't running (RAL-82).
     /// It's restarted when it runs another build or other settings. Settings given here are
     /// remembered in view-settings.json beside the pairing, so next time `rally view` alone is enough.
     /// The viewer keeps running after this ends; its output is in view.log there.
+    /// With the Rally that `rally` starts, it opens that Rally's own viewer, and starts none of its own (RAL-306).
     View {
         /// Restart it even if it's current, including a viewer started by hand with `rally web`.
         #[arg(long, conflicts_with = "stop")]
@@ -265,6 +338,11 @@ enum Command {
         /// It can read but not write, as the web app will.
         #[arg(long)]
         read_only: bool,
+        /// It's the dashboard's (RAL-284): it reads, and the person can tick inbox items off and
+        /// answer them there, but it can write nothing else. An older service can't read the list
+        /// of paired machines with one of these in it, so upgrade the service first.
+        #[arg(long, conflicts_with = "read_only")]
+        viewer: bool,
     },
     /// On the service's host, stop a machine's token working.
     Revoke {
@@ -551,7 +629,9 @@ enum Command {
         #[arg(long)]
         of: Option<u32>,
     },
-    /// Confirm someone else's submitted story, naming the commit you read.
+    /// Confirm someone else's submitted story, naming the commit you read. On one you already
+    /// verified that isn't merged, it adds the commit to what you read, as when its branch moved
+    /// (RAL-287).
     Verify {
         story: String,
         #[arg(long)]
@@ -566,7 +646,8 @@ enum Command {
         #[arg(long)]
         part: Option<u32>,
     },
-    /// Return someone else's submitted story, saying what's missing.
+    /// Return someone else's submitted story, saying what's missing. A verified story can be
+    /// returned too, until it's merged (RAL-287).
     SendBack {
         story: String,
         #[arg(long)]
@@ -1112,11 +1193,14 @@ enum Command {
         #[arg(long, default_value_t = 24.0)]
         max_age_hours: f64,
     },
-    /// With --db and --head-file naming a new, empty ledger: restore it from a backup directory,
-    /// then check it. Refuses a ledger that already exists. See docs/service.md.
+    /// Put Rally's ledger back as it was in a backup, keeping what it holds now. Without --from, list
+    /// the backups. With --db and --head-file naming a new, empty ledger instead: restore a backup
+    /// directory into that, then check it, refusing a ledger that already exists. See
+    /// docs/background-parts.md and docs/service.md.
     Restore {
+        /// A backup's name, such as 2026-12-30, or its folder
         #[arg(long)]
-        from: PathBuf,
+        from: Option<PathBuf>,
     },
     /// On the service's host, with --db: accept the current head after a lost or damaged head file.
     /// Refuses a broken chain. This also accepts any removal `check` was reporting, so compare with a
@@ -1389,10 +1473,113 @@ fn own_repositories(config: Option<PathBuf>) {
     rally::head::set_owners(&list.map(|(projects, _)| projects).unwrap_or_default());
 }
 
+/// The commands about Rally on this computer (RAL-273), or `None` when it's another one.
+fn launcher(command: Option<&Command>, with_db: bool) -> Option<Result<(), String>> {
+    use rally::{home::Home, launch, parts, settings::Settings, setup};
+    let run =
+        |act: &dyn Fn(&Home) -> Result<(), String>| Some(Home::from_env().and_then(|h| act(&h)));
+    match command {
+        None => run(&launch::start),
+        Some(Command::Setup { yes: true }) => run(&|home| setup::defaults(home).map(drop)),
+        Some(Command::Setup { yes: false }) => run(&|home| {
+            if !launch::at_a_terminal() {
+                return Err("`rally setup` asks questions, so type it in a terminal; `rally setup --yes` takes the usual answers".to_owned());
+            }
+            // Settings that can't be read are what `setup` is there to replace.
+            setup::run(home, Settings::load(home).unwrap_or_default()).map(drop)
+        }),
+        Some(Command::Key { nothing }) => run(&|home| {
+            if !nothing.is_empty() {
+                return Err(
+                    "type `rally key` alone, and it asks for the key. If that was your key, \
+                            it's now in your shell's history"
+                        .to_owned(),
+                );
+            }
+            if !launch::at_a_terminal() {
+                return Err("`rally key` asks for the key, so type it in a terminal".to_owned());
+            }
+            setup::change_key(home)
+        }),
+        Some(Command::WithKey {
+            agent,
+            variable,
+            command,
+        }) => run(&|home| Err(key::become_with_key(home, agent, variable, command))),
+        Some(Command::ReadKey { agent }) => run(&|home| {
+            let key = key::read(home, agent)?
+                .ok_or("Rally has no API key for this agent. Type `rally key` to add one")?;
+            println!("{}", key.reveal());
+            Ok(())
+        }),
+        Some(Command::Attach { who }) => run(&|home| launch::attach(home, who)),
+        Some(Command::Status { json }) => run(&|home| {
+            let mut status = launch::status(home)?;
+            // The check before this one, for the Lamplighter itself.
+            let last = last_check::read(home);
+            let now_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |since| since.as_millis() as i64);
+            if std::env::var("RALLY_NAME").is_ok_and(|name| name == launch::LAMPLIGHTER) {
+                // Not being able to keep it is no reason to hide the status.
+                let _ = last_check::note(home, &status, now_ms);
+            }
+            if *json {
+                status["last_check"] = json!(last);
+                println!("{status:#}");
+            } else {
+                print!("{}", launch::status_words(&status));
+                print!("{}", last_check::words(last.as_ref(), now_ms));
+            }
+            Ok(())
+        }),
+        Some(Command::Stop { teams }) => run(&|home| {
+            println!("{}", launch::stop(home, *teams)?);
+            Ok(())
+        }),
+        Some(Command::Restart { part }) => run(&|home| parts::restart(home, part)),
+        Some(Command::Restore { from }) if !with_db => run(&|home| {
+            let from = from.as_deref().map(|from| from.to_string_lossy());
+            println!("{}", parts::restore(home, from.as_deref())?);
+            Ok(())
+        }),
+        Some(Command::KeepBackups) => run(&parts::keep_backups),
+        Some(Command::KeepChecks) => run(&rally::checks::keep),
+        Some(Command::Begin {
+            name,
+            projects,
+            teams,
+            ..
+        }) => run(&|home| {
+            let open = name.as_deref().map(|name| (name, projects.as_slice()));
+            println!("{:#}", launch::begin(home, open, *teams)?);
+            Ok(())
+        }),
+        Some(_) => None,
+    }
+}
+
 fn main() -> ExitCode {
-    let matches = plain_help(<Cli as clap::CommandFactory>::command()).get_matches();
-    let cli = <Cli as clap::FromArgMatches>::from_arg_matches(&matches)
-        .unwrap_or_else(|error| error.exit());
+    let mut help = plain_help(Cli::command());
+    let mut cli =
+        Cli::from_arg_matches(&help.clone().get_matches()).unwrap_or_else(|error| error.exit());
+    // Alone, and typed by a person: anything else without a command gets the help, as it did.
+    if cli.command.is_none() && (std::env::args_os().len() > 1 || !rally::launch::at_a_terminal()) {
+        eprintln!("{}", help.render_help());
+        return ExitCode::from(2);
+    }
+    if let Some(done) = launcher(cli.command.as_ref(), cli.ledger.db.is_some()) {
+        return match done {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(why) => {
+                eprintln!("rally: {}", escape_for_terminal(&why));
+                ExitCode::FAILURE
+            }
+        };
+    }
+    let Some(command) = cli.command.take() else {
+        return ExitCode::from(2);
+    };
     own_repositories(cli.config.clone());
     if let Command::SessionStart {
         team,
@@ -1401,7 +1588,7 @@ fn main() -> ExitCode {
         hook,
         session_id,
         cwd,
-    } = &cli.command
+    } = &command
     {
         let harness = rally::session::Harness::parse(harness.as_deref());
         // The hook's input: one JSON object with the session's id and folder (RAL-152).
@@ -1431,7 +1618,7 @@ fn main() -> ExitCode {
         session_start(cli.config.clone(), team.as_deref(), *verbose, harness, who);
         return ExitCode::SUCCESS;
     }
-    if let Command::Head { remote, local } = &cli.command {
+    if let Command::Head { remote, local } = &command {
         return match rally::head::head(Path::new("."), remote.as_deref(), *local) {
             Ok(out) => {
                 println!("{}", escape_for_terminal(&out));
@@ -1447,7 +1634,7 @@ fn main() -> ExitCode {
         github_token_file,
         repo,
         pull,
-    } = &cli.command
+    } = &command
     {
         return match check_github_token(github_token_file, repo, *pull) {
             Ok(out) => {
@@ -1468,7 +1655,7 @@ fn main() -> ExitCode {
         checks,
         timeout,
         every,
-    } = &cli.command
+    } = &command
     {
         return match wait_green(
             target,
@@ -1490,7 +1677,7 @@ fn main() -> ExitCode {
             }
         };
     }
-    if let Command::ReplayCheck { from, expect } = &cli.command {
+    if let Command::ReplayCheck { from, expect } = &command {
         let expect = match expect.as_deref().map(parse_head).transpose() {
             Ok(expect) => expect,
             Err(error) => {
@@ -1506,7 +1693,7 @@ fn main() -> ExitCode {
         println!("{}", escape_for_terminal(&text));
         return ExitCode::from(check.code);
     }
-    if let Command::Roster = &cli.command {
+    if let Command::Roster = &command {
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |since| since.as_millis() as i64);
@@ -1522,7 +1709,7 @@ fn main() -> ExitCode {
             }
         };
     }
-    if let Command::Levi { repo, levi } = &cli.command {
+    if let Command::Levi { repo, levi } = &command {
         return match rally::levi::read(levi, repo) {
             Ok(out) => {
                 let text = serde_json::to_string_pretty(&out).unwrap_or_default();
@@ -1535,7 +1722,7 @@ fn main() -> ExitCode {
             }
         };
     }
-    match run(cli) {
+    match run(cli, command) {
         // Nothing to say prints nothing, not an empty line (RAL-164, for cron).
         Ok(output) if output.is_empty() => ExitCode::SUCCESS,
         Ok(output) => {
@@ -3443,9 +3630,22 @@ fn digest_pass(
     // Through Marshal's daemon, a designated name is followed through the open rally's session
     // records to a live session (RAL-199). Both are read once, when a digest is first due.
     let through_marshal = shims.iter().any(|source| source == rally::marshal::SOURCE);
+    let launched = (named == Some(rally::launch::WATCHMAN)
+        && std::env::var_os(rally::home::HOME_ENV).is_some())
+    .then(rally::home::Home::from_env)
+    .transpose()?;
     let routing: std::cell::OnceCell<(Value, Vec<String>)> = std::cell::OnceCell::new();
     // The name a digest for `name` goes to, or `None` with the reason in `row`.
     let route_to = |name: &str, row: &mut Value| -> Option<String> {
+        // Started by `rally` (RAL-274): the launcher wrote down the Watchman's session.
+        if let Some(home) = &launched {
+            let to = rally::launch::address(home, name);
+            if to.is_none() {
+                row["decision"] = json!("due, and kept until the Watchman is started");
+                row["not_started"] = json!(true);
+            }
+            return to;
+        }
         if through_marshal {
             let (open, live) = routing.get_or_init(|| {
                 let open = get("/v1/rallies")
@@ -3701,6 +3901,8 @@ fn digest_pass(
                     .to_owned();
                 let delivery = match (due, row["decision"] == "sent") {
                     (_, true) => Delivery::Sent,
+                    // No one has started a Watchman yet, which is nothing to alarm the operator about.
+                    _ if row["not_started"] == true => Delivery::NotDue,
                     (true, false) => Delivery::Undelivered(&why),
                     (false, false) => Delivery::NotDue,
                 };
@@ -4050,6 +4252,18 @@ fn next(
         }
         result["project_roadmap"] = summary;
     }
+    // What the person answered this team lately (RAL-284), in case messaging didn't bring it. An
+    // older service, or a read that fails, leaves it out.
+    let now = now_ms()?;
+    if let Ok(all) = backend.read_value("/v1/inbox/all", None, &Page::default(), |ledger, _| {
+        Ok(rally::inbox::inbox(ledger, true, now))
+    }) {
+        let answers = rally::inbox::answers_to(&all, team, now);
+        if !answers.is_empty() {
+            result["answers"] = json!({"from_the_dashboard": answers,
+                                       "note": rally::answers::NO_PERMISSION});
+        }
+    }
     result["prefix"] = json!(prefix);
     result["untrusted_text"] = json!(views::UNTRUSTED_TEXT);
     Ok(serde_json::to_string_pretty(&result)?)
@@ -4168,9 +4382,24 @@ fn create_new_private(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
 fn config_path(config: Option<PathBuf>) -> Result<PathBuf, Box<dyn std::error::Error>> {
     match config {
         Some(path) => Ok(path),
+        // The default is a hand-made setup's pairing, never the one of the Rally that started them.
+        None if std::env::var_os(rally::launch::AGENT_ENV).is_some() => {
+            Err("this session was started by Rally, and has no pairing with its ledger: \
+                 RALLY_CONFIG isn't set. Tell the person, who can type `rally stop` and then `rally`."
+                .into())
+        }
         None => {
             let home = std::env::var_os("HOME").ok_or("HOME isn't set; use --config")?;
-            Ok(PathBuf::from(home).join(".config/rally/client.json"))
+            let by_hand = PathBuf::from(home).join(".config/rally/client.json");
+            // A hand-made setup keeps its own ledger, unless RALLY_HOME names a Rally. Anyone else
+            // has only the one that `rally` started.
+            let named = std::env::var_os(rally::home::HOME_ENV).is_some_and(|home| !home.is_empty());
+            let started = rally::parts::person_pairing(&rally::home::Home::from_env()?);
+            if named || (!by_hand.exists() && started.exists()) {
+                Ok(started)
+            } else {
+                Ok(by_hand)
+            }
         }
     }
 }
@@ -4203,6 +4432,39 @@ fn past_reader(location: Option<Location>, config: PathBuf) -> PastReader {
         read_past(&backend, seq)
     };
     Box::new(move |seq| read(seq).map_err(|error| error.to_string()))
+}
+
+/// Reads one story for the viewer, as `rally show <ID>` does (RAL-312).
+fn story_reader(location: Option<Location>, config: PathBuf) -> web::StoryReader {
+    let read =
+        move |id: &str, before: Option<u64>| -> Result<Option<Value>, Box<dyn std::error::Error>> {
+            let backend = Backend::choose(location.as_ref(), &config, false)?;
+            let page = Page {
+                before,
+                ..Page::default()
+            };
+            match &backend {
+                Backend::File(store) => store.with_ledger(None, |ledger| {
+                    ledger
+                        .story(id)
+                        .map(|_| views::stories(ledger, Some(id), &page))
+                        .transpose()
+                        .map_err(Into::into)
+                })?,
+                Backend::Service(pairing) => {
+                    let mut path = format!("/v1/stories/{}", encode(id));
+                    if let Some(seq) = before {
+                        path += &format!("?before={seq}");
+                    }
+                    let reply = client::request(pairing, "GET", &path, None, &[])?;
+                    match reply.status {
+                        404 => Ok(None),
+                        _ => Ok(Some(reply_value(&reply)?)),
+                    }
+                }
+            }
+        };
+    std::sync::Arc::new(move |id, before| read(id, before).map_err(|error| error.to_string()))
 }
 
 /// The past moment [`past_reader`] and `rally past` show.
@@ -4323,18 +4585,22 @@ fn ledger_mark(location: Option<Location>, config: PathBuf) -> web::MarkReader {
 }
 
 /// Reads the ledger's stories, teams and check, from its database or through the service.
-fn ledger_reader(location: Option<Location>, config: PathBuf) -> LedgerReader {
+fn ledger_reader(
+    location: Option<Location>,
+    config: PathBuf,
+    answers: Option<std::sync::Arc<rally::answers::Answers>>,
+) -> LedgerReader {
     let read = move || -> Result<Value, Box<dyn std::error::Error>> {
         // Read-only, straight from Postgres: the viewer has no write path.
         let backend = Backend::choose(location.as_ref(), &config, false)?;
         // Check first: reads refuse a broken chain, and the failure itself is what has to show.
-        let (check, read_only) = match &backend {
+        let (check, read_only, who) = match &backend {
             // Opened read-only above.
-            Backend::File(store) => (json!(store.verify(None)?), json!(true)),
+            Backend::File(store) => (json!(store.verify(None)?), json!(true), Value::Null),
             Backend::Service(pairing) => {
                 let check = reply_value(&client::request(pairing, "GET", "/v1/check", None, &[])?)?;
                 let who = reply_value(&client::request(pairing, "GET", "/v1/whoami", None, &[])?)?;
-                (check, who["read_only"].clone())
+                (check, who["read_only"].clone(), who)
             }
         };
         if check["ok"] != json!(true) {
@@ -4390,6 +4656,9 @@ fn ledger_reader(location: Option<Location>, config: PathBuf) -> LedgerReader {
                 }
             }
         };
+        if let Some(answers) = &answers {
+            answers.look(&who, &inbox, &rallies["open"]);
+        }
         // What's standing in force (RAL-136). An older service without the read says so.
         let standings = match &backend {
             Backend::File(_) => backend
@@ -4426,6 +4695,7 @@ fn ledger_reader(location: Option<Location>, config: PathBuf) -> LedgerReader {
             "truncated": more_stories || more_teams,
             "check": check,
             "read_only": read_only,
+            "viewer": who["viewer"] == true,
         }))
     };
     Box::new(move || read().map_err(|error| error.to_string()))
@@ -4459,12 +4729,25 @@ fn inbox_close(
 const TICK_NAME: &str = rally::inbox::TICK_NAME;
 
 /// How the viewer ticks inbox items off (RAL-146): with the writing pairing beside its own,
-/// `client.json`, when there is one. The viewer reads with its read-only pairing; this is its one
-/// write, declared as the operator's, and the service records which machine's credential made it.
-fn inbox_ticker(config: &Path) -> Option<web::Ticker> {
-    let writer = config.with_file_name("client.json");
-    let pairing: Pairing = serde_json::from_str(&std::fs::read_to_string(&writer).ok()?).ok()?;
-    Some(Box::new(move |item| {
+/// `client.json`, when there is one; or with its own, when that's the dashboard's (RAL-284). The
+/// tick is declared as the operator's, and the service records which machine's credential made it.
+/// Also whether only the viewer's own pairing could do it.
+fn inbox_ticker(config: &Path) -> (Option<web::Ticker>, bool) {
+    let read = |path: &Path| -> Option<Pairing> {
+        serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
+    };
+    let own = read(config);
+    let beside = read(&config.with_file_name("client.json"));
+    let only_own = beside.is_none();
+    if own.is_none() && only_own {
+        return (None, false);
+    }
+    let ticker: web::Ticker = Box::new(move |item| {
+        let as_viewer = own.as_ref().filter(|own| whoami_says(own, "viewer"));
+        let pairing = as_viewer
+            .or(beside.as_ref())
+            .ok_or("this viewer's pairing can't tick items off")?
+            .clone();
         let backend = Backend::Service(pairing.clone());
         let tick = || -> Result<Value, Box<dyn std::error::Error>> {
             let body = inbox_close(&backend, item, rally::inbox::VIEWER_TICK_NOTE, "viewer")?;
@@ -4475,7 +4758,47 @@ fn inbox_ticker(config: &Path) -> Option<web::Ticker> {
         tick().or_else(|error| {
             already_closed(&Backend::Service(pairing.clone()), item).ok_or(error.to_string())
         })
-    }))
+    });
+    (Some(ticker), only_own)
+}
+
+/// The person's answers (RAL-284), through the viewer's own pairing at `config`, with which were
+/// sent kept beside `key_file`. With `home`, they also reach the agents `rally` started (RAL-289).
+fn inbox_answers(
+    config: &Path,
+    key_file: &Path,
+    home: Option<rally::home::Home>,
+) -> Option<std::sync::Arc<rally::answers::Answers>> {
+    let pairing: Pairing = serde_json::from_str(&std::fs::read_to_string(config).ok()?).ok()?;
+    let writer = pairing.clone();
+    let mut file = key_file.file_name().unwrap_or_default().to_os_string();
+    file.push(".answers");
+    Some(std::sync::Arc::new(rally::answers::Answers::new(
+        Box::new(move || {
+            client::request(&pairing, "GET", "/v1/inbox/all", None, &[])
+                .and_then(|reply| reply_value(&reply))
+                .map_err(|error| error.to_string())
+        }),
+        Box::new(move |body, key| {
+            let request = json!({"kind": Kind::Declared, "declared_name": TICK_NAME, "body": body});
+            let reply = client::request(
+                &writer,
+                "POST",
+                "/v1/records",
+                Some(&request.to_string()),
+                &[("Idempotency-Key", key)],
+            )
+            .map_err(|error| error.to_string())?;
+            let value = serde_json::from_str(&reply.body)
+                .unwrap_or_else(|_| json!({"error": reply.body.trim()}));
+            Ok((reply.status, value))
+        }),
+        Box::new(move |asker, open, body| {
+            let address = rally::marshal::daemon_address();
+            rally::answers::through_marshal(&address, home.as_ref(), asker, open, body)
+        }),
+        key_file.with_file_name(file),
+    )))
 }
 
 /// When a tick from the viewer wasn't written (RAL-234): whether its item is closed now, by
@@ -4533,15 +4856,43 @@ enum Open {
     Window(Option<String>),
 }
 
+/// Whether no Rally was ever set up here: there's no pairing for a viewer to read with, and none answers.
+fn nothing_to_view(config: &Path, bind: Option<&str>) -> Result<bool, String> {
+    if view::viewer_pairing(config).exists() {
+        return Ok(false);
+    }
+    let saved: view::Settings =
+        view::read_json(&config.with_file_name(view::SETTINGS_FILE))?.unwrap_or_default();
+    Ok(!view::answering(bind.unwrap_or(saved.bind())))
+}
+
 /// `rally view` (RAL-82): makes sure the viewer runs this build with these settings, then opens it.
 fn view_command(
     config: &Path,
+    launched: Option<&rally::home::Home>,
     given: &view::Settings,
     restart: bool,
     stop: bool,
     no_open: bool,
     open: Open,
 ) -> Result<String, Box<dyn std::error::Error>> {
+    // The Rally that `rally` started has one viewer, its own (RAL-306). The rest is for a pairing made by hand.
+    if let Some(home) = launched {
+        let config = rally::parts::person_pairing(home);
+        return match rally::launch::dashboard(home, given, restart, stop)? {
+            rally::launch::Dashboard::Up(settings, notes) => {
+                let log = home.log("viewer")?;
+                open_viewer(&config, &settings, notes, &log, no_open, open)
+            }
+            rally::launch::Dashboard::Stopped(count) => {
+                let note = match count {
+                    0 => "no viewer was running".to_owned(),
+                    _ => format!("stopped {count} that Rally had left running"),
+                };
+                Ok(json!({"stopped": [note]}).to_string())
+            }
+        };
+    }
     // Not viewer.json: that name is the viewer's read-only pairing, beside client.json.
     let saved_path = config.with_file_name(view::SETTINGS_FILE);
     let run_path = config.with_file_name(view::RUN_FILE);
@@ -4622,6 +4973,20 @@ fn view_command(
             notes.push(format!("started the viewer (process {pid}) at {bind}"));
         }
     }
+    open_viewer(config, &settings, notes, &log, no_open, open)
+}
+
+/// Opens the viewer that runs with `settings`, signed in.
+fn open_viewer(
+    config: &Path,
+    settings: &view::Settings,
+    mut notes: Vec<String>,
+    log: &Path,
+    no_open: bool,
+    open: Open,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let bind = settings.bind().to_owned();
+    let exe = std::env::current_exe()?;
     // An open window is brought forward, and taken to the route, rather than a second opened. Its
     // session outlives a restart of the viewer, so it needs no code.
     if let Open::Window(route) = &open {
@@ -4785,14 +5150,21 @@ fn run_viewer(
                "sign_in": format!("rally web --bind {listening} --login")})
     );
     std::io::Write::flush(&mut std::io::stdout())?;
-    let reader = ledger_reader(location.clone(), config.clone());
-    let mark = ledger_mark(location.clone(), config.clone());
-    let tick = match (&location, credential) {
-        (None, _) => inbox_ticker(&config),
-        (Some(location), Some(credential)) => Some(host_ticker(location.clone(), credential)),
-        // On the host without --credential, the viewer reads only.
-        (Some(_), None) => None,
+    let answers = match &location {
+        None => inbox_answers(&config, key_file, reads.home.clone()),
+        Some(_) => None,
     };
+    let reader = ledger_reader(location.clone(), config.clone(), answers.clone());
+    let mark = ledger_mark(location.clone(), config.clone());
+    let (tick, tick_as_viewer) = match (&location, credential) {
+        (None, _) => inbox_ticker(&config),
+        (Some(location), Some(credential)) => {
+            (Some(host_ticker(location.clone(), credential)), false)
+        }
+        // On the host without --credential, the viewer reads only.
+        (Some(_), None) => (None, false),
+    };
+    let story = story_reader(location.clone(), config.clone());
     let past = past_reader(location, config);
     tokio::runtime::Runtime::new()?.block_on(web::serve(
         listener,
@@ -4801,7 +5173,10 @@ fn run_viewer(
         web::LedgerAccess {
             read: reader,
             tick,
+            tick_as_viewer,
+            answers,
             mark: Some(mark),
+            story,
         },
         past,
         backup,
@@ -4832,29 +5207,42 @@ fn init(
     Ok(json!({"init": files}).to_string())
 }
 
-fn run(cli: Cli) -> Result<String, Box<dyn std::error::Error>> {
+fn run(cli: Cli, command: Command) -> Result<String, Box<dyn std::error::Error>> {
     if let Command::Init {
         files,
         dir,
         harness,
-    } = &cli.command
+    } = &command
     {
         return init(files, dir.as_deref(), harness.as_deref());
     }
     // These never touch the database, so a stray password file setting mustn't block them.
     let uses_database = !matches!(
-        cli.command,
+        command,
         Command::AddMachine { .. } | Command::Revoke { .. } | Command::Pair
     );
     let location = cli.ledger.location(uses_database)?;
-    let ci_wait = match &cli.command {
+    let ci_wait = match &command {
         Command::Merge { ci_wait, .. } => Duration::from_secs(*ci_wait),
         _ => Duration::ZERO,
     };
     let mut merge_found: Option<rally::merge_check::Reach> = None;
+    // What a write on a verified story did, said beside its record's number (RAL-287).
+    let mut also_said: Option<String> = None;
     // A submission's diff against the default branch, read here (RAL-226).
     let mut submit_diff: Option<Result<rally::ledger::SubmitDiff, String>> = None;
-    let (kind, body) = match cli.command {
+    let (kind, body) = match command {
+        Command::Setup { .. }
+        | Command::Key { .. }
+        | Command::WithKey { .. }
+        | Command::ReadKey { .. }
+        | Command::Attach { .. }
+        | Command::Status { .. }
+        | Command::Stop { .. }
+        | Command::Restart { .. }
+        | Command::KeepBackups
+        | Command::KeepChecks
+        | Command::Begin { .. } => return Err("handled before the ledger is read".into()),
         Command::Serve(args) => return rally::serve::run(location, args),
         Command::AddMachine {
             name,
@@ -4862,11 +5250,17 @@ fn run(cli: Cli) -> Result<String, Box<dyn std::error::Error>> {
             state_dir,
             out,
             read_only,
+            viewer,
         } => {
             // Claim the file first, so a failure can't leave a machine whose token nobody has.
             create_new_private(&out)?;
             let state = StateDir::open(&state_dir)?;
-            let pairing = match state.add_machine(&name, &address, read_only) {
+            let paired = if viewer {
+                state.add_viewer(&name, &address)
+            } else {
+                state.add_machine(&name, &address, read_only)
+            };
+            let pairing = match paired {
                 Ok(pairing) => pairing,
                 Err(error) => {
                     let _ = std::fs::remove_file(&out);
@@ -4921,6 +5315,7 @@ fn run(cli: Cli) -> Result<String, Box<dyn std::error::Error>> {
             new_key,
             code_seconds,
             roster_from,
+            home,
         } => {
             let config = config_path(cli.config)?;
             let key_file = key_file.unwrap_or_else(|| config.with_file_name("web-key"));
@@ -4977,6 +5372,7 @@ fn run(cli: Cli) -> Result<String, Box<dyn std::error::Error>> {
                 backup,
                 web::LocalReads {
                     local,
+                    home: home.map(rally::home::Home::at),
                     roster_from,
                     projects_file: projects,
                 },
@@ -5014,7 +5410,14 @@ fn run(cli: Cli) -> Result<String, Box<dyn std::error::Error>> {
                     "rally view reads through the pairing; on the host, use rally web --db".into(),
                 );
             }
+            let named = cli.config.is_some();
             let config = config_path(cli.config)?;
+            let launched = match rally::parts::home_of(&config) {
+                None if !named && !stop && nothing_to_view(&config, bind.as_deref())? => {
+                    Some(rally::home::Home::from_env()?)
+                }
+                launched => launched,
+            };
             let absolute = |path: Option<PathBuf>| -> Option<PathBuf> {
                 path.map(|p| {
                     let p = expand_home(&p);
@@ -5037,13 +5440,22 @@ fn run(cli: Cli) -> Result<String, Box<dyn std::error::Error>> {
                     .collect(),
                 watchman_summaries: absolute(watchman_summaries),
                 key_file: absolute(key_file),
+                home: None,
             };
             let open = if window {
                 Open::Window(at)
             } else {
                 Open::Browser(browser)
             };
-            return view_command(&config, &given, restart, stop, no_open, open);
+            return view_command(
+                &config,
+                launched.as_ref(),
+                &given,
+                restart,
+                stop,
+                no_open,
+                open,
+            );
         }
         Command::ViewWindow => {
             let config = config_path(cli.config)?;
@@ -5097,6 +5509,7 @@ fn run(cli: Cli) -> Result<String, Box<dyn std::error::Error>> {
         Command::Restore { from } => {
             let location =
                 location.ok_or("restore needs --db and --head-file for the new ledger")?;
+            let from = from.ok_or("restore with --db needs --from and a backup directory")?;
             let (records, head) = rally::backup::read(&from)?;
             let saved = rally::backup::saved(&from)?;
             let restored = Store::restore(&location, &records)?;
@@ -5706,15 +6119,29 @@ fn run(cli: Cli) -> Result<String, Box<dyn std::error::Error>> {
             {
                 return Err(problem.into());
             }
-            let mut body =
-                json!({"change": "verify", "story": story, "note": note, "commit": commit});
-            if let Some(team) = team {
-                body["team"] = json!(team);
+            // A verified story takes no second verdict, so its verifier adds to the first one,
+            // unless this is history being entered (RAL-287).
+            let settled = if cli.entered_at_ms.is_none() {
+                settled(&backend, &story, part)?
+            } else {
+                None
+            };
+            if let Some(settled) = settled {
+                let reader = team.or_else(|| cli.name.clone());
+                let (body, said) = also_read(&settled, &story, part, &commit, &note, reader)?;
+                also_said = Some(said);
+                (Kind::Declared, body)
+            } else {
+                let mut body =
+                    json!({"change": "verify", "story": story, "note": note, "commit": commit});
+                if let Some(team) = team {
+                    body["team"] = json!(team);
+                }
+                if let Some(part) = part {
+                    body["part"] = json!(part);
+                }
+                (Kind::Verified, body)
             }
-            if let Some(part) = part {
-                body["part"] = json!(part);
-            }
-            (Kind::Verified, body)
         }
         Command::SendBack {
             story,
@@ -5723,17 +6150,31 @@ fn run(cli: Cli) -> Result<String, Box<dyn std::error::Error>> {
             team,
             part,
         } => {
-            let mut body = json!({"change": "send_back", "story": story, "note": note});
-            if let Some(commit) = commit {
-                body["commit"] = json!(commit);
+            let backend = config_path(cli.config.clone())
+                .and_then(|config| Backend::choose(location.as_ref(), &config, false));
+            let settled = if cli.entered_at_ms.is_none() {
+                settled(&backend, &story, part)?
+            } else {
+                None
+            };
+            if let Some(settled) = settled {
+                let (body, said) =
+                    return_verified(&settled, &story, part, commit.as_deref(), &note)?;
+                also_said = Some(said);
+                (Kind::Verified, body)
+            } else {
+                let mut body = json!({"change": "send_back", "story": story, "note": note});
+                if let Some(commit) = commit {
+                    body["commit"] = json!(commit);
+                }
+                if let Some(team) = team {
+                    body["team"] = json!(team);
+                }
+                if let Some(part) = part {
+                    body["part"] = json!(part);
+                }
+                (Kind::Verified, body)
             }
-            if let Some(team) = team {
-                body["team"] = json!(team);
-            }
-            if let Some(part) = part {
-                body["part"] = json!(part);
-            }
-            (Kind::Verified, body)
         }
         Command::RequestRead {
             story,
@@ -5763,7 +6204,7 @@ fn run(cli: Cli) -> Result<String, Box<dyn std::error::Error>> {
             if let Some(location) = &location {
                 // On the host, without the service's key: nothing counts as designated.
                 let store = Store::open_read_only(location)?;
-                let report = match cli.command {
+                let report = match command {
                     Command::Verifications => store.verifications_report(None)?,
                     Command::Handover => store.handover_report(None)?,
                     _ => store.designation_report(None)?,
@@ -5771,7 +6212,7 @@ fn run(cli: Cli) -> Result<String, Box<dyn std::error::Error>> {
                 return Ok(report.to_string());
             }
             let pairing = read_pairing(&config_path(cli.config.clone())?)?;
-            let path = match cli.command {
+            let path = match command {
                 Command::Verifications => "/v1/verifications",
                 Command::Handover => "/v1/handover",
                 _ => "/v1/designation",
@@ -6497,6 +6938,9 @@ fn run(cli: Cli) -> Result<String, Box<dyn std::error::Error>> {
             out
         }
     };
+    if let Some(said) = also_said {
+        out["did"] = json!(said);
+    }
     if let Some(diff) = &submit_diff {
         out["diff"] = submit_diff_note(diff);
     }
@@ -6738,6 +7182,155 @@ fn merge_notes(
     }));
 }
 
+/// The verification in force on a story, or on its part (RAL-287).
+struct Settled {
+    /// The record it was made in.
+    seq: u64,
+    /// Every commit it covers.
+    commits: Vec<String>,
+    /// How many of the story's parts were submitted.
+    parts: usize,
+}
+
+/// The verification in force on `story`, or on its part `part`; `None` when it isn't verified or
+/// can't be read, which leaves the answer to the ledger. `Err` once the story is merged.
+fn settled(
+    backend: &Result<Backend, Box<dyn std::error::Error>>,
+    story: &str,
+    part: Option<u32>,
+) -> Result<Option<Settled>, String> {
+    let Ok(backend) = backend else {
+        return Ok(None);
+    };
+    let id = story.to_owned();
+    let Ok(shown) = backend.read_value(
+        &format!("/v1/stories/{}", encode(story)),
+        None,
+        &Page::default(),
+        move |ledger, page| views::stories(ledger, Some(&id), page),
+    ) else {
+        return Ok(None);
+    };
+    let detail = &shown["detail"];
+    let history = detail["history"].as_array().cloned().unwrap_or_default();
+    let of_part = |entry: &Value| entry["change"]["part"].as_u64() == part.map(u64::from);
+    let is = |entry: &Value, change: &str| entry["change"]["change"] == change;
+    let found = if part.is_some() {
+        // The part's newest record says where it stands.
+        let newest = history.iter().rev().find(|entry| {
+            of_part(entry)
+                && ["submit", "verify", "send_back"]
+                    .iter()
+                    .any(|c| is(entry, c))
+        });
+        newest.filter(|entry| is(entry, "verify"))
+    } else if detail["state"] == "verified" {
+        history.iter().rev().find(|entry| {
+            (is(entry, "verify") && of_part(entry))
+                || (is(entry, "correct") && entry["change"]["state"] == "verified")
+        })
+    } else {
+        None
+    };
+    let Some((entry, seq)) = found.and_then(|entry| Some((entry, entry["seq"].as_u64()?))) else {
+        return Ok(None);
+    };
+    if let Some(merged) = detail["merged_commit"].as_str() {
+        return Err(format!(
+            "{story} is already merged, at {merged}: file a new story for what's wrong"
+        ));
+    }
+    let also = match part {
+        Some(part) => &detail["part_list"][part.to_string()]["also_read"],
+        None => &detail["also_read"],
+    };
+    let commits = std::iter::once(&entry["change"]["commit"])
+        .chain(also.as_array().into_iter().flatten())
+        .filter_map(|commit| commit.as_str().map(str::to_owned))
+        .collect();
+    let parts: std::collections::BTreeSet<u64> = history
+        .iter()
+        .filter_map(|entry| entry["change"]["part"].as_u64())
+        .collect();
+    Ok(Some(Settled {
+        seq,
+        commits,
+        parts: parts.len(),
+    }))
+}
+
+/// The record that adds `commit` to a verification (RAL-287): the annotation RAL-67 made for it,
+/// which the ledger takes only from the verification's own credential and name.
+fn also_read(
+    settled: &Settled,
+    story: &str,
+    part: Option<u32>,
+    commit: &str,
+    note: &str,
+    reader: Option<String>,
+) -> Result<(Value, String), String> {
+    let seq = settled.seq;
+    let reader = reader.ok_or("--as or RALLY_NAME is needed to write")?;
+    if part.is_none() && settled.parts > 0 {
+        return Err(format!(
+            "{story} is in parts, so say which one you read again with --part <number>. For its \
+             close, use rally annotate --corrects {seq} --team {reader} --also-read {commit} \
+             --note \"...\""
+        ));
+    }
+    if settled
+        .commits
+        .iter()
+        .any(|had| had.eq_ignore_ascii_case(commit))
+    {
+        return Err(format!(
+            "record {seq} already covers {commit}, so there's nothing to add"
+        ));
+    }
+    let what = part.map_or_else(|| story.to_owned(), |part| format!("{story} part {part}"));
+    Ok((
+        json!({"change": "annotate", "corrects": seq, "team": reader, "note": note,
+               "also_read": [commit]}),
+        format!("{what} stays verified, and record {seq}'s verification now covers {commit} too"),
+    ))
+}
+
+/// The record that returns a verified story (RAL-287): the correction a verifier could already
+/// make, which the ledger refuses from anyone who claimed or submitted the story.
+fn return_verified(
+    settled: &Settled,
+    story: &str,
+    part: Option<u32>,
+    commit: Option<&str>,
+    note: &str,
+) -> Result<(Value, String), String> {
+    if let Some(part) = part {
+        return Err(format!(
+            "{story} part {part} is verified, and a verified part can't be returned alone. Tell \
+             the team what's wrong: its fix goes in another part or in the story's close. Once \
+             the whole story is verified, rally send-back {story} without --part returns it"
+        ));
+    }
+    // A correction's commit is only for one that verifies, so the note says what was read.
+    let note = commit.map_or_else(
+        || note.to_owned(),
+        |commit| format!("{note} (read at {commit})"),
+    );
+    let whole = if settled.parts > 0 {
+        ", as a whole and not one part of it"
+    } else {
+        ""
+    };
+    Ok((
+        json!({"change": "correct", "story": story, "corrects": settled.seq,
+               "state": "sent_back", "note": note}),
+        format!(
+            "{story} was verified and is now sent back{whole}: its team claims it again, then \
+             submits"
+        ),
+    ))
+}
+
 /// A story's newest submission's evidence, or its part `part`'s; empty if there's none.
 fn story_evidence(
     backend: &Result<Backend, Box<dyn std::error::Error>>,
@@ -6811,6 +7404,24 @@ fn now_ms() -> Result<i64, Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A command renamed here would quietly go back to asking.
+    #[test]
+    fn every_command_agents_may_run_unasked_exists() {
+        // All of Rally's commands, built unoptimized, need more stack than a test's thread has.
+        let test = std::thread::Builder::new().stack_size(16 << 20).spawn(|| {
+            let rally = Cli::command();
+            for who in ["watchman", "lamplighter", "team-1"] {
+                for allowed in rally::settings::allowed_commands(who) {
+                    let found = allowed
+                        .split(' ')
+                        .try_fold(&rally, |command, word| command.find_subcommand(word));
+                    assert!(found.is_some(), "there's no `rally {allowed}`");
+                }
+            }
+        });
+        test.unwrap().join().unwrap();
+    }
 
     /// RAL-244: a 429 after the client's one wait is said as the rate limit, with when to retry;
     /// any other refusal isn't.

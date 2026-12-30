@@ -97,10 +97,45 @@ is labelled by how it was made rather than refused, since he is the system's onl
 the machine it came from: on Murph, any session could have ticked it, and the record says it came from there.
 Signing a close with the operator's key, so that it reads as verified, is possible later and isn't required.
 
+## Answers from the dashboard (RAL-284)
+
+The person can answer an item or a question in their own words. The answer closes it, and the team that asked is told
+the words, not just that it's closed. A later answer with other words corrects the first: the newest is in force, all
+of them are kept, and the same words again are refused with the record they repeat.
+
+An answer is words for that one question. It gives no permission in Claude Code, and Rally treats it as none.
+
+**Who can write one.** Only the dashboard's own pairing. The service refuses an `answer` from any other, whatever name
+it declares, and refuses everything from the dashboard's but an answer and a tick. It takes answers only when started
+with `--answers` (`RALLY_ANSWERS`); `/v1/whoami` says `answers`, and `viewer` for the dashboard's pairing.
+
+**Setting it up.** Start the service with `--answers`, make the pairing with `rally add-machine <name> --viewer`, and
+give it to the viewer as its `viewer.json`. The viewer then ticks through it too, and needs no `client.json` beside
+it. A viewer whose pairing or service can't take answers says so in `/api/status`, so the page offers no box. A viewer
+reading the ledger with `--db` can't answer.
+
+**Reaching the team.** The viewer sends the answer through Marshal to the session that asked, or the one recorded as
+succeeding it, or else to one named as its team. In a Rally started by `rally`, agents are named `team-1` and
+so on, which Marshal doesn't know, so the viewer finds the session the launcher wrote down (`--home`, RAL-289). Every
+project has a `team-1`: a question from a project that isn't the one being worked on now isn't sent to today's. `/api/status` says how that went: `sent` means Marshal took it, not
+that it was read; `waiting` is tried again every 30 seconds for a day; `unavailable` isn't tried again, as when it may
+already have arrived. That's the viewer's own note, in a private file beside its key, and not a record. Whatever comes
+of it, the team finds the answer at `rally session-start` and `rally next` for a day, and in `rally inbox --all`.
+
+**From the page.** `POST /api/answer` with a tick's own protections and token: `{"item", "answer", "key",
+"replaces"}`. `key` is the write's request key. `replaces` is the record of the answer the page was showing; without
+it, or with an older one, an item answered since is refused with a 409 that carries the answer in force.
+
+**What that can't prove.** Every program under one computer account can read the dashboard's pairing and its sign-in
+key. So the record shows that an answer came through the dashboard's pairing, not that a person typed it: an agent
+that went and used those files could forge one.
+
 ## Records
 
 - `operator_item`: `item` (`action` or `notice`), `urgent`, `team` (who raised it), `note`, `holds_up`
   (`{"story": ...}`, `{"team": ...}` or `"service"`), `ask`. Declared, or observed when Rally files it.
+- `answer`: `item` (the record number of an item or a question), `text` (up to 2,000 characters), `via`
+  (`dashboard`). Declared.
 - `close_item`: `item` (the record number), `note`, `via` (`viewer` or `terminal`). Declared, or observed with no
   `via` when Rally closes its own.
 

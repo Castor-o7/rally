@@ -24,9 +24,10 @@
         </svg>
       </span>
       <div>
-        <p class="eyebrow">Muster ledger</p>
+        <p class="eyebrow">Details</p>
         <h1>Rally</h1>
-        <p class="muted">The ledger of the muster. Read-only, but for ticking the operator's inbox.</p>
+        <p class="muted">Everything Rally has recorded. The operator is you.</p>
+        <nav aria-label="Views"><a href="/">Lantern</a> · <a href="/board">Board</a></nav>
       </div>
     </div>
     <p id="freshness" class="muted" role="status">Loading…</p>
@@ -34,6 +35,7 @@
   <p id="focus-note" class="warning" role="status" hidden></p>
   <main id="project-page" hidden></main>
   <main id="past-page" hidden></main>
+  <main id="story-page" hidden></main>
   <main id="overview">
     <section id="inbox-section" aria-labelledby="inbox-title">
       <!-- RAL-193: the arrow folds the panel away; the heading keeps its counts, so nothing urgent hides. -->
@@ -58,7 +60,7 @@
       <div id="teams" class="panel"></div>
     </section>
     <section aria-labelledby="muster-title">
-      <h2 id="muster-title">The whole muster</h2>
+      <h2 id="muster-title">All projects</h2>
       <div id="muster" class="panel"></div>
     </section>
   </main>
