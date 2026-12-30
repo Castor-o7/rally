@@ -429,6 +429,8 @@ fn stopping_setup_says_so_and_keeps_the_answers_and_a_key_can_be_changed() {
     for (turns, args) in [
         (
             &[
+                "1 > ",
+                "\\n",
                 "no key > ",
                 "\\n",
                 "window > ",
@@ -438,8 +440,11 @@ fn stopping_setup_says_so_and_keeps_the_answers_and_a_key_can_be_changed() {
             ][..],
             &[][..],
         ),
-        (&["no key > ", "\\n", "background > ", "q\\n"], &[]),
-        (&["no key > ", "\\x03"], &[]),
+        (
+            &["1 > ", "\\n", "no key > ", "\\n", "background > ", "q\\n"],
+            &[],
+        ),
+        (&["1 > ", "\\n", "no key > ", "\\x03"], &[]),
     ] {
         let shown = typed(&scratch, &root, turns, args);
         assert!(
@@ -450,6 +455,8 @@ fn stopping_setup_says_so_and_keeps_the_answers_and_a_key_can_be_changed() {
     }
     // Finished, but with no way in for the agent, nothing starts.
     let all = [
+        "1 > ",
+        "\\n",
         "no key > ",
         "\\n",
         "background > ",
@@ -509,6 +516,8 @@ fn an_agents_key_is_found_in_its_own_file_only() {
     let set = Stop(scratch.set("one"));
     let key = format!("{MADE_UP}\\n");
     let turns = [
+        "1 > ",
+        "\\n",
         "no key > ",
         &key,
         "window > ",
