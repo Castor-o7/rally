@@ -93,6 +93,9 @@ jobs:
       # (CI_LOCAL_SYSTEMD_TEST unset). The same command as .ci/local.toml's check job.
       - name: ci-local tests
         run: python3 -m unittest discover -s scripts/ci-local
+      # RAL-272: the README's "Try it" block, run as it's written.
+      - name: The README's Try it works
+        run: PATH="$RALLY_TEST_PG_BIN:$PATH" scripts/try-readme.sh "${CARGO_TARGET_DIR:-target}/debug/rally"
       - name: Builds without the window
         run: cargo check --no-default-features
 
