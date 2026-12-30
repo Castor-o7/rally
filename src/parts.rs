@@ -19,13 +19,13 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use crate::access::{Pairing, StateDir, write_private};
+use crate::agent::{Agent, Files, Marshal};
 use crate::home::{HOME_ENV, Home};
 use crate::launch::WATCHMAN;
-use crate::settings::{Settings, allowed_rules};
+use crate::settings::Settings;
 use crate::{backup, client, view};
 
 /// The names `rally restart` takes, in the order they start.
@@ -143,8 +143,7 @@ pub struct Wiring {
     /// Variables the session must be started without. `RALLY_DB`, left from a hand-made setup, would send every
     /// command past the service.
     pub unset: Vec<String>,
-    pub mcp_config: Option<PathBuf>,
-    pub settings: Option<PathBuf>,
+    pub files: Files,
 }
 
 /// A process we started: its number, when it started, and which program it runs.
@@ -250,8 +249,12 @@ pub fn keep_backups(home: &Home) -> Result<(), String> {
 
 /// For the agent called `who`: `watchman`, `lamplighter` or `team-1`.
 pub fn wiring(home: &Home, who: &str) -> Result<Wiring, String> {
-    let allow = Settings::load(home)?.is_some_and(|settings| settings.allow_rally_commands);
-    Set::new(home, &Programs::find()?).wiring(who, allow)
+    let settings = Settings::load(home)?.unwrap_or_default();
+    Set::new(home, &Programs::find()?).wiring(
+        &settings.agent()?,
+        who,
+        settings.allow_rally_commands,
+    )
 }
 
 /// The parts of one Rally: its folder, and the programs to run.
@@ -410,7 +413,12 @@ impl<'a> Set<'a> {
     }
 
     /// Writes the files for one agent, and gives what its session must be started with.
-    pub fn wiring(&self, who: &str, allow_rally_commands: bool) -> Result<Wiring, String> {
+    pub fn wiring(
+        &self,
+        agent: &Agent,
+        who: &str,
+        allow_rally_commands: bool,
+    ) -> Result<Wiring, String> {
         let plain = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-';
         if who.is_empty() || !who.chars().all(plain) {
             return Err(format!(
@@ -436,42 +444,24 @@ impl<'a> Set<'a> {
         let hooks_at = format!("http://{}", address(&written, "hooks")?);
         let shim = self.programs.marshal_shim.display().to_string();
 
-        // The shim reads `marshal/daemon-address` in this folder before the person's own, and before the
-        // environment. It's set for the shim alone: the agent's git and gh keep the person's settings.
-        let own_config = self.dir.join("marshal/config");
-        let mcp = json!({"mcpServers": {"marshal": {
-            "command": shim,
-            "env": {"XDG_CONFIG_HOME": own_config, "MARSHAL_DAEMON_ADDRESS": daemon, "MARSHAL_TOKEN": NO_TOKEN},
-        }}});
-        // The same hooks as Marshal's own plugin, run by the shim we brought.
-        let hook = |what: &str| json!({"type": "command", "timeout": 10, "command": format!("{} claude-hook {what}", quoted(&shim))});
-        let wait = json!({"type": "command", "asyncRewake": true, "timeout": 2_592_000,
-                          "command": format!("{} claude-hook wait", quoted(&shim))});
-        let mut settings = json!({"hooks": {
-            "SessionStart": [{"hooks": [hook("session-start"), wait]}],
-            "Stop": [{"hooks": [wait]}],
-            "StopFailure": [{"hooks": [hook("stop-failure")]}],
-            "UserPromptSubmit": [{"hooks": [hook("prompt-submit")]}],
-            "PostToolUse": [{"hooks": [hook("post-tool-use")]}],
-            "SessionEnd": [{"hooks": [hook("session-end")]}],
-        }});
-        // Marshal's plugin, if the person has it, would put this agent on their own Marshal as well.
-        let theirs: serde_json::Map<String, serde_json::Value> = marshal_plugins()
-            .into_iter()
-            .map(|plugin| (plugin, json!(false)))
-            .collect();
-        if !theirs.is_empty() {
-            settings["enabledPlugins"] = theirs.into();
-        }
-        if allow_rally_commands {
-            settings["permissions"] = json!({"allow": allowed_rules(who)});
-        }
         let dir = self.dir.join("agents");
         private_dir(&dir)?;
-        let mcp_config = dir.join(format!("{who}.mcp.json"));
-        let settings_file = dir.join(format!("{who}.settings.json"));
-        write_whole(&mcp_config, &mcp)?;
-        write_whole(&settings_file, &settings)?;
+        let marshal = Marshal {
+            shim: &shim,
+            // The shim reads `marshal/daemon-address` in this folder before the person's own, and
+            // before the environment.
+            config: &self.dir.join("marshal/config"),
+            daemon: &daemon,
+            token: NO_TOKEN,
+        };
+        let files = agent.write_files(
+            &Home::at(&self.root),
+            &self.programs.rally,
+            &dir,
+            who,
+            &marshal,
+            allow_rally_commands,
+        )?;
 
         let bin = self.programs.rally.parent().unwrap_or(Path::new("/"));
         let path = std::env::var_os("PATH").unwrap_or_default();
@@ -503,8 +493,7 @@ impl<'a> Set<'a> {
         Ok(Wiring {
             unset,
             env: env.map(|(name, value)| (name.to_owned(), value)).into(),
-            mcp_config: Some(mcp_config),
-            settings: Some(settings_file),
+            files,
         })
     }
 
@@ -1497,31 +1486,6 @@ fn major_of(postgres: &Path) -> Result<u32, String> {
         .ok_or_else(|| format!("can't tell which Postgres {} is", postgres.display()))
 }
 
-/// The person's own Marshal plugins, by the names Claude Code gives them.
-fn marshal_plugins() -> Vec<String> {
-    let dir = std::env::var_os("CLAUDE_CONFIG_DIR")
-        .map(PathBuf::from)
-        .or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".claude")));
-    let settings: Option<serde_json::Value> =
-        dir.and_then(|dir| view::read_json(&dir.join("settings.json")).ok().flatten());
-    settings
-        .as_ref()
-        .and_then(|settings| settings["enabledPlugins"].as_object())
-        .map(|plugins| {
-            plugins
-                .keys()
-                .filter(|name| name.starts_with("marshal-shim@"))
-                .cloned()
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-/// A path as one word in the shell that runs a hook.
-fn quoted(path: &str) -> String {
-    format!("'{}'", path.replace('\'', r"'\''"))
-}
-
 fn private_dir(dir: &Path) -> Result<(), String> {
     std::fs::DirBuilder::new()
         .recursive(true)
@@ -1536,7 +1500,7 @@ fn write_text(path: &Path, text: &str) -> Result<(), String> {
     std::fs::rename(&new, path).map_err(|e| format!("can't write {}: {e}", path.display()))
 }
 
-fn write_whole<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
+pub(crate) fn write_whole<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
     write_text(
         path,
         &serde_json::to_string_pretty(value).map_err(|e| e.to_string())?,

@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 /// Writes down who it is, where it runs, and its arguments, then waits as a session would.
 const CLAUDE: &str = r#"#!/bin/sh
+[ "$1" = auth ] && { echo '{"loggedIn": true}'; exit; }
 echo "$RALLY_AGENT|$PWD|$*|${CLAUDE_CODE_SESSION_ID:-}${RALLY_DB:-}" >> "$STAND_IN_LOG"
 last=
 for word in "$@"; do
@@ -367,6 +368,44 @@ fn the_lamplighter_waits_until_the_folder_is_trusted() {
     std::fs::remove_file(trial.path("cc/untrusted")).unwrap();
     std::fs::write(trial.path(&format!("cc/projects/p/{id}.jsonl")), "").unwrap();
     trial.wait_for(&["lamplighter 0", "watchman 1"]);
+}
+
+/// An agent Rally knows nothing about, started by the person's own command.
+#[test]
+fn another_agent_runs_every_role_from_its_own_command() {
+    let trial = Trial::new();
+    let program = trial.path("bin/my-agent");
+    std::fs::rename(trial.path("bin/claude"), &program).unwrap();
+    std::fs::write(
+        trial.path("h/settings.json"),
+        r#"{"teams": 1, "terminal": "none", "agent": "other", "agent_command": ["my-agent", "--say", "{start}"]}"#,
+    )
+    .unwrap();
+    trial.type_rally("one", "app");
+    trial.wait_for(&["lamplighter 0", "watchman 1"]);
+    let begun = trial.rally(&["begin", "--teams-only"]);
+    assert!(begun.status.success(), "{}", said(&begun));
+    trial.wait_for(&["lamplighter 0", "team-1 0", "watchman 1"]);
+    for start in trial.starts(3) {
+        let role = start[2]
+            .strip_prefix("--say Read ")
+            .and_then(|rest| rest.strip_suffix(" and do what it says."))
+            .unwrap_or_else(|| panic!("{start:?}"));
+        assert!(role.ends_with(&format!("/{}.md", start[0])), "{start:?}");
+        let role = std::fs::read_to_string(role).unwrap();
+        assert!(role.contains("## No messages here"), "{role}");
+        assert_eq!(start[3], "", "{start:?}");
+    }
+    // No address to write to, and a stop and start begins afresh with the same words.
+    let status = said(&trial.rally(&["status", "--json"]));
+    let status: serde_json::Value = serde_json::from_str(&status).unwrap();
+    assert!(status["agents"][0]["address"].is_null(), "{status}");
+    assert!(trial.rally(&["stop"]).status.success());
+    trial.wait_for(&[]);
+    trial.type_rally("two", "app");
+    trial.wait_for(&["lamplighter 0", "watchman 1"]);
+    let starts = trial.starts(5);
+    assert_eq!(starts[0][2], starts[3][2]);
 }
 
 /// Claude Code would ask about a folder that isn't a worktree of the project, and leave it out.
