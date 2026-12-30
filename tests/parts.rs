@@ -347,7 +347,139 @@ fn holding(dir: &Path, text: &str) -> Vec<PathBuf> {
     found
 }
 
-/// The key is in its own file and nowhere else in a Rally that ran, was backed up and stopped (RAL-291).
+/// Types at a program in a real terminal. Its arguments are pairs, what to wait for and then what to
+/// type, and the program's own after `--`. It prints all that the terminal showed.
+const TYPIST: &str = r#"
+import os, pty, select, sys
+split = sys.argv.index("--")
+turns, program = sys.argv[1:split], sys.argv[split + 1:]
+pid, terminal = pty.fork()
+if pid == 0:
+    os.execv(program[0], program)
+at = 0
+seen = b""
+def more():
+    global seen
+    if not select.select([terminal], [], [], 30)[0]:
+        sys.exit("it went quiet: " + seen.decode())
+    try:
+        got = os.read(terminal, 4096)
+    except OSError:
+        got = b""
+    seen += got
+    return got
+for wait, answer in zip(turns[::2], turns[1::2]):
+    while wait.encode() not in seen[at:]:
+        if not more():
+            sys.exit("it ended: " + seen.decode())
+    at = seen.index(wait.encode(), at) + len(wait)
+    os.write(terminal, answer.encode().decode("unicode_escape").encode())
+while more():
+    pass
+os.waitpid(pid, 0)
+sys.stdout.write(seen.decode())
+"#;
+
+/// Runs `rally` in a real terminal for a person whose Claude Code, a stand-in, isn't signed in.
+fn typed(scratch: &Scratch, root: &Path, turns: &[&str], args: &[&str]) -> String {
+    let bin = scratch.root("agent");
+    std::fs::create_dir_all(&bin).unwrap();
+    let claude = bin.join("claude");
+    std::fs::write(&claude, "#!/bin/sh\necho '{\"loggedIn\": false}'\n").unwrap();
+    std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = std::env::var_os("PATH").unwrap();
+    let path = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&path)));
+    let out = Command::new("python3")
+        .args(["-c", TYPIST])
+        .args(turns)
+        .arg("--")
+        .arg(env!("CARGO_BIN_EXE_rally"))
+        .args(args)
+        .env("PATH", path.unwrap())
+        .env("RALLY_HOME", root)
+        .env_remove("ANTHROPIC_API_KEY")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap()
+}
+
+#[test]
+fn stopping_setup_says_so_and_keeps_the_answers_and_a_key_can_be_changed() {
+    let scratch = Scratch::new();
+    let root = scratch.root("one");
+    let home = Home::at(&root);
+    // Ctrl+D, q, and Ctrl+C where typing is hidden.
+    for (turns, args) in [
+        (
+            &[
+                "no key > ",
+                "\\n",
+                "window > ",
+                "background\\n",
+                "4 > ",
+                "\\x04",
+            ][..],
+            &[][..],
+        ),
+        (&["no key > ", "\\n", "background > ", "q\\n"], &[]),
+        (&["no key > ", "\\x03"], &[]),
+    ] {
+        let shown = typed(&scratch, &root, turns, args);
+        assert!(
+            shown.contains("Rally hasn't started. Your answers so far are kept"),
+            "{shown}"
+        );
+        assert!(!root.join("settings.json").exists());
+    }
+    // Finished, but with no way in for the agent, nothing starts.
+    let all = [
+        "no key > ",
+        "\\n",
+        "background > ",
+        "\\n",
+        "4 > ",
+        "2\\n",
+        "no > ",
+        "\\n",
+    ];
+    let shown = typed(&scratch, &root, &all, &[]);
+    assert!(
+        shown.contains("still needs a way in, so Rally hasn't started"),
+        "{shown}"
+    );
+    assert!(root.join("settings.json").exists() && !root.join("parts").exists());
+
+    let kept = || {
+        rally::key::read(&home, "claude")
+            .unwrap()
+            .map(|key| key.reveal().to_owned())
+    };
+    let asks = "it is > ";
+    let shown = typed(&scratch, &root, &[asks, "sk-made-up-1\\n"], &["key"]);
+    assert!(
+        !shown.contains("sk-made-up-1") && shown.contains("Key taken"),
+        "{shown}"
+    );
+    assert_eq!(kept().as_deref(), Some("sk-made-up-1"));
+    typed(&scratch, &root, &[asks, "\\n"], &["key"]);
+    typed(&scratch, &root, &[asks, "sk-made-up-2\\n"], &["key"]);
+    assert_eq!(kept().as_deref(), Some("sk-made-up-2"));
+    let shown = typed(&scratch, &root, &[asks, "remove\\n"], &["key"]);
+    assert!(shown.contains("removed") && kept().is_none(), "{shown}");
+    let shown = typed(&scratch, &root, &[], &["key", "sk-made-up-3"]);
+    assert!(
+        shown.contains("alone") && !shown.contains("sk-made-up-3"),
+        "{shown}"
+    );
+}
+
+/// A key given to setup is in its own file and nowhere else in a Rally that ran, was backed up and
+/// stopped (RAL-291).
 #[test]
 fn an_agents_key_is_found_in_its_own_file_only() {
     const MADE_UP: &str = "sk-made-up-for-the-leak-search-8261";
@@ -355,8 +487,23 @@ fn an_agents_key_is_found_in_its_own_file_only() {
     let root = scratch.root("one");
     let home = Home::at(&root);
     let set = Stop(scratch.set("one"));
+    let key = format!("{MADE_UP}\\n");
+    let turns = [
+        "no key > ",
+        &key,
+        "window > ",
+        "\\n",
+        "4 > ",
+        "\\n",
+        "no > ",
+        "yes\\n",
+    ];
+    let shown = typed(&scratch, &root, &turns, &["setup"]);
+    assert!(
+        shown.contains("Saved.") && !shown.contains(MADE_UP),
+        "{shown}"
+    );
     set.0.start().unwrap();
-    rally::key::save(&home, "claude", &rally::key::Key::new(MADE_UP).unwrap()).unwrap();
     let wiring = set.0.wiring("team-1", true).unwrap();
     for (name, value) in &wiring.env {
         assert!(!value.contains(MADE_UP), "{name}");
@@ -381,6 +528,14 @@ fn an_agents_key_is_found_in_its_own_file_only() {
         !ok && !out.contains(MADE_UP) && !err.contains(MADE_UP),
         "{out}{err}"
     );
+
+    // Another agent finds it in the variable it reads, and nothing but its name is on a command line.
+    let run = format!(
+        "{}; true",
+        helper.replace("read-key claude", "with-key claude MY_KEY -- /usr/bin/env")
+    );
+    let (_, out, _) = ran(&run);
+    assert!(out.contains(&format!("MY_KEY={MADE_UP}")), "{out}");
 
     // Something recorded, and every part given the time to write what it writes.
     assert!(rally(&set.0, "team-1", &["records"]).0);

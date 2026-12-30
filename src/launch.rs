@@ -101,6 +101,7 @@ pub fn start(home: &Home) -> Result<(), String> {
             None => return Ok(()),
         },
     };
+    setup::check_way_in(home)?;
     let (project, new) = {
         let _lock = Lock::take(home)?;
         let tmux = Tmux::new(home)?;

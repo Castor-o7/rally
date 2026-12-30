@@ -126,6 +126,29 @@ pub fn remove(home: &Home, agent: &str) -> Result<bool, String> {
     }
 }
 
+/// Becomes `command`, with the key kept for `agent` in `variable`. It returns only why it couldn't.
+/// The commands an agent started this way runs have the variable too.
+pub fn become_with_key(
+    home: &Home,
+    agent: &str,
+    variable: &str,
+    command: &[std::ffi::OsString],
+) -> String {
+    let (Some(program), key) = (command.first(), read(home, agent)) else {
+        return "there's no command to start".to_owned();
+    };
+    let mut run = std::process::Command::new(program);
+    run.args(&command[1..]);
+    match key {
+        Ok(Some(key)) => run.env(variable, key.reveal()),
+        // Without one, it finds its own way in or says that it can't.
+        Ok(None) => &mut run,
+        Err(why) => return why,
+    };
+    let why = std::os::unix::process::CommandExt::exec(&mut run);
+    format!("couldn't start {}: {why}", program.display())
+}
+
 /// The command line an agent's own settings name, which prints the key kept for `agent`. It holds
 /// where the key is, never the key.
 pub fn helper(home: &Home, rally: &std::path::Path, agent: &str) -> String {

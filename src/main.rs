@@ -168,6 +168,22 @@ enum Command {
         #[arg(long)]
         yes: bool,
     },
+    /// Add, replace or remove your agent's API key. It asks for the key, and shows nothing as you
+    /// type.
+    Key {
+        /// Nothing goes here: this is only to refuse a key without showing it again.
+        #[arg(hide = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        nothing: Vec<String>,
+    },
+    /// Start a command with an agent's API key in the variable it reads. The key is on no command
+    /// line this way (RAL-291).
+    #[command(hide = true)]
+    WithKey {
+        agent: String,
+        variable: String,
+        #[arg(last = true, required = true)]
+        command: Vec<std::ffi::OsString>,
+    },
     /// Print the API key kept for an agent. Claude Code runs this itself, from the settings Rally
     /// gives its sessions (RAL-291).
     #[command(hide = true)]
@@ -1465,6 +1481,24 @@ fn launcher(command: Option<&Command>, with_db: bool) -> Option<Result<(), Strin
             // Settings that can't be read are what `setup` is there to replace.
             setup::run(home, Settings::load(home).unwrap_or_default()).map(drop)
         }),
+        Some(Command::Key { nothing }) => run(&|home| {
+            if !nothing.is_empty() {
+                return Err(
+                    "type `rally key` alone, and it asks for the key. If that was your key, \
+                            it's now in your shell's history"
+                        .to_owned(),
+                );
+            }
+            if !launch::at_a_terminal() {
+                return Err("`rally key` asks for the key, so type it in a terminal".to_owned());
+            }
+            setup::change_key(home)
+        }),
+        Some(Command::WithKey {
+            agent,
+            variable,
+            command,
+        }) => run(&|home| Err(key::become_with_key(home, agent, variable, command))),
         Some(Command::ReadKey { agent }) => run(&|home| {
             let key = key::read(home, agent)?
                 .ok_or("Rally has no API key for this agent. Type `rally key` to add one")?;
@@ -5108,6 +5142,8 @@ fn run(cli: Cli, command: Command) -> Result<String, Box<dyn std::error::Error>>
     let mut submit_diff: Option<Result<rally::ledger::SubmitDiff, String>> = None;
     let (kind, body) = match command {
         Command::Setup { .. }
+        | Command::Key { .. }
+        | Command::WithKey { .. }
         | Command::ReadKey { .. }
         | Command::Attach { .. }
         | Command::Status { .. }
