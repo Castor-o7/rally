@@ -139,6 +139,30 @@ pub fn parse(evidence: &str) -> Result<(String, String), String> {
     Ok((repo.to_owned(), commit.to_ascii_lowercase()))
 }
 
+/// What evidence starts with when its commit is in a local repository, not one on GitHub
+/// (RAL-278): `local:<name>@<full commit>`.
+pub const LOCAL: &str = "local:";
+
+/// The repository's name and the commit, from `local:<name>@<full commit>`.
+pub fn parse_local(evidence: &str) -> Option<(String, String)> {
+    let (name, commit) = evidence.trim().strip_prefix(LOCAL)?.rsplit_once('@')?;
+    let name_ok = !name.is_empty()
+        && name.len() <= 100
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
+    (name_ok && crate::ledger::is_full_commit(commit))
+        .then(|| (name.to_owned(), commit.to_ascii_lowercase()))
+}
+
+/// The commit evidence names, on GitHub or in a local repository, if it names one.
+pub fn commit_of(evidence: &str) -> Option<String> {
+    parse(evidence)
+        .ok()
+        .or_else(|| parse_local(evidence))
+        .map(|(_, commit)| commit)
+}
+
 /// Whether `text` names `story` as a whole word: `RAL-5`, but not `RAL-50` or `XRAL-5`.
 pub fn names(text: &str, story: &str) -> bool {
     text.match_indices(story).any(|(at, _)| {
@@ -169,6 +193,15 @@ pub trait Forge {
 /// Checks `evidence` for `story` once. CI may still be pending; the caller decides whether to
 /// check again. `forge` is `None` without a token, and then nothing is asked of GitHub.
 pub fn check(forge: Option<&dyn Forge>, story: &str, evidence: &str) -> Outcome {
+    if let Some((name, commit)) = parse_local(evidence) {
+        return Outcome {
+            commit: Some(commit),
+            ..Outcome::not_checked(format!(
+                "not checked against GitHub: the commit is in a local repository, {name}, which \
+                 the service can't read"
+            ))
+        };
+    }
     let (repo, commit) = match parse(evidence) {
         Ok(parsed) => parsed,
         Err(reason) => return Outcome::not_checked(reason),
@@ -2304,5 +2337,34 @@ mod tests {
     fn the_real_client_only_talks_to_the_api_host() {
         let github = GitHub::new("t".into());
         assert_eq!(github.base, "https://api.github.com");
+    }
+
+    /// RAL-278: a commit in a local repository is said to be one, and GitHub isn't asked.
+    #[test]
+    fn a_local_commit_is_recorded_as_not_checked_against_github() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let evidence = format!("local:my-app@{sha}");
+        assert_eq!(
+            parse_local(&evidence),
+            Some(("my-app".into(), sha.to_owned()))
+        );
+        assert_eq!(commit_of(&evidence).as_deref(), Some(sha));
+        assert_eq!(commit_of(&format!("o/r@{sha}")).as_deref(), Some(sha));
+        for bad in [
+            "local:my-app@0123456".to_owned(),
+            format!("local:@{sha}"),
+            format!("local:a b@{sha}"),
+            format!("local:a/b@{sha}"),
+            format!("my-app@{sha}"),
+        ] {
+            assert_eq!(commit_of(&bad), None, "{bad}");
+        }
+        let outcome = check(None, "APP-1", &evidence);
+        assert!(!outcome.checkable && outcome.is_final());
+        assert_eq!(outcome.commit.as_deref(), Some(sha));
+        assert_eq!((outcome.exists, outcome.ci), (None, None));
+        let reason = outcome.reason.unwrap();
+        assert!(reason.starts_with("not checked against GitHub"), "{reason}");
+        assert!(reason.contains("my-app"), "{reason}");
     }
 }

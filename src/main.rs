@@ -343,12 +343,17 @@ enum Command {
     /// The pushed head of the branch checked out here, as `owner/repo@<full sha>` (RAL-242): paste
     /// it into `--evidence` or a message rather than typing a sha. Read from the remote with
     /// `git ls-remote`; refused when HEAD is detached, the branch isn't pushed, or the branch here
-    /// and there differ. Read-only; needs no pairing.
+    /// and there differ. In a repository that isn't on GitHub, the commit checked out here, as
+    /// `local:<folder>@<full sha>` (RAL-278). Read-only; needs no pairing.
     Head {
         /// The remote to read. Without it: the branch's upstream, else the one remote that's a
-        /// Castor-o7 repository (refused if there are two), else origin.
+        /// Castor-o7 repository (refused if there are two), else origin, else the only one.
         #[arg(long)]
         remote: Option<String>,
+        /// Name the commit here without pushing it, as `local:<folder>@<full sha>`, though the
+        /// repository is on GitHub. Rally then can't check it there, and says so.
+        #[arg(long, conflicts_with = "remote")]
+        local: bool,
     },
     /// For the operator: show the service's GitHub token can't merge (RAL-18). Reads pull request
     /// --pull, which must be already merged or closed, then tries to merge it naming a head no
@@ -1327,8 +1332,8 @@ fn main() -> ExitCode {
         session_start(cli.config.clone(), team.as_deref(), *verbose, harness, who);
         return ExitCode::SUCCESS;
     }
-    if let Command::Head { remote } = &cli.command {
-        return match rally::head::head(Path::new("."), remote.as_deref()) {
+    if let Command::Head { remote, local } = &cli.command {
+        return match rally::head::head(Path::new("."), remote.as_deref(), *local) {
             Ok(out) => {
                 println!("{}", escape_for_terminal(&out));
                 ExitCode::SUCCESS
@@ -2186,10 +2191,14 @@ fn check_evidence(
 
 /// Why `evidence` won't do for `story`, if it won't (RAL-71).
 fn evidence_problem(story: &str, evidence: &str, projects: &[Project]) -> Option<String> {
-    const FORM: &str = "write it as owner/repo@<full commit>, such as \
-                        Castor-o7/rally@<40 hex digits from git rev-parse HEAD>";
+    const FORM: &str = "write it as `rally head` prints it: owner/repo@<full commit>, or \
+                        local:<folder>@<full commit> for a repository that isn't on GitHub";
     let (repo, _) = match rally::evidence::parse(evidence) {
         Ok(parsed) => parsed,
+        // A commit in a local repository (RAL-278), which must be this folder's.
+        Err(_) if let Some((_, commit)) = rally::evidence::parse_local(evidence) => {
+            return local_commit_problem(&commit);
+        }
         Err(why) => return Some(format!("{why}: {FORM}, or give --not-checkable")),
     };
     let prefix = story.split_once('-').map_or(story, |(prefix, _)| prefix);
@@ -2205,6 +2214,18 @@ fn evidence_problem(story: &str, evidence: &str, projects: &[Project]) -> Option
         ));
     }
     None
+}
+
+/// Why `commit`, from a local repository, can't be recorded from this folder, if it can't
+/// (RAL-278): the service can't see it, so the only check there is is that it's here.
+fn local_commit_problem(commit: &str) -> Option<String> {
+    let here = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    (!rally::merge_check::has_commit(&here, commit)).then(|| {
+        format!(
+            "this folder's git repository has no commit {commit}: run this in the project, or in a \
+             worktree of it"
+        )
+    })
 }
 
 /// `owner/repo` from a github.com remote URL, in https or ssh form.
@@ -5483,6 +5504,16 @@ fn run(cli: Cli) -> Result<String, Box<dyn std::error::Error>> {
             team,
             part,
         } => {
+            // Nobody else can say whether a local commit is real, so it's looked for here
+            // (RAL-278). Evidence that can't be read leaves the refusing to the service.
+            let backend = config_path(cli.config.clone())
+                .and_then(|config| Backend::choose(location.as_ref(), &config, false));
+            if let Ok(evidence) = story_evidence(&backend, &story, part)
+                && rally::evidence::parse_local(&evidence).is_some()
+                && let Some(problem) = local_commit_problem(&commit)
+            {
+                return Err(problem.into());
+            }
             let mut body =
                 json!({"change": "verify", "story": story, "note": note, "commit": commit});
             if let Some(team) = team {
@@ -6500,7 +6531,11 @@ fn merge_notes(
         Ok(standings) => json!(rally::merge_notes::conditions_at_merge(&standings, story)),
         Err(error) => json!({"unread": error}),
     };
-    let repo = story_repo(&backend, story);
+    let repo = story_evidence(&backend, story, None).and_then(|evidence| {
+        rally::evidence::parse(&evidence)
+            .map(|(repo, _)| repo)
+            .map_err(|_| "the story's evidence names no GitHub repository".to_owned())
+    });
     out["ci"] = rally::merge_notes::ci_note(repo.and_then(|repo| {
         rally::merge_notes::ci_waiting(
             || web::ci_state(&repo, commit),
@@ -6511,10 +6546,11 @@ fn merge_notes(
     }));
 }
 
-/// The repository a story's work is in: its newest submission's evidence names it.
-fn story_repo(
+/// A story's newest submission's evidence, or its part `part`'s; empty if there's none.
+fn story_evidence(
     backend: &Result<Backend, Box<dyn std::error::Error>>,
     story: &str,
+    part: Option<u32>,
 ) -> Result<String, String> {
     let detail = backend.as_ref().map_err(|e| e.to_string()).and_then(|b| {
         let id = story.to_owned();
@@ -6526,17 +6562,18 @@ fn story_repo(
         )
         .map_err(|e| e.to_string())
     })?;
-    let evidence = detail["detail"]["history"]
+    Ok(detail["detail"]["history"]
         .as_array()
         .into_iter()
         .flatten()
         .rev()
-        .find(|entry| entry["change"]["change"] == "submit")
+        .find(|entry| {
+            entry["change"]["change"] == "submit"
+                && part.is_none_or(|part| entry["change"]["part"] == part)
+        })
         .and_then(|entry| entry["change"]["evidence"].as_str())
-        .unwrap_or_default();
-    rally::evidence::parse(evidence)
-        .map(|(repo, _)| repo)
-        .map_err(|_| "the story's evidence names no repository".to_owned())
+        .unwrap_or_default()
+        .to_owned())
 }
 
 /// Whether `commit` is on the default branch of the story's repository (RAL-220): this folder's
@@ -6548,8 +6585,14 @@ fn merge_reach(
     commit: &str,
 ) -> rally::merge_check::Reach {
     let backend = Backend::choose(location, config, false);
-    let repo = story_repo(&backend, story).ok();
+    let evidence = story_evidence(&backend, story, None).unwrap_or_default();
+    let repo = rally::evidence::parse(&evidence).ok().map(|(repo, _)| repo);
     let here = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    // Work named by a local commit lands on the local default branch (RAL-278).
+    if rally::evidence::parse_local(&evidence).is_some() {
+        return rally::merge_check::local_only(&here, commit)
+            .unwrap_or_else(rally::merge_check::Reach::Unknown);
+    }
     rally::merge_check::reach(
         || rally::merge_check::local(&here, repo.as_deref(), commit),
         || match &repo {

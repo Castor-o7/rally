@@ -38,10 +38,24 @@ A check is never rewritten. When one is wrong, such as `exists: false` from befo
 before RAL-132, anyone can say so with `rally correct <STORY> --corrects <check record> --note "..."`. The story
 list gives the corrections beside the check, declared, and the viewer shows them after it (RAL-134).
 
+## A repository that isn't on GitHub (RAL-278)
+
+`rally head` prints `local:<folder>@<full commit>` in a repository with no GitHub remote, and `rally head --local`
+prints it anywhere, for work that isn't pushed. The folder is the repository's own, the same from each of its
+worktrees. That's accepted as evidence without `--not-checkable`, and:
+
+- `rally submit`, `rally amend` and `rally verify` refuse a commit that isn't in the repository they're run in. This
+  is the command's own check, on the machine it runs on. The service can't repeat it.
+- The service asks GitHub nothing, and records an `evidence_check` with `checkable: false`, the commit, and the reason
+  "not checked against GitHub: the commit is in a local repository". It says nothing of CI.
+- `rally merge` looks for the commit on the repository's own `main`, or `master`, and fetches nothing.
+
+A service older than RAL-278 records such evidence as not checkable, without the commit.
+
 ## At submit, and correcting it (RAL-71)
 
 `rally submit` and `rally amend` check the evidence before anything is written: it must be
-`owner/repo@<full commit>`, and when the projects list (`--projects`, or `RALLY_PROJECTS`, or the defaults)
+`owner/repo@<full commit>` (or a local commit, above), and when the projects list (`--projects`, or `RALLY_PROJECTS`, or the defaults)
 has the story's prefix, the repository must be that project's, compared without case. A refusal says what to
 write. Evidence that really can't take that form, such as work outside GitHub, is recorded with
 `--not-checkable`, and the service's check then records it as not checkable.

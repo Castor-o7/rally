@@ -114,6 +114,39 @@ pub fn local(dir: &Path, repo: Option<&str>, commit: &str) -> Answer {
     }
 }
 
+/// [`local`] for work named by a local commit (RAL-278), against the repository's own `main`, or
+/// `master`, with no remote read.
+pub fn local_only(dir: &Path, commit: &str) -> Answer {
+    if git_text(dir, &["rev-parse", "--git-dir"]).is_none() {
+        return Err("this folder isn't a git checkout".to_owned());
+    }
+    let branch = ["main", "master"]
+        .into_iter()
+        .find(|branch| {
+            let name = format!("refs/heads/{branch}");
+            git_text(dir, &["rev-parse", "--verify", "-q", &name]).is_some()
+        })
+        .ok_or("this repository has no main or master branch")?;
+    let head = format!("refs/heads/{branch}");
+    let how = "git merge-base, in this local repository";
+    let branch = branch.to_owned();
+    match git(dir, &["merge-base", "--is-ancestor", commit, &head])
+        .output()
+        .map_err(|e| format!("git can't run: {e}"))?
+        .status
+        .code()
+    {
+        Some(0) => Ok(Reach::OnDefault { branch, how }),
+        Some(1) => Ok(Reach::NotOnDefault { branch, how }),
+        _ => Err(format!("this checkout doesn't have {commit}")),
+    }
+}
+
+/// Whether the repository at `dir` has `commit` (RAL-278).
+pub fn has_commit(dir: &Path, commit: &str) -> bool {
+    git_text(dir, &["cat-file", "-e", &format!("{commit}^{{commit}}")]).is_some()
+}
+
 /// The checkout at `dir`'s default branch, as `<remote>/<branch>` and `<branch>`, fetched, from
 /// the remote that is `repo` (or `rally head`'s remote, when `repo` is `None`).
 fn fetched_default(dir: &Path, repo: Option<&str>) -> Result<(String, String), String> {

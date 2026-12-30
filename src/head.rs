@@ -33,7 +33,7 @@ fn repo_of(dir: &Path, remote: &str) -> Option<String> {
 
 /// Which remote to read: `--remote`; else the branch's upstream; else the one remote that's a
 /// Castor-o7 repository (teams name it `origin` or `castor`), refusing if there are two; else
-/// `origin`.
+/// `origin`; else the only remote there is (RAL-278).
 pub(crate) fn choose_remote(
     dir: &Path,
     branch: &str,
@@ -61,9 +61,15 @@ pub(crate) fn choose_remote(
     match castor.as_slice() {
         [one] => Ok((*one).clone()),
         [] if remotes.iter().any(|r| r == "origin") => Ok("origin".to_owned()),
-        [] => Err(format!(
-            "{branch} has no upstream and no remote is a Castor-o7 repository; name one with --remote"
-        )),
+        [] => match remotes.as_slice() {
+            [only] => Ok(only.clone()),
+            [] => Err("this repository has no remote".to_owned()),
+            many => Err(format!(
+                "{branch} has no upstream, and there are {} remotes ({}); name one with --remote",
+                many.len(),
+                many.join(", ")
+            )),
+        },
         many => Err(format!(
             "{branch} has no upstream, and {} remotes are Castor-o7 repositories ({}); name one \
              with --remote",
@@ -76,8 +82,52 @@ pub(crate) fn choose_remote(
     }
 }
 
-/// The pushed head of the branch checked out in `dir`, as `owner/repo@<full sha>`; or why not.
-pub fn head(dir: &Path, remote: Option<&str>) -> Result<String, String> {
+/// Whether any remote of the checkout at `dir` is a GitHub repository.
+fn on_github(dir: &Path) -> Result<bool, String> {
+    Ok(git(dir, &["remote"])?
+        .lines()
+        .any(|remote| repo_of(dir, remote).is_some()))
+}
+
+/// The commit checked out in `dir`, as `local:<folder>@<full sha>` (RAL-278), for a repository
+/// that isn't on GitHub or work that isn't pushed. The folder is the repository's own, the same
+/// from each of its worktrees.
+fn local_head(dir: &Path) -> Result<String, String> {
+    let sha = git(dir, &["rev-parse", "--verify", "-q", "HEAD"])
+        .map_err(|_| "this repository has no commit yet: commit first".to_owned())?;
+    let common = git(
+        dir,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )?;
+    let common = Path::new(&common);
+    let folder = if common.file_name().is_some_and(|name| name == ".git") {
+        common.parent().and_then(Path::file_name)
+    } else {
+        common.file_stem()
+    };
+    let name: String = folder
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default()
+        .chars()
+        .map(|c| match c {
+            c if c.is_ascii_alphanumeric() || "-_.".contains(c) => c,
+            _ => '-',
+        })
+        .take(100)
+        .collect();
+    let name = if name.is_empty() { "repository" } else { &name };
+    Ok(format!("{}{name}@{sha}", crate::evidence::LOCAL))
+}
+
+/// The pushed head of the branch checked out in `dir`, as `owner/repo@<full sha>`; or why not. With
+/// `local`, or with no remote named and none on GitHub, the commit here, as
+/// `local:<folder>@<full sha>` (RAL-278).
+pub fn head(dir: &Path, remote: Option<&str>, local: bool) -> Result<String, String> {
+    git(dir, &["rev-parse", "--git-dir"])
+        .map_err(|_| "this folder isn't in a git repository".to_owned())?;
+    if local || (remote.is_none() && !on_github(dir)?) {
+        return local_head(dir);
+    }
     let branch = git(dir, &["symbolic-ref", "-q", "--short", "HEAD"])
         .ok()
         .filter(|b| !b.is_empty())
@@ -107,7 +157,7 @@ pub fn head(dir: &Path, remote: Option<&str>) -> Result<String, String> {
             let (sha, name) = line.split_once(char::is_whitespace)?;
             (name.trim() == there).then(|| sha.to_owned())
         })
-        .ok_or_else(|| format!("{branch} isn't on {remote} ({repo}) yet: push it first"))?;
+        .ok_or_else(|| format!("{branch} isn't on {remote} ({repo}) yet: push it first, or name the commit here with --local"))?;
     if pushed != local {
         return Err(format!(
             "{branch} is at {local} here, but {remote} ({repo}) has {pushed}: push (or pull) \
@@ -167,7 +217,7 @@ mod tests {
             "origin",
         );
         run(&work, &["switch", "-q", "-c", "ral-1"]);
-        let err = head(&work, None).unwrap_err();
+        let err = head(&work, None, false).unwrap_err();
         assert!(
             err.contains("isn't on origin (Castor-o7/rally) yet"),
             "{err}"
@@ -175,11 +225,14 @@ mod tests {
 
         run(&work, &["push", "-q", "origin", "ral-1"]);
         let sha = run(&work, &["rev-parse", "HEAD"]);
-        assert_eq!(head(&work, None).unwrap(), format!("Castor-o7/rally@{sha}"));
+        assert_eq!(
+            head(&work, None, false).unwrap(),
+            format!("Castor-o7/rally@{sha}")
+        );
 
         // Committed, not pushed: the head here isn't the one GitHub has.
         run(&work, &["commit", "-q", "--allow-empty", "-m", "two"]);
-        let err = head(&work, None).unwrap_err();
+        let err = head(&work, None, false).unwrap_err();
         assert!(
             err.contains(&format!("origin (Castor-o7/rally) has {sha}")),
             "{err}"
@@ -188,13 +241,17 @@ mod tests {
         run(&work, &["push", "-q", "origin", "ral-1"]);
         run(&work, &["reset", "-q", "--hard", "HEAD~1"]);
         assert!(
-            head(&work, None)
+            head(&work, None, false)
                 .unwrap_err()
                 .contains("push (or pull) first")
         );
 
         run(&work, &["checkout", "-q", "--detach"]);
-        assert!(head(&work, None).unwrap_err().contains("HEAD is detached"));
+        assert!(
+            head(&work, None, false)
+                .unwrap_err()
+                .contains("HEAD is detached")
+        );
     }
 
     #[test]
@@ -211,11 +268,11 @@ mod tests {
         run(&work, &["push", "-q", "castor", "mar-1"]);
         let sha = run(&work, &["rev-parse", "HEAD"]);
         assert_eq!(
-            head(&work, None).unwrap(),
+            head(&work, None, false).unwrap(),
             format!("Castor-o7/marshal@{sha}")
         );
         // Named: that one, even when it's not Castor-o7's.
-        let err = head(&work, Some("origin")).unwrap_err();
+        let err = head(&work, Some("origin"), false).unwrap_err();
         assert!(
             err.contains("isn't on origin (ignition-is-go/marshal)"),
             "{err}"
@@ -227,7 +284,7 @@ mod tests {
             "https://github.com/Castor-o7/marshal-fork.git",
             "mine",
         );
-        let err = head(&work, None).unwrap_err();
+        let err = head(&work, None, false).unwrap_err();
         assert!(
             err.contains("2 remotes are Castor-o7 repositories (castor, mine)"),
             "{err}"
@@ -239,8 +296,64 @@ mod tests {
             &["branch", "-q", "--set-upstream-to", "castor/mar-1"],
         );
         assert_eq!(
-            head(&work, None).unwrap(),
+            head(&work, None, false).unwrap(),
             format!("Castor-o7/marshal@{sha}")
+        );
+    }
+
+    /// RAL-278: a repository with no remote, or none on GitHub, names the commit it has, the same
+    /// from any worktree; one on GitHub does so only when asked.
+    #[test]
+    fn a_repository_not_on_github_gives_its_local_commit() {
+        let top = tempfile::tempdir().unwrap();
+        assert!(
+            head(top.path(), None, false)
+                .unwrap_err()
+                .contains("isn't in a git repository")
+        );
+        let work = top.path().join("my app");
+        std::fs::create_dir_all(&work).unwrap();
+        run(&work, &["init", "-q", "-b", "main"]);
+        assert!(
+            head(&work, None, false)
+                .unwrap_err()
+                .contains("no commit yet")
+        );
+        run(&work, &["commit", "-q", "--allow-empty", "-m", "one"]);
+        let sha = run(&work, &["rev-parse", "HEAD"]);
+        let local = format!("local:my-app@{sha}");
+        assert_eq!(head(&work, None, false).unwrap(), local);
+
+        let tree = top.path().join("team-1");
+        run(
+            &work,
+            &["worktree", "add", "-q", "--detach", tree.to_str().unwrap()],
+        );
+        assert_eq!(head(&tree, None, false).unwrap(), local);
+
+        run(
+            &work,
+            &["remote", "add", "lab", "https://gitlab.com/a/b.git"],
+        );
+        assert_eq!(head(&work, None, false).unwrap(), local);
+
+        // Anyone's GitHub repository, whatever the remote is called.
+        let top = tempfile::tempdir().unwrap();
+        let work = setup(top.path(), "https://github.com/someone/app.git", "hub");
+        let sha = run(&work, &["rev-parse", "HEAD"]);
+        let err = head(&work, None, false).unwrap_err();
+        assert!(
+            err.contains("isn't on hub (someone/app) yet") && err.contains("--local"),
+            "{err}"
+        );
+        assert_eq!(
+            head(&work, None, true).unwrap(),
+            format!("local:work@{sha}")
+        );
+        run(&work, &["push", "-q", "hub", "main"]);
+        assert_eq!(
+            head(&work, None, false).unwrap(),
+            format!("someone/app@{sha}")
         );
     }
 }
