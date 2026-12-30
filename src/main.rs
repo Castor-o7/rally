@@ -6683,8 +6683,6 @@ fn now_ms() -> Result<i64, Box<dyn std::error::Error>> {
 mod tests {
     use super::*;
 
-    /// RAL-244: a 429 after the client's one wait is said as the rate limit, with when to retry;
-    /// any other refusal isn't.
     /// A command renamed here would quietly go back to asking.
     #[test]
     fn every_command_agents_may_run_unasked_exists() {
@@ -6701,6 +6699,8 @@ mod tests {
         }
     }
 
+    /// RAL-244: a 429 after the client's one wait is said as the rate limit, with when to retry;
+    /// any other refusal isn't.
     #[test]
     fn a_rate_limited_error_says_when_to_retry() {
         let refused = |status, retry_after_ms| rally::retry::Refused {
