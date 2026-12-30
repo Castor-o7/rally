@@ -243,6 +243,18 @@ fn rally_starts_reattaches_begins_and_stops() {
     );
     assert_ne!(starts[2][1], starts[3][1]);
 
+    // The Watchman has a checkout of its own to read work in, and knows where to write to a team.
+    let check = starts[0][2].split("--add-dir ").nth(1).unwrap();
+    let check = Path::new(check.split(' ').next().unwrap());
+    assert!(is_in(&check.display().to_string(), &copies) && check.join(".git").exists());
+    let status = said(&trial.rally(&["status", "--json"]));
+    let status: serde_json::Value = serde_json::from_str(&status).unwrap();
+    let address = status["agents"][1]["address"].as_str().unwrap();
+    assert!(
+        starts[2][2].contains(address),
+        "{address} isn't team-1's: {starts:?}"
+    );
+
     // One closed by hand is the only one brought back, in its own conversation.
     let killed = Command::new("tmux")
         .arg("-S")
