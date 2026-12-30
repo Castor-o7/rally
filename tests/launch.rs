@@ -534,12 +534,29 @@ fn a_folder_with_no_repository_starts_without_a_checkout() {
 }
 
 #[test]
-fn rally_with_no_one_there_prints_its_help_and_starts_nothing() {
+fn rally_with_no_terminal_says_so_in_a_few_lines_and_starts_nothing() {
     let trial = Trial::new();
+    let before = std::fs::read_dir(trial.path("h")).map(Iterator::count).ok();
     let out = trial.rally(&[]);
     assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty(), "{}", said(&out));
+    let words = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        words.starts_with("Rally needs a terminal of its own"),
+        "{words}"
+    );
+    assert!(words.lines().count() <= 12, "{words}");
+    for command in ["status", "view", "stop", "setup", "key", "--help"] {
+        assert!(words.contains(&format!("  rally {command} ")), "{words}");
+    }
+    assert!(!trial.path("h/sessions").exists() && !trial.path("h/parts").exists());
+    let after = std::fs::read_dir(trial.path("h")).map(Iterator::count).ok();
+    assert_eq!(before, after, "it made something");
+
+    // An option with no command is another mistake, which the help answers as before.
+    let out = trial.rally(&["--as", "someone"]);
+    assert_eq!(out.status.code(), Some(2));
     assert!(said(&out).contains("Usage: rally"), "{}", said(&out));
-    assert!(!trial.path("h/sessions").exists());
 }
 
 /// Someone may also have a pairing of their own, with a ledger that isn't this Rally's.
