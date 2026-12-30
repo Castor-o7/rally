@@ -2619,3 +2619,42 @@ fn submit_warns_when_the_evidence_reverts_mains_recent_merge() {
         "{said}"
     );
 }
+
+/// RAL-279: `rally show | head` ends quietly once `head` has gone, rather than in a panic, on
+/// either stream, and an output that can't be written for another reason still fails.
+#[test]
+fn a_reader_that_has_gone_is_not_a_fault() {
+    let db = Ledger::new();
+    ok(&db, "rally", &["ready", "RAL-1"]);
+    let gone = || {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        writer
+    };
+    let out = rally_command(&db, "rally", &["show"])
+        .stdout(gone())
+        .output()
+        .unwrap();
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{error}");
+    assert!(!error.contains("panicked"), "{error}");
+
+    // The error stream too, as with `2>&1 | head`: the command fails for its own reason (1), not
+    // with a panic's 101.
+    let status = rally_command(&db, "rally", &["show", "RAL-404"])
+        .stdout(gone())
+        .stderr(gone())
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(1));
+
+    if let Ok(full) = std::fs::OpenOptions::new().write(true).open("/dev/full") {
+        let out = rally_command(&db, "rally", &["show"])
+            .stdout(full)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(error.contains("can't write the output"), "{error}");
+    }
+}

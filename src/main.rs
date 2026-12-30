@@ -25,6 +25,34 @@ use rally::web::{
 };
 use rally::window;
 
+/// The standard `println!`, but a reader that has gone, as in `rally show | head`, isn't a fault
+/// (RAL-279): what's left is dropped, and the command ends as it would have. Any other failure,
+/// such as a full disk, is said, and the command fails.
+macro_rules! println {
+    ($($arg:tt)*) => {
+        out(format_args!($($arg)*))
+    };
+}
+
+/// The standard `eprintln!`, without its panic when nobody is reading (RAL-279).
+macro_rules! eprintln {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($arg)*);
+    }};
+}
+
+fn out(text: std::fmt::Arguments) {
+    use std::io::Write as _;
+    let mut stdout = std::io::stdout().lock();
+    if let Err(error) = writeln!(stdout, "{text}").and_then(|()| stdout.flush())
+        && error.kind() != std::io::ErrorKind::BrokenPipe
+    {
+        eprintln!("rally: can't write the output: {error}");
+        std::process::exit(1);
+    }
+}
+
 /// A ledger of progress for a team of agents.
 #[derive(Parser)]
 #[command(version = rally::version())]
