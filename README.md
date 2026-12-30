@@ -1,5 +1,89 @@
 # Rally
 
+Rally runs a team of coding agents on your project and shows you, in one place, what each is doing, what's finished,
+and what needs you.
+
+You type `rally` in your project's folder, and tell one agent, the Watchman, what you'd like done. It splits the work
+into small stories and opens a terminal for each team. When a team finishes a story, the Watchman checks it and reports
+to you. Every claim, submission and check goes into a ledger on your computer, so you can always see what was done and
+how it's known.
+
+## What you need
+
+- Linux on x86_64, with version 2.31 or later of the GNU C library: Ubuntu 20.04, Debian 11, or anything newer. There's
+  no Mac download yet.
+- A coding agent, installed. Rally asks which one you use, and works best with Claude Code, whose sessions it can wake
+  and resume. With another agent, you tell the Watchman yourself when something is new.
+- `git`. Your project needs to be a git repository with at least one commit. If it isn't, the Watchman offers to set it
+  up.
+
+Rally brings everything else with it. Each team is a session of your agent, on your plan or your API key, so more teams
+use it up faster.
+
+## Install
+
+```sh
+curl -fsSL https://github.com/Castor-o7/rally/releases/latest/download/install.sh | sh
+```
+
+It installs for you alone, in `~/.local/share/rally`, and needs no `sudo`. It checks the download's SHA-256 before
+unpacking it. If `~/.local/bin` isn't on your `PATH`, it adds one marked line to your shell's settings, and says so.
+
+To update, type `rally stop` and run the same line again. Your data stays.
+
+## The first run
+
+Open a new terminal, go to your project's folder and type:
+
+```sh
+rally
+```
+
+1. **Five short questions.** Which agent you use; an API key, if you need one; where the Lamplighter runs; how many
+   teams; and whether agents may run everyday `rally` commands without asking you. Enter takes the answer shown.
+2. **The Watchman opens in your terminal,** and the dashboard in your browser. The Lamplighter, which keeps Rally itself
+   running, gets its own window, or stays in the background if you chose that.
+3. **Tell the Watchman what you'd like done.** It shows you a plan and starts the teams once you agree. It also asks how
+   finished work should be merged, and merges nothing until you answer.
+
+Each team works in its own copy of the project, a git worktree, so nothing reaches your own folder until it's
+merged. Your agent still asks before it does anything its own settings don't allow.
+
+## Every day
+
+| Type | To |
+|---|---|
+| `rally` | start Rally, or come back to it. It never starts a second copy |
+| `rally status` | see what's running |
+| `rally view` | open the dashboard |
+| `rally attach team-1` | show one agent's session in this terminal |
+| `rally setup` | change your answers |
+| `rally key` | add, replace or remove an API key |
+| `rally stop` | stop everything |
+| `rally restore` | list the ledger's backups, or go back to one |
+
+**Closing a window stops nothing.** The agents go on working, and using your plan, until you type `rally stop`. After a
+stop, or when the computer has restarted, `rally` starts it again with everything it recorded.
+
+Your ledger, settings and backups are in `~/.rally`. Rally's own programs listen on this computer only. If something
+won't start, see [docs/background-parts.md](docs/background-parts.md).
+
+## Remove
+
+```sh
+sh ~/.local/share/rally/uninstall.sh
+```
+
+This stops Rally, then removes its programs and the line it added for your shell. `~/.rally` stays. Adding
+`--delete-data` deletes that too, for good: the ledger, its backups, and the teams' copies of your project. It refuses
+while one of those copies holds work that isn't on a branch, and says which.
+
+---
+
+The rest of this page is for people who want to know how Rally works, or to work on it.
+
+## What Rally is for
+
 Rally is the ledger of progress for a muster of agents: what work exists, who has it, how
 far along it is, and what evidence backs that up.
 
@@ -58,7 +142,8 @@ What Rally is for, in the operator's words and the ideals that follow from them,
 
 ## Try it
 
-A first run on one machine, with a throwaway Postgres. You need:
+The ledger alone, built from source, with a throwaway Postgres and no agents. To use Rally, see [Install](#install).
+You need:
 
 - a Rust toolchain;
 - Postgres's `initdb`, `pg_ctl` and `createdb` on your `PATH` (Debian and Ubuntu keep the first two in
