@@ -88,7 +88,8 @@ add_to_path() {
     */fish)
       file=${XDG_CONFIG_HOME:-$HOME/.config}/fish/conf.d/rally.fish
       mkdir -p "$(dirname "$file")"
-      echo "fish_add_path \"\$HOME/.local/bin\" # Added by Rally's installer" >"$file" ;;
+      # Not fish_add_path, which came with fish 3.2: Ubuntu 20.04 has 3.1.
+      echo "contains -- \"\$HOME/.local/bin\" \$PATH; or set -gx PATH \"\$HOME/.local/bin\" \$PATH # Added by Rally's installer" >"$file" ;;
     *)
       case ${SHELL:-} in */zsh) file=${ZDOTDIR:-$HOME}/.zshrc ;; *) file=$HOME/.bashrc ;; esac
       # shellcheck disable=SC2016
