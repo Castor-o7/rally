@@ -7,6 +7,13 @@ You type `rally` in your project's folder and tell one agent, the Watchman, what
 small stories and starts a session for each team. When a team finishes a story, the Watchman checks it and reports to
 you. Everything goes into a ledger on your computer, so you can always see what was done and how it's known.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/lantern-dark.webp">
+  <img src="docs/images/lantern-light.webp" alt="Rally's dashboard: a ring of 15 stories for a cafe menu project, 8 of them checked, with four teams at work and one question waiting for you.">
+</picture>
+
+*The dashboard, with a made-up project.*
+
 ## Why Rally
 
 The primary purpose of Rally is a more dynamic multi-agent development environment. When it comes to agent parallelism, token waste and context creep are constant worries. The messaging daemon and MCP tool, Marshal (Muster before it), and this pseudo-deterministic state ledger, Rally: together they make up my most recent attempt at being economic with token usage while maximizing development potential.
