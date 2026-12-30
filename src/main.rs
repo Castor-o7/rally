@@ -6686,17 +6686,19 @@ mod tests {
     /// A command renamed here would quietly go back to asking.
     #[test]
     fn every_command_agents_may_run_unasked_exists() {
-        for who in ["watchman", "lamplighter", "team-1"] {
-            for allowed in rally::settings::allowed_commands(who) {
-                let mut command = Cli::command();
-                for word in allowed.split(' ') {
-                    command = command
-                        .find_subcommand(word)
-                        .unwrap_or_else(|| panic!("there's no `rally {allowed}`"))
-                        .clone();
+        // All of Rally's commands, built unoptimized, need more stack than a test's thread has.
+        let test = std::thread::Builder::new().stack_size(16 << 20).spawn(|| {
+            let rally = Cli::command();
+            for who in ["watchman", "lamplighter", "team-1"] {
+                for allowed in rally::settings::allowed_commands(who) {
+                    let found = allowed
+                        .split(' ')
+                        .try_fold(&rally, |command, word| command.find_subcommand(word));
+                    assert!(found.is_some(), "there's no `rally {allowed}`");
                 }
             }
-        }
+        });
+        test.unwrap().join().unwrap();
     }
 
     /// RAL-244: a 429 after the client's one wait is said as the rate limit, with when to retry;
