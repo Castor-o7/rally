@@ -391,20 +391,29 @@ pub fn status_words(status: &Value) -> String {
     } else {
         "Rally isn't running. Type `rally` to start it.\n".to_owned()
     };
+    // Up to the highest there is, so that starting one again opens no team there wasn't.
+    let teams = rows("agents")
+        .iter()
+        .filter_map(|agent| team_number(agent["name"].as_str()?))
+        .max()
+        .unwrap_or(0);
     for agent in rows("agents") {
         let how = match (
             agent["ok"] == json!(true),
             agent["on_a_screen"] == json!(true),
         ) {
-            (false, _) => "stopped with an error; `rally` starts it again",
-            (true, true) => "running, on a screen",
-            (true, false) => "running, hidden",
+            (false, _) if team_number(&text(&agent["name"])).is_some() => format!(
+                "stopped with an error; `rally begin --teams-only --teams {teams}` starts it again"
+            ),
+            (false, _) => "stopped with an error; `rally` starts it again".to_owned(),
+            (true, true) => "running, on a screen".to_owned(),
+            (true, false) => "running, hidden".to_owned(),
         };
         let how = match agent["last_active_ms"].as_i64() {
             Some(at) if agent["ok"] == json!(true) => {
                 format!("{how}, last active {}", ago(now_ms() - at))
             }
-            _ => how.to_owned(),
+            _ => how,
         };
         out += &format!("  {:<14}{how}\n", text(&agent["name"]));
         if let Some(line) = agent["to_paste"].as_str() {

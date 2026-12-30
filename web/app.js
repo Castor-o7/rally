@@ -1529,8 +1529,8 @@ function patchStyle(live, fresh) {
 }
 
 // The item the address points at (RAL-208): #/inbox/<record>, #/team/<name> or #/story/<ID>, which
-// `rally view --window --at` opens. An inbox item or a team shows on the overview, and a story on its
-// project's page.
+// `rally view --window --at` opens. An inbox item or a team shows on the overview, and a story on a
+// page of its own (RAL-312).
 function currentFocus() {
   const match = /^#\/(inbox|team|story)\/([^/]+)$/.exec(location.hash);
   if (!match) return null;
@@ -1544,9 +1544,6 @@ function currentFocus() {
 function focusTarget(focus) {
   if (focus.kind === "inbox") {
     return [...document.querySelectorAll("#inbox li.inbox-item")].find((row) => row.dataset.seq === focus.key);
-  }
-  if (focus.kind === "story") {
-    return [...document.querySelectorAll("#project-page li[data-story]")].find((row) => row.dataset.story === focus.key);
   }
   // A team: its first row in the teams tables, by the name its first cell starts with (the roster's
   // cell goes on, after a line break, with where the session connected).
@@ -1571,7 +1568,8 @@ let focusScrolled = null;
 function markFocus() {
   for (const marked of document.querySelectorAll("[data-focus]")) marked.removeAttribute("data-focus");
   const focus = currentFocus();
-  if (!focus) {
+  // A story has a page of its own, which says itself what it can't show.
+  if (!focus || focus.kind === "story") {
     focusNote(null);
     return;
   }
@@ -1582,8 +1580,7 @@ function markFocus() {
   const target = focusTarget(focus);
   focusNote(target || !lastStatus || !(lastStatus.ledger && lastStatus.ledger.available) ? null
     : { inbox: "Inbox item #" + focus.key + " isn't open: it may have been ticked off.",
-        team: "No team " + focus.key + " is shown in this rally.",
-        story: focus.key + " isn't on its project's roadmap here." }[focus.kind]);
+        team: "No team " + focus.key + " is shown in this rally." }[focus.kind]);
   if (!target) return;
   target.dataset.focus = "yes";
   if (focusScrolled !== focus.hash) {
@@ -1592,22 +1589,199 @@ function markFocus() {
   }
 }
 
+// A story's states and records in plain words (RAL-312), the main screen's own for the states.
+const STORY_STATES = {
+  ready: "Not started", claimed: "Being built", in_review: "Waiting for a check",
+  verified: "Checked, not by its own team", sent_back: "Sent back to be fixed", dropped: "Dropped",
+};
+function storyDid(change, who) {
+  const by = change.team && change.team !== who ? " by " + change.team : "";
+  const part = change.part ? "Part " + change.part + ": " : "";
+  return part + ({
+    ready: "Planned", new_story: "Planned", claim: "Taken" + by, release: "Given up" + by,
+    submit: change.amend ? "Evidence corrected" + by : "Handed in" + by,
+    evidence_check: "Rally looked at the evidence", verify: "Checked", send_back: "Sent back",
+    merge: "Merged", read_merged: "The merged commit was read", request_read: "A read was asked for",
+    withdraw_read: "A read was no longer wanted", withdraw: change.to === "ready" ? "Put back to be started" : "Dropped",
+    assign: change.end ? "No longer assigned" : "Assigned to " + change.team,
+    story_leg: "Its goal in the rally changed", correct: "An earlier record was corrected",
+    block: "Waiting on something" + by, team_state: "The team said how it's doing", standing: "A standing decision",
+  }[change.change] || String(change.change).replace(/_/g, " "));
+}
+
+function checkSaid(outcome) {
+  if (!outcome || outcome.checkable === false) return outcome && outcome.reason ? String(outcome.reason) : "It couldn't be looked up.";
+  if (outcome.exists === false) return "The commit wasn't found.";
+  return "The commit is there" + (outcome.names_story === false ? ", but doesn't name this story" : "")
+    + (outcome.ci ? ". Its checks: " + String(outcome.ci).replace(/_/g, " ") + " at that time." : ".");
+}
+
+// What a record says beyond its headline. All of it is agents' own words, so it's drawn as text.
+function storySaid(change) {
+  const lines = [];
+  const say = (label, text) => {
+    if (!text) return;
+    const line = el("p", "story-note", label ? label + ": " : "");
+    line.append(shortCommit(text) || String(text));
+    lines.push(line);
+  };
+  say("", change.note);
+  say("Evidence", change.evidence);
+  say("Not tested", change.untested);
+  say("Commit", change.commit);
+  if (change.change === "evidence_check") say("", checkSaid(change.outcome));
+  return lines;
+}
+
+// The story last read, and the record the ledger stood at then. `entries` holds every record of it read
+// so far, by number, so that those before the newest page stay when the ledger moves on.
+let storyRead = null;
+function readStory(id, asOf, before) {
+  const kept = storyRead && storyRead.id === id ? storyRead : null;
+  storyRead = { entries: new Map(), notes: {}, earlier: null, value: null, ...kept, id, asOf, at: Date.now(), loading: true, error: null };
+  const mine = storyRead;
+  fetch("/api/story?id=" + encodeURIComponent(id) + (before ? "&before=" + before : ""), { cache: "no-store" })
+    .then(async (response) => {
+      if (!response.ok) throw new Error(await response.text());
+      return response.json();
+    })
+    .then((value) => {
+      if (before || !mine.value) mine.earlier = value.earlier || null;
+      if (!before) mine.value = value;
+      for (const entry of value.detail.history) mine.entries.set(entry.seq, entry);
+      Object.assign(mine.notes, value.detail.annotations);
+    })
+    .catch((error) => { mine.error = String(error.message || error); })
+    .then(() => { mine.loading = false; if (storyRead === mine && lastStatus) show(lastStatus, Date.now()); });
+}
+
+// One story: what it is, where it stands, what was sent back and everything recorded about it, whether
+// or not its project is listed or has a roadmap (RAL-312).
+function renderStory(status, id, now) {
+  const ledger = status.ledger || {};
+  const row = (ledger.stories || {})[id] || {};
+  // Read again when the ledger moved, and after a failed read, but not at every draw.
+  if (!storyRead || storyRead.id !== id
+    || (!storyRead.loading && (storyRead.asOf !== ledger.as_of || (storyRead.error && Date.now() - storyRead.at > 20000)))) {
+    readStory(id, ledger.as_of);
+  }
+  const root = drawing("story-page");
+  const back = el("a", "back", "← Everything recorded");
+  back.href = "#/";
+  root.append(back);
+  const read = storyRead;
+  const detail = read.value && read.value.detail;
+  if (read.error) root.append(el("p", "warning", "⚠ Couldn't read " + id + ": " + read.error));
+  if (!detail) {
+    root.append(el("h2", "", row.title || id));
+    if (!read.error) root.append(el("p", "muted", "Reading " + id + "…"));
+    return;
+  }
+  const history = [...read.entries.values()].sort((a, b) => b.seq - a.seq); // Newest first.
+  const last = (kind) => history.find((entry) => entry.change.change === kind);
+  const made = history.find((entry) => entry.change.title);
+  root.append(el("h2", "", row.title || (made && made.change.title) || id));
+  const where = el("p", "figure");
+  where.append(el("span", "story-id", id), " ", el("span", "state-pill", [el("span", "dot s-" + detail.state),
+    STORY_STATES[detail.state] || String(detail.state).replace(/_/g, " ")]));
+  if (detail.team) where.append(" · ", el("span", "", detail.team));
+  if (row.state_at_ms) where.append(" · ", ago(row.state_at_ms, now));
+  root.append(where);
+
+  const sentBack = detail.state === "sent_back" && last("send_back");
+  if (sentBack) {
+    const panel = framed(el("section", "panel"));
+    panel.append(el("h3", "", "What was sent back"), el("p", "story-note", sentBack.change.note));
+    panel.append(el("p", "muted", ["By " + (sentBack.source.declared_name || sentBack.source.credential) + ", ", ago(sentBack.at_ms, now)]));
+    root.append(panel);
+  }
+  const blockers = (ledger.blockers || []).filter((blocker) => blocker.story === id);
+  if (blockers.length) {
+    const panel = framed(el("section", "panel"));
+    panel.append(el("h3", "", "What it waits on"));
+    for (const blocker of blockers) {
+      const on = blocker.on_team === "operator" ? "you" : blocker.on_story || blocker.on_team;
+      panel.append(el("p", "story-note", (on ? "Waiting for " + on + ": " : "") + (blocker.note || "")));
+    }
+    root.append(panel);
+  }
+
+  const work = framed(el("section", "panel"));
+  work.append(el("h3", "", "The work"));
+  const fact = (label, text, kind) => {
+    if (!text) return;
+    const line = el("p", "story-note", label + ": ");
+    line.append(shortCommit(text) || String(text), " ", el("span", "label", kind));
+    work.append(line);
+  };
+  const handed = last("submit");
+  if (handed) {
+    fact("Handed in", handed.change.evidence, "declared");
+    fact("Not tested", handed.change.untested, "declared");
+    const looked = last("evidence_check");
+    if (looked && looked.seq > handed.seq) fact("Rally's look at it", checkSaid(looked.change.outcome), "observed");
+  }
+  if (detail.parts) fact("Parts", detail.parts, "declared");
+  fact("Checked at", detail.verified_commit, "verified");
+  fact("Merged at", detail.merged_commit, "declared");
+  if (!handed && !detail.parts) work.append(el("p", "muted", "Nothing has been handed in yet."));
+  root.append(work);
+
+  const panel = framed(el("section", "panel"));
+  panel.append(el("h3", "", "History"), el("p", "muted", status.untrusted_text));
+  const list = el("ul", "events story-history");
+  for (const entry of history) {
+    const item = el("li");
+    const who = entry.source.declared_name || entry.source.credential;
+    // Sending back is recorded as a reader's word too, but "verified" beside it would say the opposite.
+    const kind = entry.change.change === "send_back" ? [] : [" ", el("span", "label", entry.kind)];
+    const head = el("p", "", [el("b", "", storyDid(entry.change, who)), " · " + who + ", ",
+      ago(entry.at_ms, now), ...kind, " ", el("span", "muted", "#" + entry.seq)]);
+    item.append(head, ...storySaid(entry.change));
+    if ((entry.corrected_by || []).length) item.append(el("p", "muted", "Corrected later by " + entry.corrected_by.map((seq) => "#" + seq).join(", ")));
+    for (const note of read.notes[entry.seq] || []) item.append(el("p", "story-note muted", "Note by " + (note.by || note.team) + ": " + note.note));
+    list.append(item);
+  }
+  panel.append(list);
+  if (read.earlier) {
+    const more = el("button", "", read.loading ? "Reading…" : "Show earlier records");
+    more.type = "button";
+    more.dataset.earlier = String(read.earlier);
+    panel.append(more);
+  }
+  root.append(panel);
+  const prefix = id.replace(/-[0-9]+$/, "");
+  if ((status.projects || []).some((project) => project.prefix === prefix)) {
+    const whole = el("a", "", "Its project, " + prefix);
+    whole.href = "#/project/" + encodeURIComponent(prefix);
+    root.append(el("p", "", [whole]));
+  }
+}
+
+// On the document, since a redraw patches the page and would leave a button's own listener behind.
+document.addEventListener("click", (event) => {
+  const more = event.target.closest && event.target.closest("[data-earlier]");
+  if (more && storyRead && !storyRead.loading) readStory(storyRead.id, storyRead.asOf, Number(more.dataset.earlier));
+});
+
 function show(status, now) {
   const focus = currentFocus();
-  const storyPrefix = focus && focus.kind === "story" ? focus.key.replace(/-[0-9]+$/, "") : null;
-  const match = storyPrefix !== null ? [null, encodeURIComponent(storyPrefix)]
-    : /^#\/project\/([^/]+)$/.exec(location.hash);
+  const story = focus && focus.kind === "story" ? focus.key : null;
+  const match = /^#\/project\/([^/]+)$/.exec(location.hash);
   const pastSeq = currentPast();
   const page = document.getElementById("project-page");
   const overview = document.getElementById("overview");
   const pastPage = document.getElementById("past-page");
   page.hidden = !match;
   pastPage.hidden = pastSeq === null;
-  overview.hidden = Boolean(match) || pastSeq !== null;
+  document.getElementById("story-page").hidden = !story;
+  overview.hidden = Boolean(match) || pastSeq !== null || Boolean(story);
   if (pastSeq !== null) {
     if (!(pastShown && pastShown === pastCache && pastCache.key === pastSeq.key)) {
       renderPast(pastSeq, status.untrusted_text);
     }
+  } else if (story) {
+    drawPatched("story-page", () => renderStory(status, story, now));
   } else if (match) {
     let prefix = "";
     try { prefix = decodeURIComponent(match[1]); } catch (error) { prefix = ""; }

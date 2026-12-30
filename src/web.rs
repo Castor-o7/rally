@@ -1110,7 +1110,14 @@ pub struct LedgerAccess {
     pub answers: Option<Arc<Answers>>,
     /// Looked at every few seconds, when given, so a change shows within seconds (RAL-234).
     pub mark: Option<MarkReader>,
+    /// Reads one story whole, for its own page (RAL-312).
+    pub story: StoryReader,
 }
+
+/// Where the viewer reads one story with a page of its history: the newest entries, or those before
+/// a record. `None` when the ledger has no such story.
+pub type StoryReader =
+    Arc<dyn Fn(&str, Option<u64>) -> Result<Option<Value>, String> + Send + Sync>;
 
 /// Where the viewer reads the ledger as it stood at a past record, with the corrections made to
 /// it since (RAL-28).
@@ -2147,6 +2154,7 @@ struct App {
     backup: Option<BackupWatch>,
     /// Reads a past state. Held by one read at a time, since each is a replay (RAL-28).
     past: Mutex<PastReader>,
+    story: StoryReader,
     /// The commands the roster is read with, first that gives one (RAL-116).
     roster_from: Vec<String>,
     /// How an item in the operator's inbox is ticked off, when this viewer can write (RAL-146).
@@ -2317,6 +2325,7 @@ pub async fn serve(
         tick_as_viewer,
         answers,
         mark,
+        story,
     } = ledger;
     let LocalReads {
         local,
@@ -2346,6 +2355,7 @@ pub async fn serve(
         code_ttl: sign_in.code_ttl,
         backup,
         past: Mutex::new(past),
+        story,
         roster_from,
         tick,
         tick_as_viewer,
@@ -2398,6 +2408,7 @@ pub async fn serve(
         .route("/api/status", get(status))
         .route("/api/fresh", get(fresh))
         .route("/api/past", get(past_view))
+        .route("/api/story", get(story_view))
         .layer(middleware::from_fn_with_state(app.clone(), guard))
         .with_state(app);
     listener.set_nonblocking(true)?;
@@ -2776,6 +2787,49 @@ async fn past_view(
         Ok(Err(Some(reason))) => (StatusCode::BAD_GATEWAY, reason).into_response(),
         Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "the read failed").into_response(),
     }
+}
+
+#[derive(serde::Deserialize)]
+struct StoryQuery {
+    id: String,
+    before: Option<u64>,
+}
+
+/// One story as `rally show <ID>` gives it, whether or not its project is listed (RAL-312).
+async fn story_view(
+    State(app): State<Arc<App>>,
+    query: Result<axum::extract::Query<StoryQuery>, axum::extract::rejection::QueryRejection>,
+) -> Response {
+    let query = match query {
+        Ok(axum::extract::Query(query)) if is_story_id(&query.id) => query,
+        _ => {
+            return (
+                StatusCode::BAD_REQUEST,
+                "id is a story's, such as APP-1, and before a record number",
+            )
+                .into_response();
+        }
+    };
+    let read = app.story.clone();
+    let id = query.id.clone();
+    match tokio::task::spawn_blocking(move || read(&query.id, query.before)).await {
+        Ok(Ok(Some(value))) => Json(value).into_response(),
+        Ok(Ok(None)) => {
+            (StatusCode::NOT_FOUND, format!("{id} isn't in the ledger")).into_response()
+        }
+        Ok(Err(reason)) => (StatusCode::BAD_GATEWAY, reason).into_response(),
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "the read failed").into_response(),
+    }
+}
+
+fn is_story_id(id: &str) -> bool {
+    id.len() <= 64
+        && id.split_once('-').is_some_and(|(prefix, number)| {
+            !prefix.is_empty()
+                && !number.is_empty()
+                && prefix.bytes().all(|b| b.is_ascii_alphanumeric())
+                && number.bytes().all(|b| b.is_ascii_digit())
+        })
 }
 
 async fn status(State(app): State<Arc<App>>, headers: axum::http::HeaderMap) -> Response {
