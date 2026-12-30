@@ -35,6 +35,49 @@ pub fn defaults(home: &Home) -> Result<Settings, String> {
     Ok(settings)
 }
 
+/// The `rally` commands every agent uses in ordinary work. `inbox` isn't here because `inbox done`
+/// ticks an item off as the person, and `unblock` isn't because `--direct` records their answer.
+const EVERYDAY: &[&str] = &[
+    "amend",
+    "assign",
+    "block",
+    "brief",
+    "check",
+    "claim",
+    "head",
+    "inbox add",
+    "merge",
+    "new-story",
+    "next",
+    "release",
+    "send-back",
+    "show",
+    "status",
+    "submit",
+    "verify",
+    "waiting",
+];
+
+/// The Claude Code permission rules for the agent called `who`: none unless the person said yes, and
+/// then a fixed list. Any other `rally` command still asks, one added later included.
+pub fn allowed_rules(settings: &Settings, who: &str) -> Vec<String> {
+    if !settings.allow_rally_commands {
+        return Vec::new();
+    }
+    let own: &[&str] = match who {
+        crate::launch::WATCHMAN => &["begin", "close-rally"],
+        crate::launch::LAMPLIGHTER => &["restart"],
+        _ => &[],
+    };
+    EVERYDAY
+        .iter()
+        .chain(own)
+        .map(|command| format!("Bash(rally {command}:*)"))
+        // With nothing after it, `rally inbox` only reads.
+        .chain(["Bash(rally inbox)".to_owned()])
+        .collect()
+}
+
 /// What a tool that could be started did.
 enum Ran {
     Finished {
@@ -171,9 +214,10 @@ fn ask(
     let Some(allow) = answer(
         input,
         out,
-        "Agents record their progress by running `rally` commands, and Claude Code asks you\n\
-         before each one. May they run any `rally` command without asking?\n\
-         Yes covers `rally` commands only. Claude Code still asks about everything else as usual.",
+        "Agents record their work with `rally` commands, and Claude Code asks you before each one.\n\
+         May they run the everyday ones without asking? Those read and record work, open the\n\
+         teams' sessions, and restart a part of Rally that stopped.\n\
+         Anything else still asks, such as stopping Rally, changing its setup or answering for you.",
         shown,
         "Please type yes or no.",
         |typed| match typed {
@@ -334,5 +378,69 @@ mod tests {
         given.save(&home).unwrap();
         assert_eq!(defaults(&home).unwrap(), Settings::default());
         assert_eq!(Settings::load(&home).unwrap(), Some(Settings::default()));
+    }
+
+    /// Whether a rule in `rules` lets `command` run, as Claude Code reads the two forms used here.
+    fn allowed(rules: &[String], command: &str) -> bool {
+        rules.iter().any(|rule| {
+            let rule = rule
+                .strip_prefix("Bash(")
+                .unwrap()
+                .strip_suffix(')')
+                .unwrap();
+            match rule.strip_suffix(":*") {
+                Some(start) => command
+                    .strip_prefix(start)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with(' ')),
+                None => command == rule,
+            }
+        })
+    }
+
+    #[test]
+    fn a_yes_covers_the_everyday_commands_and_nothing_else() {
+        let yes = Settings {
+            allow_rally_commands: true,
+            ..Settings::default()
+        };
+        let [watchman, lamplighter, team] =
+            ["watchman", "lamplighter", "team-1"].map(|who| allowed_rules(&yes, who));
+        for rules in [&watchman, &lamplighter, &team] {
+            for command in [
+                "rally claim APP-1 --team team-1",
+                "rally inbox",
+                "rally inbox add x",
+            ] {
+                assert!(allowed(rules, command), "{command}");
+            }
+            for command in [
+                "rally",
+                "rally stop",
+                "rally setup --yes",
+                "rally serve",
+                "rally pair",
+                "rally revoke x",
+                "rally restore x",
+                "rally designate x",
+                "rally adopt-head",
+                "rally grant x",
+                "rally inbox done 3",
+                "rally unblock 3 --direct",
+                "rally --db x show",
+                "rally show-me",
+                "git push",
+            ] {
+                assert!(!allowed(rules, command), "{command}");
+            }
+        }
+        for (command, who) in [
+            ("rally begin --name x", [true, false, false]),
+            ("rally close-rally --note x", [true, false, false]),
+            ("rally restart viewer", [false, true, false]),
+        ] {
+            let got = [&watchman, &lamplighter, &team].map(|rules| allowed(rules, command));
+            assert_eq!(got, who, "{command}");
+        }
+        assert!(allowed_rules(&Settings::default(), "watchman").is_empty());
     }
 }
