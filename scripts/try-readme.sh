@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Runs the README's "Try it" block as it's written, so it can't break unnoticed (RAL-272).
+# Runs the "Try it" block of docs/how-rally-works.md as it's written, so it can't break unnoticed (RAL-272).
 # usage: scripts/try-readme.sh <rally binary>, with initdb, pg_ctl and createdb on PATH.
 # Two things differ from pasting it: the binary given is used instead of a release build, and the two ports are
 # free ones, since two runs can share a machine. A port can be taken between being found free and being used, so
@@ -9,15 +9,15 @@ bin=$(realpath "$1"); cd "$(dirname "$0")/.."
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
 mkdir "$work/bin"; ln -s "$bin" "$work/bin/rally"
 
-block=$(awk '/^## /{on = $0 == "## Try it"} on && /^```sh$/{take = 1; next} take && /^```$/{exit} take' README.md)
-clear_up=$(sed -n 's/.*To clear up: `\([^`]*\)`.*/\1/p' README.md)
+block=$(awk '/^## /{on = $0 == "## Try it"} on && /^```sh$/{take = 1; next} take && /^```$/{exit} take' docs/how-rally-works.md)
+clear_up=$(sed -n 's/.*To clear up: `\([^`]*\)`.*/\1/p' docs/how-rally-works.md)
 start='cargo build --release --locked
 export PATH="$PWD/target/release:$PATH"
 '
-[[ $block == "$start"* && -n $clear_up ]] || { echo "try-readme: the README's block or its clean-up isn't where this looks"; exit 1; }
+[[ $block == "$start"* && -n $clear_up ]] || { echo "try-readme: the block or its clean-up isn't where this looks"; exit 1; }
 block=${block#"$start"}
 for port in 54330 6311; do
-  [[ $block == *":$port"* ]] || { echo "try-readme: no port $port in the README's block"; exit 1; }
+  [[ $block == *":$port"* ]] || { echo "try-readme: no port $port in the block"; exit 1; }
   # Marked first, so that a free port that holds the other's digits, as 36311 does, isn't changed too.
   block=${block//$port/@$port@}
 done
