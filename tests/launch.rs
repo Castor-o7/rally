@@ -326,6 +326,33 @@ fn rally_with_no_one_there_prints_its_help_and_starts_nothing() {
     assert!(!trial.path("h/sessions").exists());
 }
 
+/// Someone may also have a pairing of their own, with a ledger that isn't this Rally's.
+#[test]
+fn an_agent_never_falls_back_to_the_person_s_own_pairing() {
+    let trial = Trial::new();
+    std::fs::create_dir_all(trial.path("home/.config/rally")).unwrap();
+    std::fs::write(trial.path("home/.config/rally/client.json"), "{}").unwrap();
+    let show = |agent: bool| {
+        let mut rally = trial.command(env!("CARGO_BIN_EXE_rally"), "app");
+        rally.env("HOME", trial.path("home")).arg("show");
+        for name in ["RALLY_CONFIG", "RALLY_DB"] {
+            rally.env_remove(name);
+        }
+        if agent {
+            rally.env("RALLY_AGENT", "team-1");
+        }
+        rally.output().unwrap()
+    };
+    let refused = show(true);
+    assert!(!refused.status.success());
+    assert!(
+        said(&refused).contains("no pairing with its ledger"),
+        "{}",
+        said(&refused)
+    );
+    assert!(!said(&show(false)).contains("no pairing with its ledger"));
+}
+
 #[test]
 fn begin_says_what_is_missing() {
     let trial = Trial::new();
