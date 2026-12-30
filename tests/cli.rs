@@ -64,6 +64,9 @@ fn rally_command(db: &Ledger, name: &str, args: &[&str]) -> Command {
         .env_remove("RALLY_TEAM")
         .env_remove("RALLY_HARNESS")
         .env_remove("RALLY_PROJECTS")
+        .env_remove("RALLY_CONFIG")
+        // Nor its pairing and projects list, which are under the home folder (RAL-280).
+        .env("HOME", db.dir.path().join("home"))
         // This machine's shims aren't read: a test that wants a roster says so (RAL-120).
         .env("RALLY_ROSTER_FROM", "rally-test-has-no-shim");
     command
@@ -103,6 +106,15 @@ fn evidence_is_checked_at_submit_and_amended_in_review() {
             &["submit", "RAL-3", "--team", "rally", "--evidence", evidence],
         )
     };
+    // No project is built in, so with no list of the person's own any repository will do; the list
+    // beside the pairing is read without being named (RAL-280).
+    let beside = db.dir.path().join("home/.config/rally");
+    std::fs::create_dir_all(&beside).unwrap();
+    std::fs::write(
+        beside.join("projects.json"),
+        include_str!("fixtures/projects.json"),
+    )
+    .unwrap();
     let typo = submit(&format!("Castor-o7/ralyl@{COMMIT}"));
     assert!(
         typo.contains("names Castor-o7/ralyl, but RAL stories are in Castor-o7/rally"),
@@ -2606,4 +2618,43 @@ fn submit_warns_when_the_evidence_reverts_mains_recent_merge() {
         warning.contains("app.rs") && warning.contains("reverting someone's merge"),
         "{said}"
     );
+}
+
+/// RAL-279: `rally show | head` ends quietly once `head` has gone, rather than in a panic, on
+/// either stream, and an output that can't be written for another reason still fails.
+#[test]
+fn a_reader_that_has_gone_is_not_a_fault() {
+    let db = Ledger::new();
+    ok(&db, "rally", &["ready", "RAL-1"]);
+    let gone = || {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        writer
+    };
+    let out = rally_command(&db, "rally", &["show"])
+        .stdout(gone())
+        .output()
+        .unwrap();
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{error}");
+    assert!(!error.contains("panicked"), "{error}");
+
+    // The error stream too, as with `2>&1 | head`: the command fails for its own reason (1), not
+    // with a panic's 101.
+    let status = rally_command(&db, "rally", &["show", "RAL-404"])
+        .stdout(gone())
+        .stderr(gone())
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(1));
+
+    if let Ok(full) = std::fs::OpenOptions::new().write(true).open("/dev/full") {
+        let out = rally_command(&db, "rally", &["show"])
+            .stdout(full)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(error.contains("can't write the output"), "{error}");
+    }
 }

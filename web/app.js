@@ -828,11 +828,6 @@ function renderRoadmaps(projects, now, rally, projectsFile) {
   }
   const shown = projects.filter((p) => p.in_rally !== false);
   if (!shown.length) root.append(el("p", "muted", "No listed project is in this rally."));
-  const unlisted = (rallyKnown(rally) && rally.prefixes || []).filter((prefix) => !projects.some((p) => p.prefix === prefix));
-  if (unlisted.length) {
-    root.append(el("p", "warning", "⚠ In this rally without a roadmap in the viewer's project list: "
-      + unlisted.join(", ") + "."));
-  }
   for (const project of shown) {
     const card = framed(el("article", "roadmap"));
     const head = el("div", "roadmap-head");
@@ -883,7 +878,7 @@ function renderRoadmaps(projects, now, rally, projectsFile) {
     }
     const source = el("p", "source muted");
     const stale = project.read_at_ms && now - project.read_at_ms > STALE_MS;
-    source.append((project.no_roadmap ? project.repo : project.repo + " " + project.path)
+    if (project.repo) source.append((project.no_roadmap ? project.repo : project.repo + " " + project.path)
       + (project.commit ? " at " + project.commit.slice(0, 7) : "") + ", read ", ago(project.read_at_ms, now));
     card.append(source);
     if (stale) card.append(el("p", "warning", "⚠ This is out of date"));
@@ -1027,7 +1022,7 @@ function summaryBlock(summary, notice, now) {
     return wrap;
   }
   if (summary.missing) {
-    wrap.append(el("p", "muted", "No day summary in " + (summary.local ? summary.folder : "docs/muster/")
+    wrap.append(el("p", "muted", "No day summary in " + summary.folder
       + " yet."));
   } else if (typeof summary.text === "string") {
     wrap.append(el("p", "muted", notice));
@@ -1309,7 +1304,7 @@ function renderProject(status, prefix, now) {
     roadmap.append(el("p", "warning", "⚠ Couldn't read the dates: " + project.blame.error));
   }
   if (project.no_roadmap) roadmap.append(el("p", "muted", "No roadmap file: " + project.no_roadmap + "."));
-  roadmap.append(el("p", "source muted", [(project.no_roadmap ? project.repo : project.repo + " " + project.path)
+  if (project.repo) roadmap.append(el("p", "source muted", [(project.no_roadmap ? project.repo : project.repo + " " + project.path)
     + (project.commit ? " at " + project.commit.slice(0, 7) : "") + ", read ", ago(project.read_at_ms, now)]));
   if (project.error) roadmap.append(el("p", "warning", "⚠ Last read failed: " + project.error));
 
@@ -1347,7 +1342,10 @@ function renderProject(status, prefix, now) {
   }
   if (merged.error) facts.append(el("p", "warning", "⚠ Last read failed: " + merged.error));
 
-  root.append(ledger, day, facts);
+  root.append(ledger);
+  // RAL-280: only a project that keeps day notes, or has a repository to read, has these.
+  if (project.summary) root.append(day);
+  if (project.repo) root.append(facts);
 }
 
 // A roadmap with no checkboxes, such as a table, takes its progress from the ledger (RAL-81).
@@ -1405,7 +1403,7 @@ function renderMuster(status, now) {
   if (summary.error && (fit === "before_it_opened" || fit === "time_unknown")) {
     writeup.append(el("p", "warning", "⚠ Last read failed: " + summary.error));
   }
-  root.append(writeup);
+  if (!summary.unset) root.append(writeup);
 }
 
 // A rally's major events, newest first (RAL-104): each declared by whoever wrote it, with its

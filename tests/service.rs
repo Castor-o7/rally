@@ -2433,6 +2433,197 @@ fn a_designation_is_refused_by_a_service_without_secure() {
     );
 }
 
+/// RAL-278 end to end: in a repository with no remote, `rally head` names the commit, and the story
+/// is submitted, verified and merged against commits that are really there, labelled as not
+/// checked against GitHub.
+#[test]
+fn a_repository_not_on_github_submits_and_verifies_its_own_commits() {
+    let service = start();
+    let pairing = service.add("a1", false);
+    let config = service.dir.path().join("client/config.json");
+    assert!(pair(&config, &pairing.code()).status.success());
+    let project = service.dir.path().join("my-app");
+    std::fs::create_dir_all(&project).unwrap();
+    let git = |args: &[&str]| -> String {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&project)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}");
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+    git(&["init", "-q", "-b", "main"]);
+    git(&["commit", "-q", "--allow-empty", "-m", "one"]);
+    git(&["switch", "-q", "-c", "app-1"]);
+    git(&["commit", "-q", "--allow-empty", "-m", "APP-1: the work"]);
+    let sha = git(&["rev-parse", "HEAD"]);
+    let missing = "0123456789abcdef0123456789abcdef01234567";
+
+    let run = |dir: &Path, name: &str, args: &[&str]| {
+        let out = rally()
+            .current_dir(dir)
+            .arg("--config")
+            .arg(&config)
+            .args(["--as", name])
+            .args(args)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        let error = String::from_utf8_lossy(&out.stderr).into_owned();
+        (out.status.success(), text, error)
+    };
+    let ok = |name: &str, args: &[&str]| {
+        let (ok, text, error) = run(&project, name, args);
+        assert!(ok, "{args:?}: {error}");
+        text
+    };
+    ok("team-1", &["new-story", "APP", "--title", "The work"]);
+    ok("team-1", &["claim", "APP-1", "--team", "team-1"]);
+    let head = ok("team-1", &["head"]);
+    assert_eq!(head, format!("local:my-app@{sha}"));
+
+    let submit = |evidence: &str| {
+        let args = [
+            "submit",
+            "APP-1",
+            "--team",
+            "team-1",
+            "--evidence",
+            evidence,
+        ];
+        run(&project, "team-1", &args)
+    };
+    let (done, _, error) = submit(&format!("local:my-app@{missing}"));
+    assert!(!done && error.contains("has no commit"), "{error}");
+    let (done, _, error) = submit(&head);
+    assert!(done, "{error}");
+
+    // Rally's own check says what it couldn't check.
+    let mut outcome = Value::Null;
+    for _ in 0..100 {
+        let waiting: Value = serde_json::from_str(&ok("team-2", &["waiting"])).unwrap();
+        outcome = waiting["waiting"][0]["evidence_check"]["outcome"].clone();
+        if outcome.is_object() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(outcome["checkable"], false, "{outcome}");
+    assert_eq!(outcome["commit"], sha.as_str());
+    let reason = outcome["reason"].as_str().unwrap();
+    assert!(reason.contains("not checked against GitHub"), "{reason}");
+
+    let verify = |dir: &Path, commit: &str| {
+        let args = ["verify", "APP-1", "--commit", commit, "--note", "read it"];
+        run(dir, "team-2", &args)
+    };
+    let (done, _, error) = verify(&project, missing);
+    assert!(!done && error.contains("has no commit"), "{error}");
+    let (done, _, error) = verify(service.dir.path(), &sha);
+    assert!(
+        !done && error.contains("run this in the project"),
+        "{error}"
+    );
+    let (done, _, error) = verify(&project, &sha);
+    assert!(done, "{error}");
+
+    // Merged only once it's on the repository's own main.
+    let merge = || {
+        let args = ["merge", "APP-1", "--commit", &sha, "--ci-wait", "0"];
+        run(&project, "team-1", &args)
+    };
+    let (done, _, error) = merge();
+    assert!(!done && error.contains("main"), "{error}");
+    git(&["switch", "-q", "main"]);
+    git(&["merge", "-q", "--ff-only", "app-1"]);
+    let (done, text, error) = merge();
+    assert!(done, "{error}");
+    let merged: Value = serde_json::from_str(&text).unwrap();
+    assert!(
+        merged.to_string().contains("in this local repository"),
+        "{merged}"
+    );
+    let shown: Value = serde_json::from_str(&ok("me", &["show", "APP-1"])).unwrap();
+    assert_eq!(shown["detail"]["state"], "verified");
+}
+
+/// RAL-277: in a project with no roadmap file, `rally next` picks from the ledger's own stories,
+/// and a roadmap named by hand must still be there.
+#[test]
+fn next_picks_from_the_ledger_when_the_project_has_no_roadmap() {
+    let service = start();
+    let pairing = service.add("a1", false);
+    let config = service.dir.path().join("client/config.json");
+    assert!(pair(&config, &pairing.code()).status.success());
+    let project = service.dir.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let run = |args: &[&str]| {
+        rally()
+            .current_dir(&project)
+            .arg("--config")
+            .arg(&config)
+            .args(["--as", "team-1"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let ok = |args: &[&str]| -> Value {
+        let out = run(args);
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    ok(&["new-story", "WEB", "--title", "Another project's"]);
+    ok(&["new-story", "APP", "--title", "The first"]);
+    ok(&["new-story", "APP", "--title", "The second"]);
+    let next = || ok(&["next", "--team", "team-1"]);
+
+    // No rally open: every story, by prefix and number.
+    let first = next();
+    assert_eq!(first["next"]["story"], "APP-1", "{first}");
+    assert_eq!(first["next"]["title"], "The first");
+    assert!(first["roadmap"].is_null());
+    assert_eq!(
+        first["roadmap_from"],
+        "the ledger's own stories: there's no docs/roadmap.md here"
+    );
+    assert!(first["roadmap_first"].is_null(), "{first}");
+    assert_eq!(
+        ok(&["next", "--team", "team-1", "--prefix", "WEB"])["next"]["story"],
+        "WEB-1"
+    );
+
+    // A rally open: its projects only. An assigned story comes first.
+    ok(&["open-rally", "--name", "r", "--project", "WEB"]);
+    assert_eq!(next()["next"]["story"], "WEB-1");
+    ok(&["assign", "APP-2", "--team", "team-1", "--note", "yours"]);
+    let assigned = next();
+    assert_eq!(assigned["next"]["story"], "APP-2");
+    assert_eq!(assigned["next"]["title"], "The second");
+
+    // The project's own prose, with no stories in it, is no roadmap either.
+    std::fs::create_dir_all(project.join("docs")).unwrap();
+    std::fs::write(
+        project.join("docs/roadmap.md"),
+        "# Plans\n\n- [ ] Dark mode\n",
+    )
+    .unwrap();
+    assert_eq!(next()["next"]["story"], "APP-2");
+
+    let out = run(&["next", "--team", "team-1", "--roadmap", "nowhere.md"]);
+    assert!(!out.status.success());
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(error.contains("can't read nowhere.md"), "{error}");
+}
+
 /// RAL-56 end to end: a question to the operator holds the pick until the service's window
 /// passes, the service measures the shelve by its own clock and window, and the answer, which
 /// says where it came from, brings the story back first.

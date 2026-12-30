@@ -6,9 +6,14 @@ skip or a shelve should be recorded, it says which command to run.
 
 Which roadmap (RAL-145): `--roadmap` if given; otherwise the `path` the projects list gives for `--prefix`, or,
 without `--prefix`, for the project whose `repo` is the checkout's `origin`; otherwise `docs/roadmap.md`. The
-projects list is `--projects`, else `projects.json` beside the pairing, else the built-in list, as for the
+projects list is `--projects`, else `projects.json` beside the pairing, else the built-in list, which is empty, as for the
 viewer. The answer's `roadmap_from` says which applied. `rally new-story` finds its roadmap the same way, by its
 prefix.
+
+With no such file, or none of the stories in it (RAL-277), the pick is made from the ledger's own stories: those of
+`--prefix`, else those of the open rally's projects, else all of them, by number. `roadmap` is then null, and
+`roadmap_from` says why. Assigned and sent-back work still comes first, by the rule below. A `--roadmap` that isn't
+there is an error. The ledger holds no "Depends on", so only recorded blockers hold a story back.
 
 A roadmap is read as a checklist (`- [ ] **RAL-1: Title.** …`) or, when it has no checklist stories, as tables
 (RAL-145), as DiscoSim's `docs/design/99-roadmap.md` is: each row whose `ID` column holds a story ID, titled by

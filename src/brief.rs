@@ -596,7 +596,7 @@ mod tests {
     }
 
     fn rally_projects() -> Vec<crate::web::Project> {
-        serde_json::from_str(crate::web::DEFAULT_PROJECTS).unwrap()
+        serde_json::from_str(include_str!("../tests/fixtures/projects.json")).unwrap()
     }
 
     #[test]
@@ -622,9 +622,9 @@ mod tests {
     #[test]
     fn a_missing_or_malformed_projects_list_falls_back_and_says_so() {
         let (projects, note) = brief_projects(None);
-        assert!(projects.iter().any(|p| p.prefix == "MAR") && note.is_none());
+        assert!(projects.is_empty() && note.is_none());
         let (projects, note) = brief_projects(Some(Ok("not json".into())));
-        assert!(projects.iter().any(|p| p.prefix == "RAL"));
+        assert!(projects.is_empty());
         assert!(note.unwrap().contains("built-in"));
         let (_, note) = brief_projects(Some(Err("can't read p.json".into())));
         assert!(note.unwrap().starts_with("can't read p.json"));

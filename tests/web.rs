@@ -503,7 +503,8 @@ fn a_repository_without_a_roadmap_file_isn_t_a_failed_read() {
 #[test]
 fn a_project_page_s_summary_stories_and_pr_titles_arrive_only_as_json_data() {
     let projects = r#"[{"name": "Rally", "prefix": "RAL", "repo": "Castor-o7/rally",
-        "path": "docs/roadmap.md", "tick_meaning": "Verified by the watchman"}]"#;
+        "path": "docs/roadmap.md", "tick_meaning": "Verified by the watchman",
+        "day_notes": "docs/muster", "watchman_notes": "docs/muster/watchman"}]"#;
     let viewer = start_with(projects, Some(FAKE_GH));
     let mut value = Value::Null;
     for _ in 0..100 {
