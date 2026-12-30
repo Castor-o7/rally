@@ -108,6 +108,7 @@ ul { list-style: none; margin: 0; padding: 0; }
 .ask.urgent b { color: var(--wrong); }
 .ask p { margin: 4px 0 8px; font-size: 16px; line-height: 1.35; overflow-wrap: anywhere; }
 .ask small { display: block; color: var(--dim); }
+.ask form { margin-top: 10px; }
 .ask form small { margin-top: 8px; }
 .ask small.wrong { color: var(--wrong); }
 .ask > button { margin-top: 8px; }

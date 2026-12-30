@@ -114,7 +114,7 @@ function middle(data, story) {
       : watch.waiting ? watch.waiting + " to check" : "Nothing to check";
   if (data.phase === "closed" || watch.running === false) watched = null;
   box.replaceChildren(h("p", "count", String(data.checked)), h("p", "dim", "of " + data.total + (data.incomplete ? " or more" : "") + " checked"),
-    eye(watch), watched, h("p", "", doing));
+    eye(watch), watched || "", h("p", "", doing));
 }
 
 function drawRing(data, width, height, small) {
