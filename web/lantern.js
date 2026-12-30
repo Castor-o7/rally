@@ -1,4 +1,4 @@
-// Rally's main screen (RAL-282). It only draws what /api/status calls `lantern`; what's true is
+// Rally's main screen, the Lantern (RAL-282), and behind it the Board, every story by name (RAL-283). It only draws what /api/status calls `lantern`; what's true is
 // worked out there. Recorded text is written by agents, so everything goes in through textContent.
 "use strict";
 
@@ -14,6 +14,7 @@ const WORDS = {
   sent_back: "Sent back to be fixed", ready: "Not started",
 };
 const STRIPED = ["claimed", "in_review", "sent_back"];
+const onBoard = location.pathname === "/board";
 const byId = (id) => document.getElementById(id);
 
 function h(tag, className, ...kids) {
@@ -48,6 +49,8 @@ let status = null;
 let problem = false;
 let drawn = "";
 let asksDrawn = "";
+// `crypto.randomUUID` isn't there on a page read over plain http from another device.
+const newKey = () => [...crypto.getRandomValues(new Uint8Array(16))].map((byte) => byte.toString(16).padStart(2, "0")).join("");
 const drafts = new Map(); // Each open answer's text and key, by the item's record number.
 
 const narrow = () => window.matchMedia("(max-width: 900px)").matches;
@@ -295,6 +298,91 @@ function drawTeams(data, ring, width, height, small) {
   return list;
 }
 
+// The Board's columns: what each holds, and whose word it is.
+const COLUMNS = [
+  ["Not started", ["ready"]], ["Being built", ["sent_back", "claimed"]],
+  ["Waiting for a check", ["in_review"]], ["Checked", ["verified"]],
+];
+
+function mark(state) {
+  return s("svg", { class: "mark", viewBox: "0 0 22 12", "aria-hidden": "true" },
+    s("rect", { x: 1, y: 1, width: 20, height: 10, rx: 2, fill: fillOf(state), stroke: colourOf(state), "stroke-width": 1.2 }));
+}
+
+function card(story, goal, team) {
+  const link = h("a", "", String(story.title || story.id));
+  link.href = "/details#/story/" + encodeURIComponent(story.id);
+  const facts = [story.title ? story.id : null, story.state === "ready" ? null : story.team].filter(Boolean).join(" · ");
+  const on = team && team.story === story.id ? team : null;
+  const stuck = on && (on.running === false || on.stopped);
+  const item = h("li", "", mark(story.state), h("div", "", link, h("small", "", facts),
+    stuck ? teamWords(on) : story.state === "sent_back" ? timed("Sent back ", story.at_ms, " ago", "back")
+      : story.state === "ready" ? null : timed("", story.at_ms, story.state === "claimed" ? "" : " ago")));
+  item.title = goal;
+  item.dataset.story = story.id;
+  return item;
+}
+
+// The columns opened in full. What's being worked on is never folded.
+const whole = new Set();
+const FOLDED = 12;
+
+function drawBoard(data) {
+  const box = h("div");
+  box.id = "board";
+  if (!data.total) {
+    const centre = h("div");
+    centre.id = "middle";
+    box.append(centre);
+    return box;
+  }
+  const all = data.goals.flatMap((goal) => goal.stories.map((story) => ({ story, goal: String(goal.name || "") })));
+  const progress = h("div", "", patternsOnly(), ...["verified", "in_review", "sent_back", "claimed", "ready"].map((state) => {
+    const count = all.filter(({ story }) => story.state === state).length;
+    const part = s("svg", { "aria-hidden": "true" }, s("rect", { width: "100%", height: "100%", fill: fillOf(state), stroke: colourOf(state), "stroke-width": 2 }));
+    part.style.flexGrow = count;
+    return count ? part : null;
+  }));
+  progress.id = "progress";
+  box.append(progress, h("p", "", h("b", "", String(data.checked)), " of " + data.total + (data.incomplete ? " or more" : "") + " checked"));
+  const teamOf = (story) => (data.teams || []).find((team) => team.story === story.id);
+  const known = COLUMNS.flatMap(([, states]) => states);
+  const columns = COLUMNS.map(([name, states]) => [name, all.filter(({ story }) => states.includes(story.state))]);
+  const others = all.filter(({ story }) => !known.includes(story.state));
+  if (others.length) columns.push(["State not known", others]);
+  const board = h("div", "", ...columns.map(([name, list]) => {
+    // What has waited longest is first, and what was checked last is.
+    const newest = name === "Checked" ? -1 : 1;
+    // Those not started keep the order they were numbered in.
+    if (name !== "Not started") list.sort((a, b) => ((a.story.at_ms || 0) - (b.story.at_ms || 0)) * newest);
+    const folds = ["Checked", "Not started"].includes(name) && list.length > FOLDED + 3;
+    const shown = folds && !whole.has(name) ? list.slice(0, FOLDED) : list;
+    const stories = h("ul", "", ...shown.map(({ story, goal }) => card(story, goal, teamOf(story))));
+    let more = null;
+    if (folds) {
+      more = h("button", "", whole.has(name) ? "Show fewer" : "Show all " + list.length);
+      more.type = "button";
+      more.dataset.more = name;
+      more.addEventListener("click", () => {
+        if (!whole.delete(name)) whole.add(name);
+        draw(true);
+        document.querySelector(`[data-more="${name}"]`).focus();
+      });
+    }
+    return h("section", list.length ? "" : "none", h("h2", "", name, h("span", "", String(list.length))), stories, more);
+  }));
+  board.id = "columns";
+  if (data.total > 40) board.className = "many";
+  box.append(board);
+  return box;
+}
+
+function patternsOnly() {
+  const holder = s("svg", { width: 0, height: 0, "aria-hidden": "true" }, patterns());
+  holder.classList.add("defs");
+  return holder;
+}
+
 function drawLamplighter(data) {
   const box = byId("lamplighter");
   const parts = data.parts, lamp = data.lamplighter;
@@ -319,7 +407,7 @@ function answerBox(ask) {
     const open = h("button", "", "Answer");
     open.type = "button";
     open.addEventListener("click", () => {
-      drafts.set(ask.seq, { text: "", key: crypto.randomUUID(), said: "" });
+      drafts.set(ask.seq, { text: "", key: newKey(), said: "" });
       drawAsks(true);
       const box = document.querySelector(`[data-answer="${ask.seq}"]`);
       if (box) box.focus();
@@ -337,7 +425,7 @@ function answerBox(ask) {
   text.addEventListener("input", () => {
     // Other words are another answer, so a retry of them mustn't be taken for the first.
     draft.text = text.value;
-    draft.key = crypto.randomUUID();
+    draft.key = newKey();
     send.disabled = !draft.text.trim();
   });
   const said = h("small", "", draft.said);
@@ -399,6 +487,15 @@ function draw(force) {
     data.phase === "closed" ? timed("Closed ", data.closed_at_ms, " ago") : "");
   document.title = (data.name ? data.name + " · " : "") + "Rally";
   drawLamplighter(data);
+  if (onBoard) {
+    const focus = document.activeElement && document.activeElement.closest("[data-story]");
+    byId("sky").replaceChildren(drawBoard(data));
+    middle(data, null);
+    const again = focus && [...document.querySelectorAll("[data-story]")].find((item) => item.dataset.story === focus.dataset.story);
+    if (again) again.querySelector("a").focus();
+    byId("key").className = data.total ? "" : "none";
+    return;
+  }
   const focused = document.activeElement && document.activeElement.dataset ? document.activeElement.dataset.id : null;
   const sky = byId("sky"), small = narrow();
   const width = small ? Math.min(460, document.documentElement.clientWidth - 32) : sky.clientWidth;
@@ -428,10 +525,9 @@ function draw(force) {
 }
 
 function drawKey() {
-  const mark = (state, words) => h("span", "",
-    s("svg", { viewBox: "0 0 22 12", "aria-hidden": "true" }, s("rect", { x: 1, y: 1, width: 20, height: 10, rx: 2, fill: fillOf(state), stroke: colourOf(state), "stroke-width": 1.2 })), words);
-  byId("key").replaceChildren(mark("verified", "Solid: checked, not by its own team"), mark("claimed", "Striped: the team says so. Being built"),
-    mark("in_review", "Waiting for a check"), mark("sent_back", "Sent back"), mark("ready", "Not started"));
+  const means = (state, words) => h("span", "", mark(state), words);
+  byId("key").replaceChildren(means("verified", "Solid: checked, not by its own team"), means("claimed", "Striped: the team says so. Being built"),
+    means("in_review", "Waiting for a check"), means("sent_back", "Sent back"), means("ready", "Not started"));
 }
 
 function tick() {
@@ -479,6 +575,10 @@ async function checkFresh() {
 
 let resizing = 0;
 window.addEventListener("resize", () => { clearTimeout(resizing); resizing = setTimeout(() => draw(true), 120); });
+document.body.classList.toggle("board", onBoard);
+document.querySelectorAll("nav a").forEach((link) => {
+  if (new URL(link.href).pathname === location.pathname) link.setAttribute("aria-current", "page");
+});
 drawKey();
 refresh();
 setInterval(refresh, 30000);

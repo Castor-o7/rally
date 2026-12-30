@@ -1696,6 +1696,36 @@ fn the_main_screen_draws_the_open_rally() {
     has("second", "Second");
     assert_eq!(probe["fills"], json!(["url(#h-claimed)", "none"]), "{seen}");
     assert_eq!(probe["markup"], 0, "{seen}");
+
+    // RAL-283: the Board names the same stories, each in its column, and opens their details.
+    let board = r##"(async () => {
+        const until = Date.now() + 20000;
+        while (!document.querySelector("#columns li") && Date.now() < until) await new Promise((r) => setTimeout(r, 50));
+        return {
+            columns: [...document.querySelectorAll("#columns section")].map((s) =>
+                [s.querySelector("h2").firstChild.textContent, ...[...s.querySelectorAll("a")].map((a) => a.textContent)]),
+            link: document.querySelector("#columns a").getAttribute("href"),
+            here: document.querySelector("nav [aria-current]").textContent,
+            markup: document.querySelectorAll("#sky img, #sky script").length,
+        };
+    })()"##;
+    let (ok, seen, stderr) = run_browser_env(
+        &viewer,
+        &chrome,
+        Some(board),
+        None,
+        None,
+        &[("RALLY_BROWSER_PAGE", "/board")],
+    );
+    assert!(ok, "{seen}\n{stderr}");
+    assert_eq!(
+        seen["probe"],
+        json!({
+            "columns": [["Not started", "Second"], ["Being built", ATTACK], ["Waiting for a check"], ["Checked"]],
+            "link": "/details#/story/APP-2", "here": "Board", "markup": 0,
+        }),
+        "{seen}"
+    );
 }
 
 /// RAL-90, in the browser: ages tick between polls, the live indicator shows, Verified is green
