@@ -698,8 +698,9 @@ def fetch(path: Path, sha: str) -> None:
     git("cat-file", "-e", f"{sha}^{{commit}}", cwd=path)
 
 
-def job_command(job: Job, play: bool) -> list[str]:
-    """The job inside its systemd scope: capped memory and CPU, and `timeout` as the backstop."""
+def job_command(job: Job, play: bool, unit: str | None = None) -> list[str]:
+    """The job inside its systemd scope: capped memory and CPU, and `timeout` as the backstop.
+    `unit` names the scope, so the run can be stopped by it (RAL-288)."""
     cpu = job.cpu
     if play:
         cpu = PLAY_CPU_QUOTA if _pct(job.cpu) > _pct(PLAY_CPU_QUOTA) else job.cpu
@@ -707,11 +708,54 @@ def job_command(job: Job, play: bool) -> list[str]:
     # from its own environment, before bash sees it (muster's ${BUN_VERSION} came out empty).
     cmd = ["systemd-run", "--user", "--scope", "--quiet", "--collect", "--expand-environment=no",
            "-p", f"MemoryMax={job.mem}", "-p", "MemorySwapMax=0", "-p", f"CPUQuota={cpu}"]
+    if unit:
+        cmd += [f"--unit={unit}", "-p", f"TimeoutStopSec={STOP_GRACE_SECS}"]
     if play:
         cmd.append("--nice=19")
     cmd += ["--", "timeout", "--kill-after=30s", f"{job.timeout_min}m",
             "bash", "-eo", "pipefail", "-c", job.run]
     return cmd
+
+
+# How long a stopped run has to end by itself before systemd kills what's left of its scope.
+STOP_GRACE_SECS = 20
+_run_seq = itertools.count(1)
+
+
+def run_unit(name: str, sha: str, job: str) -> str:
+    """A scope name of this run's own: the commit and job to read, the pid and a count so that no
+    two runs share one."""
+    return f"ci-local-{name}-{sha[:12]}-{job}-{os.getpid()}-{next(_run_seq)}.scope"
+
+
+def stop_scope(unit: str) -> bool:
+    """Stops one run's scope: every process in it, and nothing outside it. False if it couldn't be."""
+    try:
+        return subprocess.run(["systemctl", "--user", "stop", unit], capture_output=True,
+                              timeout=STOP_GRACE_SECS + 30).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def wait_or_stop(proc: subprocess.Popen, unit: str, drop: "Drop | None", every: float = 1.0) -> int:
+    """Waits for a run to end, and returns its exit code. If its head is dropped meanwhile (its pull
+    request moved on, or closed), the run's scope is stopped and `Stopped` raised (RAL-288). A run
+    that passed before the stop reached it keeps its result, and one that can't be stopped is waited
+    for, as before."""
+    asked = False
+    while True:
+        try:
+            rc = proc.wait(timeout=every)
+        except subprocess.TimeoutExpired:
+            if not asked and drop is not None and drop.is_set():
+                asked = True
+                if not stop_scope(unit):
+                    log(f"{unit}: couldn't be stopped, so it runs to its end")
+                    drop = None
+            continue
+        if asked and drop is not None and rc != 0:
+            raise Stopped(drop.reason)
+        return rc
 
 
 def _pct(q: str) -> int:
@@ -1064,8 +1108,8 @@ def prune_targets(root: Path, repos: dict[str, str], remove: bool = False,
 
 
 class Drop(threading.Event):
-    """Set when a queued head won't be run after all (RAL-247): its pull request moved to a newer
-    head, or closed. `reason` says which, for the statuses it closes."""
+    """Set when a head isn't wanted any more (RAL-247): its pull request moved to a newer head, or
+    closed. Its queued jobs never start, and its running ones are stopped (RAL-288). `reason` says which, for the statuses it closes."""
 
     def __init__(self):
         super().__init__()
@@ -1082,6 +1126,10 @@ class Drop(threading.Event):
 
 class Superseded(Exception):
     """A queued job whose head was dropped before it ran (RAL-247)."""
+
+
+class Stopped(Superseded):
+    """A running job stopped because its head was dropped (RAL-288)."""
 
 
 class TargetQueue:
@@ -1205,7 +1253,8 @@ def run_job(name: str, sha: str, job: Job, src: Path, stop: threading.Event, ref
             git("worktree", "add", "--detach", "--force", str(work), sha, cwd=src)
         script = (PG_START if job.postgres else "") + job.run
         run_spec = Job(**{**job.__dict__, "run": script})
-        cmd = job_command(run_spec, play)
+        unit = run_unit(name, sha, job.name)
+        cmd = job_command(run_spec, play, unit)
         started = time.time()
         with open(logfile, "w") as out:
             out.write(f"# ci-local {name}@{sha} job {job.name}, slot {slot.number}"
@@ -1213,15 +1262,20 @@ def run_job(name: str, sha: str, job: Job, src: Path, stop: threading.Event, ref
                       f"# MemoryMax={job.mem} CPUQuota={job.cpu} timeout={job.timeout_min}m\n"
                       f"# {shlex.join(cmd[:cmd.index('--')])}\n\n")
             out.flush()
-            rc = subprocess.run(cmd, cwd=work, env=job_env(name, job, tmp, sha=sha), stdout=out,
-                                stderr=subprocess.STDOUT,
-                                pass_fds=(run_lock.fd, target_fd)).returncode
-            secs = int(time.time() - started)
-            out.write(f"\n# exit {rc} after {secs}s\n")
-        shutil.rmtree(tmp, ignore_errors=True)
-        shutil.rmtree(work, ignore_errors=True)
-        with repo_lock(name):
-            git("worktree", "prune", cwd=src)
+            proc = subprocess.Popen(cmd, cwd=work, env=job_env(name, job, tmp, sha=sha), stdout=out,
+                                    stderr=subprocess.STDOUT, pass_fds=(run_lock.fd, target_fd))
+            try:
+                rc = wait_or_stop(proc, unit, drop)
+                out.write(f"\n# exit {rc} after {int(time.time() - started)}s\n")
+            except Stopped as e:
+                out.write(f"\n# stopped after {int(time.time() - started)}s: {e}\n")
+                raise
+            finally:
+                secs = int(time.time() - started)
+                shutil.rmtree(tmp, ignore_errors=True)
+                shutil.rmtree(work, ignore_errors=True)
+                with repo_lock(name):
+                    git("worktree", "prune", cwd=src)
     timed_out = rc == 124
     verdict = "passed" if rc == 0 else ("timed out" if timed_out else f"failed (exit {rc})")
     return rc == 0, said(verdict, secs, logfile)
@@ -1345,7 +1399,10 @@ def run_commit(name: str, full: str, sha: str, gh: GitHub | None,
                                   started=lambda: started(job))
         except Superseded as e:
             # Never left pending: a job that won't run says so (RAL-247).
-            post(f"local/{job.name}", "error", f"not run: {e}")
+            verb = "stopped" if isinstance(e, Stopped) else "not run"
+            post(f"local/{job.name}", "error", f"{verb}: {e}")
+            if isinstance(e, Stopped):
+                log(f"{name}@{sha[:12]} {job.name}: stopped, {e}")
             results[job.name] = False
             dropped.add(job.name)
             return
@@ -1747,7 +1804,8 @@ def serve(repos: dict[str, str], gh: GitHub, state: State, once: bool = False,
                     limited = False
                 alarm.answered()
                 # RAL-247: a pull request that moved to a newer head, or closed, drops its older
-                # head's queued jobs. Running ones finish. A commit that's still some head here
+                # head's jobs: queued ones never start, running ones are stopped (RAL-288). A
+                # commit that's still some head here
                 # (main's too, or another pull request's) is kept.
                 now_at = {h["ref"]: h["sha"] for h in heads}
                 current = set(now_at.values())
