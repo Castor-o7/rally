@@ -15,6 +15,7 @@
   }
 }
 * { box-sizing: border-box; }
+.keep { display: inline-block; max-width: 100%; overflow-wrap: anywhere; }
 html {
   background: var(--page) radial-gradient(900px 640px at 50% 48vh, var(--glow) 0, var(--mid) 46%, var(--page) 78%) no-repeat;
 }
@@ -107,6 +108,7 @@ ul { list-style: none; margin: 0; padding: 0; }
 .ask.urgent b { color: var(--wrong); }
 .ask p { margin: 4px 0 8px; font-size: 16px; line-height: 1.35; overflow-wrap: anywhere; }
 .ask small { display: block; color: var(--dim); }
+.ask form { margin-top: 10px; }
 .ask form small { margin-top: 8px; }
 .ask small.wrong { color: var(--wrong); }
 .ask > button { margin-top: 8px; }
@@ -139,7 +141,6 @@ button:disabled { opacity: .5; cursor: default; }
 #columns a { display: block; color: var(--ink); text-decoration: none; line-height: 1.3; overflow-wrap: anywhere; }
 #columns a:hover { text-decoration: underline; }
 #columns small { display: inline; font-size: 12.5px; color: var(--dim); }
-#columns small + small { white-space: nowrap; }
 #columns small + small::before { content: " · "; }
 #columns small.you { color: var(--light); }
 #columns small.wrong, #columns small.back { color: var(--wrong); }

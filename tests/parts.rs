@@ -127,10 +127,21 @@ fn one_start_does_it_all_and_the_data_stays() {
     });
     assert_eq!(pids(&root), first);
 
-    // The viewer can't write, and starts with no one else's projects.
+    // The viewer can only tick off and answer, and starts with no one else's projects.
     let viewer = std::fs::read_to_string(root.join("parts/ledger/machines.json")).unwrap();
     let machines: serde_json::Value = serde_json::from_str(&viewer).unwrap();
-    assert_eq!(machines["viewer"]["read_only"], true, "{machines}");
+    assert_eq!(machines["viewer"]["viewer"], true, "{machines}");
+    let viewer: rally::access::Pairing = serde_json::from_str(
+        &std::fs::read_to_string(root.join("parts/pairing/viewer.json")).unwrap(),
+    )
+    .unwrap();
+    let who = rally::client::request(&viewer, "GET", "/v1/whoami", None, &[]).unwrap();
+    let who: serde_json::Value = serde_json::from_str(&who.body).unwrap();
+    assert_eq!(
+        (&who["viewer"], &who["answers"]),
+        (&true.into(), &true.into()),
+        "{who}"
+    );
     assert_eq!(
         std::fs::read_to_string(root.join("parts/pairing/projects.json"))
             .unwrap()
@@ -298,9 +309,12 @@ fn an_agent_gets_this_marshal_and_only_the_permission_it_was_given() {
     let address = std::fs::read_to_string(file).unwrap();
     assert_eq!(address.trim(), env["MARSHAL_DAEMON_ADDRESS"]);
     assert_eq!(address.trim(), env["RALLY_MARSHAL_ADDRESS"]);
-    assert_eq!(
-        read(wiring.files.settings.unwrap())["permissions"],
-        serde_json::Value::Null
+    let denied = rally::key::denied_rules(&Home::at(scratch.root("one")));
+    let settings = read(wiring.files.settings.unwrap());
+    assert_eq!(settings["permissions"], serde_json::json!({"deny": denied}));
+    assert!(
+        settings["apiKeyHelper"].is_null(),
+        "it would come before the person's own sign-in"
     );
     let allowed = read(
         set.0
@@ -312,7 +326,7 @@ fn an_agent_gets_this_marshal_and_only_the_permission_it_was_given() {
     );
     assert_eq!(
         allowed["permissions"],
-        serde_json::json!({"allow": rally::agent::claude_rules("team-1")})
+        serde_json::json!({"deny": denied, "allow": rally::agent::claude_rules("team-1")})
     );
     for bad in ["", "../x", "Team 1", "a;b", "rally", "viewer", "you"] {
         assert!(
@@ -322,6 +336,247 @@ fn an_agent_gets_this_marshal_and_only_the_permission_it_was_given() {
             "{bad:?}"
         );
     }
+}
+
+/// The files under `dir` that hold `text`.
+fn holding(dir: &Path, text: &str) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut folders = vec![dir.to_owned()];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(folder).unwrap().flatten() {
+            let kind = entry.file_type().unwrap();
+            if kind.is_dir() {
+                folders.push(entry.path());
+            } else if kind.is_file() {
+                // One that went while we looked, as the database's do, holds nothing.
+                let bytes = std::fs::read(entry.path()).unwrap_or_default();
+                if bytes.windows(text.len()).any(|w| w == text.as_bytes()) {
+                    found.push(entry.path());
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Types at a program in a real terminal. Its arguments are pairs, what to wait for and then what to
+/// type, and the program's own after `--`. It prints all that the terminal showed.
+const TYPIST: &str = r#"
+import os, pty, select, sys
+split = sys.argv.index("--")
+turns, program = sys.argv[1:split], sys.argv[split + 1:]
+pid, terminal = pty.fork()
+if pid == 0:
+    os.execv(program[0], program)
+at = 0
+seen = b""
+def more():
+    global seen
+    if not select.select([terminal], [], [], 30)[0]:
+        sys.exit("it went quiet: " + seen.decode())
+    try:
+        got = os.read(terminal, 4096)
+    except OSError:
+        got = b""
+    seen += got
+    return got
+for wait, answer in zip(turns[::2], turns[1::2]):
+    while wait.encode() not in seen[at:]:
+        if not more():
+            sys.exit("it ended: " + seen.decode())
+    at = seen.index(wait.encode(), at) + len(wait)
+    os.write(terminal, answer.encode().decode("unicode_escape").encode())
+while more():
+    pass
+os.waitpid(pid, 0)
+sys.stdout.write(seen.decode())
+"#;
+
+/// Runs `rally` in a real terminal for a person whose Claude Code, a stand-in, isn't signed in.
+fn typed(scratch: &Scratch, root: &Path, turns: &[&str], args: &[&str]) -> String {
+    let bin = scratch.root("agent");
+    std::fs::create_dir_all(&bin).unwrap();
+    let claude = bin.join("claude");
+    std::fs::write(&claude, "#!/bin/sh\necho '{\"loggedIn\": false}'\n").unwrap();
+    std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = std::env::var_os("PATH").unwrap();
+    let path = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&path)));
+    let out = Command::new("python3")
+        .args(["-c", TYPIST])
+        .args(turns)
+        .arg("--")
+        .arg(env!("CARGO_BIN_EXE_rally"))
+        .args(args)
+        .env("PATH", path.unwrap())
+        .env("RALLY_HOME", root)
+        .env_remove("ANTHROPIC_API_KEY")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap()
+}
+
+#[test]
+fn stopping_setup_says_so_and_keeps_the_answers_and_a_key_can_be_changed() {
+    let scratch = Scratch::new();
+    let root = scratch.root("one");
+    let home = Home::at(&root);
+    // Ctrl+D, q, and Ctrl+C where typing is hidden.
+    for (turns, args) in [
+        (
+            &[
+                "no key > ",
+                "\\n",
+                "window > ",
+                "background\\n",
+                "4 > ",
+                "\\x04",
+            ][..],
+            &[][..],
+        ),
+        (&["no key > ", "\\n", "background > ", "q\\n"], &[]),
+        (&["no key > ", "\\x03"], &[]),
+    ] {
+        let shown = typed(&scratch, &root, turns, args);
+        assert!(
+            shown.contains("Rally hasn't started. Your answers so far are kept"),
+            "{shown}"
+        );
+        assert!(!root.join("settings.json").exists());
+    }
+    // Finished, but with no way in for the agent, nothing starts.
+    let all = [
+        "no key > ",
+        "\\n",
+        "background > ",
+        "\\n",
+        "4 > ",
+        "2\\n",
+        "no > ",
+        "\\n",
+    ];
+    let shown = typed(&scratch, &root, &all, &[]);
+    assert!(
+        shown.contains("still needs a way in, so Rally hasn't started"),
+        "{shown}"
+    );
+    assert!(root.join("settings.json").exists() && !root.join("parts").exists());
+
+    let kept = || {
+        rally::key::read(&home, "claude")
+            .unwrap()
+            .map(|key| key.reveal().to_owned())
+    };
+    let asks = "it is > ";
+    let shown = typed(&scratch, &root, &[asks, "sk-made-up-1\\n"], &["key"]);
+    assert!(
+        !shown.contains("sk-made-up-1") && shown.contains("Key taken"),
+        "{shown}"
+    );
+    assert_eq!(kept().as_deref(), Some("sk-made-up-1"));
+    typed(&scratch, &root, &[asks, "\\n"], &["key"]);
+    typed(&scratch, &root, &[asks, "sk-made-up-2\\n"], &["key"]);
+    assert_eq!(kept().as_deref(), Some("sk-made-up-2"));
+    let shown = typed(&scratch, &root, &[asks, "remove\\n"], &["key"]);
+    assert!(shown.contains("removed") && kept().is_none(), "{shown}");
+    let shown = typed(&scratch, &root, &[], &["key", "sk-made-up-3"]);
+    assert!(
+        shown.contains("alone") && !shown.contains("sk-made-up-3"),
+        "{shown}"
+    );
+}
+
+/// A key given to setup is in its own file and nowhere else in a Rally that ran, was backed up and
+/// stopped (RAL-291).
+#[test]
+fn an_agents_key_is_found_in_its_own_file_only() {
+    const MADE_UP: &str = "sk-made-up-for-the-leak-search-8261";
+    let scratch = Scratch::new();
+    let root = scratch.root("one");
+    let home = Home::at(&root);
+    let set = Stop(scratch.set("one"));
+    let key = format!("{MADE_UP}\\n");
+    let turns = [
+        "no key > ",
+        &key,
+        "window > ",
+        "\\n",
+        "4 > ",
+        "\\n",
+        "no > ",
+        "yes\\n",
+    ];
+    let shown = typed(&scratch, &root, &turns, &["setup"]);
+    assert!(
+        shown.contains("Saved.") && !shown.contains(MADE_UP),
+        "{shown}"
+    );
+    set.0.start().unwrap();
+    let wiring = set
+        .0
+        .wiring(&rally::agent::Agent::Claude, "team-1", true)
+        .unwrap();
+    for (name, value) in &wiring.env {
+        assert!(!value.contains(MADE_UP), "{name}");
+    }
+    let settings: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(wiring.files.settings.unwrap()).unwrap()).unwrap();
+    // As Claude Code runs it: through the shell, wherever it is.
+    let helper = settings["apiKeyHelper"].as_str().unwrap();
+    let ran = |line: &str| {
+        let out = Command::new("sh")
+            .args(["-c", line])
+            .env_clear()
+            .output()
+            .unwrap();
+        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+        (out.status.success(), text(&out.stdout), text(&out.stderr))
+    };
+    assert_eq!(ran(helper), (true, format!("{MADE_UP}\n"), String::new()));
+    // A key typed where a name goes isn't said back.
+    let (ok, out, err) = ran(&format!("{helper}{MADE_UP}_X"));
+    assert!(
+        !ok && !out.contains(MADE_UP) && !err.contains(MADE_UP),
+        "{out}{err}"
+    );
+
+    // Another agent finds it in the variable it reads, and nothing but its name is on a command line.
+    let run = format!(
+        "{}; true",
+        helper.replace("read-key claude", "with-key claude MY_KEY -- /usr/bin/env")
+    );
+    let (_, out, _) = ran(&run);
+    assert!(out.contains(&format!("MY_KEY={MADE_UP}")), "{out}");
+
+    // Something recorded, and every part given the time to write what it writes.
+    assert!(rally(&set.0, "team-1", &["records"]).0);
+    set.0.restart("service").unwrap();
+    set.0.restart("viewer").unwrap();
+    let mut looked = 0;
+    for process in pids(&root).as_object().unwrap().values() {
+        let pid = &process["pid"];
+        for file in ["cmdline", "environ"] {
+            let bytes = std::fs::read(format!("/proc/{pid}/{file}")).unwrap_or_default();
+            looked += usize::from(!bytes.is_empty());
+            assert!(
+                !String::from_utf8_lossy(&bytes).contains(MADE_UP),
+                "{pid} {file}"
+            );
+        }
+    }
+    if cfg!(target_os = "linux") {
+        assert!(looked > NAMES.len(), "it read the processes: {looked}");
+    }
+    set.0.stop().unwrap();
+    assert_eq!(holding(&root, MADE_UP), [root.join("keys/claude")]);
+
+    assert!(rally::key::remove(&home, "claude").unwrap());
+    let (ok, out, err) = ran(helper);
+    assert!(!ok && out.is_empty() && err.contains("rally key"), "{err}");
 }
 
 /// Needs the real Marshal: the digest goes to the session the launcher wrote down for the Watchman.

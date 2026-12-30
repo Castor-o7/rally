@@ -55,12 +55,13 @@ if [ -n "$mac" ]; then
   libpq=$(cd "$out/lib" && ls libpq.*.dylib | sort | head -1)
   for file in "$out"/bin/* "$out"/lib/*; do
     [ -L "$file" ] && continue
-    otool -L "$file" | awk 'NR > 1 {print $1}' | grep "^$prefix/lib/" | while read -r old; do
+    # Matched in awk, not grep, which fails when a file needs none of them and so ends the script.
+    otool -L "$file" | awk -v lib="$prefix/lib/" 'NR > 1 && index($1, lib) == 1 {print $1}' | while read -r old; do
       install_name_tool -change "$old" "@loader_path/../lib/$(basename "$old")" "$file"
     done
     case $file in "$out/lib/libpq"*) install_name_tool -id "@loader_path/../lib/$libpq" "$file" ;; esac
     strip -x "$file"
-    codesign --force --sign - "$file" 2>/dev/null
+    codesign --force --sign - "$file" 2>"$work/codesign.log" || { cat "$work/codesign.log" >&2; exit 1; }
   done
 else
   find "$out/bin" "$out/lib" -type f -exec strip --strip-unneeded {} +

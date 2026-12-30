@@ -36,10 +36,14 @@ function lasted(ms) {
   if (minutes < 120) return minutes + " min";
   return minutes < 2880 ? Math.floor(minutes / 60) + " h" : Math.floor(minutes / 1440) + " days";
 }
-// Words around a time that keep themselves current.
+// A name or a time that moves to the next line whole, and breaks only if it's wider than the line.
+const keep = (text) => h("span", "keep", text);
+// Words around a time that keep themselves current. `before` is text, or a list with names in it.
 function timed(before, ms, after, className) {
   const node = h("small", className || "");
-  node.timed = () => { node.textContent = before + (ms ? lasted(ms) + after : ""); };
+  const time = ms ? keep("") : null;
+  node.append(...[before, time].flat().filter((part) => part));
+  node.timed = () => { if (time) time.textContent = lasted(ms) + after; };
   node.dataset.timed = "";
   node.timed();
   return node;
@@ -110,7 +114,7 @@ function middle(data, story) {
       : watch.waiting ? watch.waiting + " to check" : "Nothing to check";
   if (data.phase === "closed" || watch.running === false) watched = null;
   box.replaceChildren(h("p", "count", String(data.checked)), h("p", "dim", "of " + data.total + (data.incomplete ? " or more" : "") + " checked"),
-    eye(watch), watched, h("p", "", doing));
+    eye(watch), watched || "", h("p", "", doing));
 }
 
 function drawRing(data, width, height, small) {
@@ -206,7 +210,7 @@ function teamWords(team) {
   if (team.running === false) return timed("Not running", null, "", "wrong");
   const stopped = team.stopped;
   if (stopped && stopped.on_you) return timed("Waiting for you, ", stopped.at_ms, "", "you");
-  if (stopped) return timed("Waiting" + (stopped.on ? " for " + stopped.on : "") + ", ", stopped.at_ms, "");
+  if (stopped) return timed(stopped.on ? ["Waiting for ", keep(stopped.on + ","), " "] : "Waiting, ", stopped.at_ms, "");
   const before = { claimed: "Building, ", sent_back: "Sent back ", in_review: "Handed in " }[team.state];
   if (!before) return timed("Free", null, "");
   return timed(before, team.at_ms, team.state === "claimed" ? "" : " ago");
@@ -312,10 +316,11 @@ function mark(state) {
 function card(story, goal, team) {
   const link = h("a", "", String(story.title || story.id));
   link.href = "/details#/story/" + encodeURIComponent(story.id);
-  const facts = [story.title ? story.id : null, story.state === "ready" ? null : story.team].filter(Boolean).join(" · ");
+  const facts = [story.title ? story.id : null, story.state === "ready" ? null : story.team].filter(Boolean)
+    .flatMap((fact, i) => [i ? " · " : null, keep(String(fact))]);
   const on = team && team.story === story.id ? team : null;
   const stuck = on && (on.running === false || on.stopped);
-  const item = h("li", "", mark(story.state), h("div", "", link, h("small", "", facts),
+  const item = h("li", "", mark(story.state), h("div", "", link, h("small", "", ...facts),
     stuck ? teamWords(on) : story.state === "sent_back" ? timed("Sent back ", story.at_ms, " ago", "back")
       : story.state === "ready" ? null : timed("", story.at_ms, story.state === "claimed" ? "" : " ago")));
   item.title = goal;
@@ -401,7 +406,19 @@ function drawLamplighter(data) {
     h("div", "", h("span", wrong ? "wrong" : "", words), check));
 }
 
-function answerBox(ask) {
+// Why words already written can't be sent now, or null.
+function whyNot(ask, can) {
+  if (ask.gone) {
+    const items = (status.ledger && status.ledger.inbox && status.ledger.inbox.items) || [];
+    const closed = items.some((item) => item.seq === ask.seq && item.closed);
+    return (closed ? "This was closed while you were writing." : "This is no longer in Rally's list.") + " These words weren't sent; they're kept here.";
+  }
+  if (can && ask.answerable) return null;
+  const reason = status.answers && status.answers.reason;
+  return "This can't be answered from here now" + (reason ? ": " + reason : "") + ". Your words are kept.";
+}
+
+function answerBox(ask, stop) {
   const draft = drafts.get(ask.seq);
   if (!draft) {
     const open = h("button", ask.answer ? "quiet" : "", ask.answer ? "Change" : "Answer");
@@ -409,6 +426,7 @@ function answerBox(ask) {
     open.addEventListener("click", () => {
       // `replaces` is the answer on the screen now, so nobody replaces one they haven't seen.
       drafts.set(ask.seq, { text: ask.answer ? String(ask.answer.text || "") : "", key: newKey(), said: "",
+        first: ask.answer ? String(ask.answer.text || "") : "",
         replaces: ask.answer ? ask.answer.seq : undefined });
       drawAsks(true);
       const box = document.querySelector(`[data-answer="${ask.seq}"]`);
@@ -419,13 +437,13 @@ function answerBox(ask) {
   const text = h("textarea");
   text.maxLength = 2000;
   text.value = draft.text;
-  text.readOnly = Boolean(draft.sending);
+  text.readOnly = Boolean(draft.sending || ask.gone);
   text.dataset.answer = ask.seq;
   text.setAttribute("aria-label", "Your answer");
   const send = h("button", "", draft.sending ? "Sending…" : "Send");
   send.type = "submit";
-  send.disabled = Boolean(draft.sending) || !draft.text.trim();
-  const cancel = h("button", "quiet", "Cancel");
+  send.disabled = Boolean(draft.sending || stop) || !draft.text.trim();
+  const cancel = h("button", "quiet", ask.gone ? "Discard" : "Cancel");
   cancel.type = "button";
   cancel.disabled = Boolean(draft.sending);
   cancel.addEventListener("click", () => { drafts.delete(ask.seq); drawAsks(true); });
@@ -433,14 +451,14 @@ function answerBox(ask) {
     // Other words are another answer, so a retry of them mustn't be taken for the first.
     draft.text = text.value;
     draft.key = newKey();
-    send.disabled = !draft.text.trim();
+    send.disabled = Boolean(stop) || !draft.text.trim();
   });
-  const said = h("small", "", draft.said);
+  const said = h("small", stop ? "wrong" : "", stop || draft.said);
   said.setAttribute("role", "status");
-  const form = h("form", "", text, send, cancel, said);
+  const form = h("form", "", text, ask.gone ? null : send, cancel, said);
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
-    if (draft.sending) return;
+    if (draft.sending || stop) return;
     draft.sending = true;
     draft.said = "";
     drawAsks(true);
@@ -485,21 +503,31 @@ function drawAsks(force) {
   if (now === asksDrawn && !force) return false;
   const was = document.activeElement && document.activeElement.dataset ? document.activeElement.dataset.answer : null;
   asksDrawn = now;
-  // An item that has gone takes its draft with it.
-  for (const seq of drafts.keys()) if (!asks.some((ask) => ask.seq === seq)) drafts.delete(seq);
+  const cards = [...asks];
+  for (const [seq, draft] of drafts) {
+    const place = asks.findIndex((ask) => ask.seq === seq);
+    if (place >= 0) {
+      Object.assign(draft, { ask: asks[place], place });
+    } else if (draft.ask && draft.text.trim() && draft.text !== draft.first) {
+      // The item has gone, but the person's words stay until they discard them.
+      cards.splice(draft.place, 0, { ...draft.ask, gone: true });
+    } else if (!draft.sending) {
+      drafts.delete(seq);
+    }
+  }
   const box = byId("asks");
   const hidden = box.hidden;
-  box.hidden = asks.length === 0;
-  box.replaceChildren(...asks.map((ask) => {
+  box.hidden = cards.length === 0;
+  box.replaceChildren(...cards.map((ask) => {
     const done = ask.answer && typeof ask.answer === "object";
     const says = done ? "asked you" : { question: "asks you", notice: "tells you" }[ask.kind] || "needs you";
     const link = h("a", "", "Details");
     link.href = "/details#/inbox/" + ask.seq;
     return h("article", "ask" + (done || ask.kind === "notice" ? " notice" : ask.urgent ? " urgent" : ""),
-      h("b", "", (ask.urgent && !done ? "Urgent: " : "") + (ask.from || "Someone") + " " + says),
+      h("b", "", ask.urgent && !done ? "Urgent: " : null, keep(String(ask.from || "Someone")), " " + says),
       h("p", "", String(ask.text || "")), ask.ask ? h("p", "", String(ask.ask)) : null,
       ...(done ? answered(ask.answer) : []),
-      ask.answerable && can ? answerBox(ask) : h("small", "", link));
+      drafts.has(ask.seq) || (ask.answerable && can) ? answerBox(ask, whyNot(ask, can)) : h("small", "", link));
   }));
   const again = was && document.querySelector(`[data-answer="${was}"]`);
   if (again) { again.focus(); again.setSelectionRange(again.value.length, again.value.length); }

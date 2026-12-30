@@ -130,7 +130,7 @@ pub struct PartHealth {
 pub struct Parts {
     /// The viewer's address, such as `http://127.0.0.1:41873/`.
     pub viewer: Option<String>,
-    /// The pairing that writes. The viewer's read-only one is beside it.
+    /// The pairing that writes. The viewer's own is beside it.
     pub pairing: PathBuf,
     /// The parts this call started. The rest were already running.
     pub started: Vec<&'static str>,
@@ -171,6 +171,16 @@ struct Written {
     /// The loopback port of each listener, kept so that running agents still find it after a restart.
     ports: BTreeMap<String, u16>,
     processes: BTreeMap<String, Process>,
+}
+
+/// Refuses root, whose database Postgres won't run.
+pub fn not_as_root() -> Result<(), String> {
+    if rustix::process::geteuid().is_root() {
+        return Err(
+            "Rally can't run as root, because its database refuses to. Run it as your own user, without sudo".into(),
+        );
+    }
+    Ok(())
 }
 
 /// Starts what isn't running, and returns once every part answers. Safe to repeat.
@@ -268,12 +278,7 @@ impl<'a> Set<'a> {
     }
 
     fn may_start(&self) -> Result<(), String> {
-        if rustix::process::geteuid().is_root() {
-            return Err(
-                "Rally can't run as root, because its database refuses to. Run it as your own user, without sudo"
-                    .into(),
-            );
-        }
+        not_as_root()?;
         for dir in [
             &self.dir,
             &self.logs,
@@ -433,7 +438,7 @@ impl<'a> Set<'a> {
         let state = StateDir::open(&self.dir.join("ledger")).map_err(|e| e.to_string())?;
         {
             let _lock = self.lock()?;
-            pair(&state, who, false, &service, &pairing)?;
+            pair(&state, who, Pairs::Writer, &service, &pairing)?;
         }
         let daemon = format!("ws://{}", address(&written, "messages")?);
         let hooks_at = format!("http://{}", address(&written, "hooks")?);
@@ -449,7 +454,14 @@ impl<'a> Set<'a> {
             daemon: &daemon,
             token: NO_TOKEN,
         };
-        let files = agent.write_files(&dir, who, &marshal, allow_rally_commands)?;
+        let files = agent.write_files(
+            &Home::at(&self.root),
+            &self.programs.rally,
+            &dir,
+            who,
+            &marshal,
+            allow_rally_commands,
+        )?;
 
         let bin = self.programs.rally.parent().unwrap_or(Path::new("/"));
         let path = std::env::var_os("PATH").unwrap_or_default();
@@ -944,17 +956,17 @@ impl<'a> Set<'a> {
         let at = address(written, "service")?;
         let ledger = self.dir.join("ledger");
         let state = StateDir::open(&ledger).map_err(|e| e.to_string())?;
-        pair(&state, PERSON, false, &at, &self.pairing())?;
+        pair(&state, PERSON, Pairs::Writer, &at, &self.pairing())?;
         pair(
             &state,
             VIEWER,
-            true,
+            Pairs::Dashboard,
             &at,
             &self.pairings().join(view::VIEWER_PAIRING),
         )?;
         // Agents paired before, if the port had to change.
         for (who, file) in self.agents() {
-            pair(&state, &who, false, &at, &file)?;
+            pair(&state, &who, Pairs::Writer, &at, &file)?;
         }
         let mut command = Command::new(&self.programs.rally);
         clean(&mut command)
@@ -969,7 +981,12 @@ impl<'a> Set<'a> {
             // The defaults suit many machines sharing one service. A Watchman writes down a whole plan at once.
             .args(["--write-burst", "200", "--write-per-second", "2"])
             // Off by default only for ledgers an older Rally may still have to read, and a new one has none.
-            .args(["--request-keys", "--submit-diffs", "--rally-rooms"])
+            .args([
+                "--request-keys",
+                "--submit-diffs",
+                "--rally-rooms",
+                "--answers",
+            ])
             .env(
                 "RALLY_MARSHAL_ADDRESS",
                 format!("ws://{}", address(written, "messages")?),
@@ -1379,29 +1396,35 @@ fn choose_port(written: &mut Written, listener: &str) -> Result<(), String> {
     }
 }
 
+/// What a pairing may do.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pairs {
+    Writer,
+    /// Reads, ticks the person's items off and records their answers, and nothing else (RAL-284).
+    Dashboard,
+}
+
 /// Makes sure `file` is a pairing of `name` with the service at `at`. The token isn't kept by the service, so a
 /// lost file means a new one.
-fn pair(
-    state: &StateDir,
-    name: &str,
-    read_only: bool,
-    at: &str,
-    file: &Path,
-) -> Result<(), String> {
+fn pair(state: &StateDir, name: &str, what: Pairs, at: &str, file: &Path) -> Result<(), String> {
     let known = state.paired(name).map_err(|e| e.to_string())?;
-    let pairing = match (known, read_pairing(file)) {
+    // A Rally set up before the person could answer has a dashboard that only reads. It's paired again.
+    let same = state.is_viewer(name).map_err(|e| e.to_string())? == (what == Pairs::Dashboard);
+    let pairing = match (known.filter(|_| same), read_pairing(file)) {
         (Some(_), Ok(pairing)) if pairing.address == at => return Ok(()),
         (Some(_), Ok(pairing)) => Pairing {
             address: at.to_owned(),
             ..pairing
         },
-        (known, _) => {
+        _ => {
             if known.is_some() {
                 state.revoke(name).map_err(|e| e.to_string())?;
             }
-            state
-                .add_machine(name, at, read_only)
-                .map_err(|e| e.to_string())?
+            match what {
+                Pairs::Writer => state.add_machine(name, at, false),
+                Pairs::Dashboard => state.add_viewer(name, at),
+            }
+            .map_err(|e| e.to_string())?
         }
     };
     write_whole(file, &pairing)

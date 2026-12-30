@@ -75,6 +75,9 @@ pub struct Settings {
     /// message. Never a key.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub agent_command: Vec<String>,
+    /// For [`AgentChoice::Other`]: the variable it reads its API key from. Never the key itself.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_key_variable: Option<String>,
     pub lamplighter: Lamplighter,
     pub teams: u8,
     /// `auto`, `none`, or a terminal app's name: see `terminal.rs`.
@@ -92,6 +95,7 @@ impl Default for Settings {
             version: 1,
             agent: AgentChoice::default(),
             agent_command: Vec::new(),
+            agent_key_variable: None,
             lamplighter: Lamplighter::default(),
             teams: 4,
             terminal: "auto".to_owned(),

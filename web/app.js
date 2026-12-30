@@ -239,7 +239,7 @@ function renderLedger(ledger, backup, now, untrusted, rally, roster) {
   }
   const check = ledger.check;
   const stale = now - ledger.read_at_ms > LIVE_STALE_MS;
-  if (ledger.read_only !== true) {
+  if (ledger.read_only !== true && ledger.viewer !== true) {
     root.append(el("p", "warning", "⚠ This viewer is using a credential that can write. Pair it with a read-only one."));
   }
   if (stale) {

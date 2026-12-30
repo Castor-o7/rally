@@ -25,6 +25,7 @@ pub fn version() -> &'static str {
 
 pub mod access;
 pub mod agent;
+pub mod answers;
 pub mod backup;
 pub mod brief;
 pub mod builds;
@@ -42,6 +43,7 @@ pub mod home;
 pub mod in_flight;
 pub mod inbox;
 pub mod init;
+pub mod key;
 pub mod lantern;
 pub mod last_check;
 pub mod launch;

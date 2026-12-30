@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 
 use serde_json::json;
 
+use crate::home::Home;
+use crate::key;
 use crate::parts::write_whole;
 use crate::settings::allowed_commands;
 use crate::terminal;
@@ -131,6 +133,30 @@ impl Agent {
         }
     }
 
+    /// The variable whose key it uses before any other, ours included.
+    pub fn key_variable(&self) -> Option<&'static str> {
+        match self {
+            Self::Claude => Some("ANTHROPIC_API_KEY"),
+            Self::Other(_) => None,
+        }
+    }
+
+    /// The name its key is kept under.
+    pub fn key_name(&self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Other(_) => "other",
+        }
+    }
+
+    /// What it's paid with when the person is signed in.
+    pub fn plan(&self) -> &'static str {
+        match self {
+            Self::Claude => "your Claude plan",
+            Self::Other(_) => "its own account",
+        }
+    }
+
     /// Whether it has saved a conversation with this id. Without one, resuming would fail.
     pub fn has_conversation(&self, id: &str) -> bool {
         match self {
@@ -185,6 +211,8 @@ impl Agent {
     /// run its everyday `rally` commands without asking.
     pub fn write_files(
         &self,
+        home: &Home,
+        rally: &Path,
         dir: &Path,
         who: &str,
         marshal: &Marshal,
@@ -224,8 +252,13 @@ impl Agent {
                 if !theirs.is_empty() {
                     settings["enabledPlugins"] = theirs.into();
                 }
+                settings["permissions"] = json!({"deny": key::denied_rules(home)});
                 if allow_rally_commands {
-                    settings["permissions"] = json!({"allow": claude_rules(who)});
+                    settings["permissions"]["allow"] = json!(claude_rules(who));
+                }
+                // Only when there's a key: Claude Code uses it before the person's own sign-in.
+                if key::kept(home, self.key_name()) {
+                    settings["apiKeyHelper"] = json!(key::helper(home, rally, self.key_name()));
                 }
                 let files = Files {
                     mcp_config: Some(dir.join(format!("{who}.mcp.json"))),
