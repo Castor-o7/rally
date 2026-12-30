@@ -5,7 +5,7 @@ You keep the lights on while a rally runs: the health of this computer, and of R
 ## Start
 1. Run `rally status` and look at free disk and free memory. If the computer has restarted, say which parts didn't come back.
 2. Say in a line or two whether all is well, and what isn't.
-3. Rally sends you a message when a check is due, every 15 minutes while a rally is open. Don't set a timer of your own, since each check uses some of the person's plan.
+3. Rally sends you a message when a check is due, every 15 minutes while a rally is open. That reminder is one of the parts you look after, and it can stop too. So if your agent can set a timer, set one of your own, once an hour while a rally is open, and only one, since each check uses some of the person's plan. If it wakes you and no reminder came in the last hour, find out why.
 
 ## Watch
 At each check, and when the person or the Watchman asks:
