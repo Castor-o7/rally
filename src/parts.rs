@@ -680,57 +680,14 @@ impl<'a> Set<'a> {
     /// Has the service check its ledger, and remembers what it found. `false`: it was asked too often to check
     /// again, and this process knows of nothing wrong.
     fn check_ledger(&self) -> Result<bool, String> {
-        let found = match self.ask_ledger() {
-            Ok(Some(found)) => found,
-            // It answers, so nothing is wrong with the service. Damage already seen is still there.
-            Ok(None) => {
-                return match checked().get(&self.root) {
-                    Some((_, Err(damage))) => Err(damage.clone()),
-                    _ => Ok(false),
-                };
-            }
-            Err(why) => {
-                checked().remove(&self.root);
-                return Err(why);
-            }
-        };
-        checked().insert(self.root.clone(), (Instant::now(), found.clone()));
-        found.map(|()| true)
+        remember(&self.root, self.ask_ledger())
     }
 
-    /// What the check found, or `None` when the service is asked too often to run it. One that lost records still
-    /// answers, and refuses every write.
-    fn ask_ledger(&self) -> Result<Option<Result<(), String>>, String> {
+    fn ask_ledger(&self) -> Asked {
         let pairing = read_pairing(&self.pairing())?;
         let reply = client::request_for(&pairing, "GET", "/v1/check", ANSWER)
             .map_err(|e| format!("the service couldn't check the ledger: {e}"))?;
-        if reply.status == 429 {
-            return Ok(None);
-        }
-        let check: serde_json::Value = serde_json::from_str(&reply.body).map_err(|_| {
-            format!(
-                "the service answered {} when asked to check the ledger",
-                reply.status
-            )
-        })?;
-        if check["ok"] == true {
-            return Ok(Some(Ok(())));
-        }
-        let problems: Vec<&str> = check["problems"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|p| p.as_str())
-            .collect();
-        Ok(Some(Err(format!(
-            "the ledger is damaged, so nothing can be recorded in it: {}. `rally restore` lists the backups to go \
-             back to",
-            if problems.is_empty() {
-                reply.body.trim().to_owned()
-            } else {
-                problems.join("; ")
-            }
-        ))))
+        found(reply.status, &reply.body)
     }
 
     /// Ends a part if it's one we started, and forgets its process. Its port is kept.
@@ -1356,6 +1313,68 @@ fn copy_backup(from: &Path, to: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// What a check of the ledger found, `None` when the service is asked too often to run it, or why it couldn't be asked.
+type Asked = Result<Option<Result<(), String>>, String>;
+
+/// Reads the service's answer. Only a check that ran and says so itself means damage: `rally restore` is no answer
+/// to a refusal or a fault.
+fn found(status: u16, body: &str) -> Asked {
+    if status == 429 {
+        return Ok(None);
+    }
+    let check: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+    match (status, check["ok"].as_bool()) {
+        (200, Some(true)) => Ok(Some(Ok(()))),
+        (200, Some(false)) => {
+            let problems: Vec<&str> = check["problems"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|problem| problem.as_str())
+                .collect();
+            Ok(Some(Err(format!(
+                "the ledger is damaged, so nothing can be recorded in it: {}. `rally restore` lists the backups to \
+                 go back to",
+                if problems.is_empty() {
+                    body.trim().to_owned()
+                } else {
+                    problems.join("; ")
+                }
+            ))))
+        }
+        _ => Err(format!(
+            "the service couldn't check the ledger: it answered {status}{}",
+            check["error"]
+                .as_str()
+                .map(|why| format!(", {why}"))
+                .unwrap_or_default()
+        )),
+    }
+}
+
+/// Keeps what was found. Damage is still there until a check passes, whatever kept a later one from running.
+fn remember(root: &Path, asked: Asked) -> Result<bool, String> {
+    let mut checked = checked();
+    let damage = match checked.get(root) {
+        Some((_, Err(damage))) => Some(damage.clone()),
+        _ => None,
+    };
+    match (asked, damage) {
+        (Ok(Some(found)), _) => {
+            checked.insert(root.to_owned(), (Instant::now(), found.clone()));
+            found.map(|()| true)
+        }
+        (Ok(None), Some(damage)) => Err(damage),
+        (Ok(None), None) => Ok(false),
+        (Err(why), damage) => {
+            if damage.is_none() {
+                checked.remove(root);
+            }
+            Err(why)
+        }
+    }
+}
+
 /// When each Rally's ledger was last checked, and what was wrong with it.
 type Checked = BTreeMap<PathBuf, (Instant, Result<(), String>)>;
 
@@ -1623,6 +1642,51 @@ mod tests {
             !alive(&process),
             "another process with a number we wrote down isn't ours"
         );
+    }
+
+    #[test]
+    fn only_the_check_itself_says_the_ledger_is_damaged() {
+        assert_eq!(found(200, r#"{"ok": true}"#), Ok(Some(Ok(()))));
+        assert_eq!(found(429, r#"{"error": "too many checks"}"#), Ok(None));
+        let damage = found(200, r#"{"ok": false, "problems": ["record 4 is gone"]}"#);
+        let damage = damage.unwrap().unwrap().unwrap_err();
+        assert!(
+            damage.contains("record 4 is gone") && damage.contains("rally restore"),
+            "{damage}"
+        );
+        for (status, body) in [
+            (401, r#"{"error": "unknown token"}"#),
+            (403, r#"{"error": "not yours"}"#),
+            (500, r#"{"error": "the database went away"}"#),
+            (500, r#"{"ok": false}"#),
+            (502, "<html>"),
+            (200, "{}"),
+        ] {
+            let why = found(status, body).unwrap_err();
+            assert!(
+                why.contains(&status.to_string())
+                    && !why.contains("damaged")
+                    && !why.contains("restore"),
+                "{why}"
+            );
+        }
+    }
+
+    #[test]
+    fn damage_shows_until_a_check_passes() {
+        let root = Path::new("/a/rally/only/this/test/has");
+        assert_eq!(remember(root, Ok(None)), Ok(false));
+        let damage = Err("damaged".to_owned());
+        assert_eq!(
+            remember(root, Ok(Some(damage.clone()))),
+            Err("damaged".into())
+        );
+        assert_eq!(remember(root, Ok(None)), Err("damaged".into()));
+        // One that couldn't run says why, and forgets nothing.
+        assert_eq!(remember(root, Err("a 500".into())), Err("a 500".into()));
+        assert_eq!(remember(root, Ok(None)), Err("damaged".into()));
+        assert_eq!(remember(root, Ok(Some(Ok(())))), Ok(true));
+        assert_eq!(remember(root, Ok(None)), Ok(false));
     }
 
     #[test]
