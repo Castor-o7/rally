@@ -325,10 +325,8 @@ fn ask(
 ) -> Result<Answers, String> {
     say(
         out,
-        &format!(
-            "Setting up Rally: {QUESTIONS} short questions.\n\
-             Press Enter to take the answer shown, or type q to stop.\n\n"
-        ),
+        "Setting up Rally: five short questions.\n\
+         Press Enter to take the answer shown, or type q to stop.\n\n",
     )?;
     let mut answers = Answers {
         settings: current,
@@ -532,8 +530,8 @@ impl Asking<'_> {
         {
             say(
                 self.out,
-                "Your command has no {start}, so Rally can't give it its first message, and each session\n\
-                 will wait for you. `rally status` shows the line to paste into each one.\n\n",
+                "Your command has no {start}. Rally can't give it its first message, so each session will\n\
+                 wait for you. `rally status` shows the line to paste into each one.\n\n",
             )?;
         }
         settings.agent = choice;
@@ -811,7 +809,7 @@ mod tests {
         assert_eq!(got.settings, Settings::default());
         assert!(!got.settings.allow_rally_commands);
         assert_eq!(out.matches("Enter = ").count(), QUESTIONS, "{out}");
-        assert!(out.contains("5 of 5. ") && out.contains("5 short questions"));
+        assert!(out.contains("5 of 5. ") && out.contains("five short questions"));
         assert!(out.contains("all of them use your Claude plan"), "{out}");
     }
 

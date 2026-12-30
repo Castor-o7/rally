@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 /// Writes down who it is, where it runs, and its arguments, then waits as a session would.
 const CLAUDE: &str = r#"#!/bin/sh
+[ "$1" = auth ] && { echo '{"loggedIn": true}'; exit; }
 echo "$RALLY_AGENT|$PWD|$*|${CLAUDE_CODE_SESSION_ID:-}${RALLY_DB:-}|${MY_AGENT_KEY:-}" >> "$STAND_IN_LOG"
 last=
 for word in "$@"; do
@@ -427,7 +428,12 @@ fn another_agent_runs_every_role_from_its_own_command() {
     trial.type_rally("two", "app");
     trial.wait_for(&["lamplighter 0", "watchman 1"]);
     let starts = trial.starts(5);
-    assert_eq!(starts[0][2], starts[3][2]);
+    let told = |starts: &[Vec<String>]| {
+        let mut told: Vec<String> = starts.iter().map(|start| start[2].clone()).collect();
+        told.sort();
+        told
+    };
+    assert_eq!(told(&starts[..2]), told(&starts[3..]));
     assert!(!said(&trial.rally(&["status"])).contains("paste"));
 
     // Another choice reaches only the sessions started after it. With no place in the command for
