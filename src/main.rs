@@ -4994,6 +4994,7 @@ fn run(cli: Cli, command: Command) -> Result<String, Box<dyn std::error::Error>>
                     .collect(),
                 watchman_summaries: absolute(watchman_summaries),
                 key_file: absolute(key_file),
+                home: None,
             };
             let open = if window {
                 Open::Window(at)
