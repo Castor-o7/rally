@@ -203,9 +203,9 @@ fn rally_roster_prints_a_real_daemon_s_roster_in_marshal_roster_s_shape() {
 #[test]
 #[ignore = "part of the RAL-199 e2e run against Marshal"]
 fn an_unreachable_daemon_is_said_at_once_and_a_silent_one_within_the_limit() {
-    let address = format!("ws://127.0.0.1:{}", free_port());
+    // The system never hands a port this low out, as it may one just freed (RAL-319).
     let started = Instant::now();
-    let error = rally::marshal::roster_at(&address, Duration::from_secs(2)).unwrap_err();
+    let error = rally::marshal::roster_at("ws://127.0.0.1:1", Duration::from_secs(2)).unwrap_err();
     println!("unreachable: {error} after {:?}", started.elapsed());
     assert!(error.contains("couldn't be reached"), "{error}");
     assert!(started.elapsed() < Duration::from_secs(1));

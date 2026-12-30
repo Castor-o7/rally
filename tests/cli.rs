@@ -1293,9 +1293,8 @@ fn session_start_is_silent_and_succeeds_without_a_team_or_a_pairing() {
 #[test]
 fn session_start_is_silent_and_quick_when_the_service_cant_be_reached() {
     let home = tempfile::tempdir().unwrap();
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = listener.local_addr().unwrap().to_string();
-    drop(listener);
+    // The system never hands a port this low out, as it may one just freed (RAL-319).
+    let address = "127.0.0.1:1";
     let config = home.path().join(".config/rally");
     std::fs::create_dir_all(&config).unwrap();
     let pairing =
@@ -1653,11 +1652,9 @@ fn view_before_any_rally_says_to_type_rally() {
     let home = tempfile::tempdir().unwrap();
     let ours = home.path().join(".config/rally");
     std::fs::create_dir_all(&ours).unwrap();
-    // Somewhere nothing answers: this machine may have a viewer at the usual address.
-    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let bind = port.local_addr().unwrap().to_string();
-    drop(port);
-    let _end = NoViewer(bind.clone());
+    // Somewhere nothing answers: this machine may have a viewer at the usual address, and the system may
+    // hand a port just freed to another program (RAL-319).
+    let bind = "127.0.0.1:1";
     let settings = format!(r#"{{"bind":"{bind}"}}"#);
     std::fs::write(ours.join("view-settings.json"), settings).unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_rally"))
@@ -1674,7 +1671,7 @@ fn view_before_any_rally_says_to_type_rally() {
         !out.status.success() && said.contains("Type `rally`"),
         "{said}"
     );
-    assert!(!rally::view::answering(&bind));
+    assert!(!rally::view::answering(bind));
     let made = |folder: &std::path::Path| std::fs::read_dir(folder).unwrap().count();
     assert_eq!((made(home.path()), made(&ours)), (1, 1));
 }

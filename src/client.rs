@@ -784,9 +784,8 @@ mod tests {
         assert!(error.downcast_ref::<OutcomeUnknown>().is_none(), "{error}");
 
         // Nothing listening: nothing was sent, so the outcome is known.
-        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = closed.local_addr().unwrap().to_string();
-        drop(closed);
+        // The system never hands a port this low out, as it may one just freed (RAL-319).
+        let address = "127.0.0.1:1".into();
         let nowhere = Pairing { address, ..pairing };
         let error =
             request_within(&nowhere, "POST", "/v1/records", Some("{}"), &[], LIMITS).unwrap_err();

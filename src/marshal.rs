@@ -1194,18 +1194,18 @@ pub fn shape_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Nothing listens here: the system never hands a port this low out. One freed a moment ago can
+    /// be taken by any other program (RAL-319).
+    const NOWHERE: &str = "ws://127.0.0.1:1";
+
     /// RAL-233: a room that isn't a rally's is refused before anything reaches the daemon. The
     /// address here is one nothing listens on, so a check made after connecting would say that.
     #[test]
     fn rally_refuses_a_room_not_its_own_before_reaching_the_daemon() {
         use crate::rally_room::Rooms as _;
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
         let rooms = DaemonRooms {
-            address: format!("ws://127.0.0.1:{port}"),
+            address: NOWHERE.into(),
             id: "rally-rooms@test".into(),
             cwd: "/".into(),
             limit: Duration::from_secs(2),
@@ -1559,8 +1559,7 @@ mod tests {
                 "{address}"
             );
         }
-        drop(listener);
-        let gone = Dial::prepare_from(&plain, Duration::from_secs(2), &sources).unwrap_err();
+        let gone = Dial::prepare_from(NOWHERE, Duration::from_secs(2), &sources).unwrap_err();
         assert!(gone.contains("couldn't be reached"), "{gone}");
 
         // TLS with no pin: names the file to put it in, without connecting.

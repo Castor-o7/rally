@@ -46,19 +46,13 @@ impl Drop for Service<'_> {
     }
 }
 
-/// A loopback address nothing listens on, so a test never reads a live Marshal daemon (RAL-199).
-fn nothing_listens() -> String {
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    format!("ws://127.0.0.1:{port}")
-}
+/// A loopback address nothing listens on, so a test never reads a live Marshal daemon (RAL-199). The
+/// system never hands a port this low out, as it may one just freed (RAL-319).
+const NOWHERE: &str = "ws://127.0.0.1:1";
 
 fn rally() -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_rally"));
-    command.env(rally::marshal::OVERRIDE_ENV, nothing_listens());
+    command.env(rally::marshal::OVERRIDE_ENV, NOWHERE);
     for name in [
         "RALLY_DB",
         "RALLY_HEAD_FILE",
@@ -4817,7 +4811,7 @@ fn stalls_take_a_projects_own_locks_and_window_and_can_say_nothing() {
             None => command.env_remove("RALLY_ROSTER_FROM"),
         };
         // The default list reads Marshal's daemon (RAL-199): never a live one from a test.
-        command.env(rally::marshal::OVERRIDE_ENV, nothing_listens());
+        command.env(rally::marshal::OVERRIDE_ENV, NOWHERE);
         if let Some(path) = path {
             command.env("PATH", path);
         }
@@ -4968,7 +4962,7 @@ fn an_undelivered_digest_tells_the_operator_once_through_the_service() {
             .args(args)
             .env("RALLY_ROSTER_FROM", shim)
             // Never a live Marshal daemon from a test.
-            .env(rally::marshal::OVERRIDE_ENV, nothing_listens())
+            .env(rally::marshal::OVERRIDE_ENV, NOWHERE)
             .output()
             .unwrap();
         assert!(
