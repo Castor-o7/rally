@@ -43,6 +43,7 @@ const LANTERN: &str = include_str!("../web/lantern.html");
 const LANTERN_JS: &str = include_str!("../web/lantern.js");
 const LANTERN_CSS: &str = include_str!("../web/lantern.css");
 const SIGN_IN: &str = include_str!("../web/sign-in.html");
+const SIGN_IN_CSS: &str = include_str!("../web/sign-in.css");
 
 /// A fingerprint of the page code this viewer serves (RAL-112): the first 16 hex digits of the
 /// SHA-256 of its index page, script and stylesheet. The page is stamped with it and every status
@@ -79,9 +80,9 @@ pub const DEFAULT_PROJECTS: &str = include_str!("../web/projects.json");
 
 const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; \
                    base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
-/// The sign-in page's policy: the same, except that its one form may post back here.
-const SIGN_IN_CSP: &str =
-    "default-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
+/// The sign-in page's policy: no script at all, and its one form may post back here.
+const SIGN_IN_CSP: &str = "default-src 'none'; style-src 'self'; base-uri 'none'; \
+                           form-action 'self'; frame-ancestors 'none'";
 const LIVE_EVERY: Duration = Duration::from_secs(30);
 /// How often the viewer looks at the ledger's change mark, between full reads (RAL-234).
 const MARK_EVERY: Duration = Duration::from_secs(3);
@@ -3021,7 +3022,7 @@ async fn guard(State(app): State<Arc<App>>, request: Request, next: Next) -> Res
         } else {
             refused(
                 StatusCode::UNAUTHORIZED,
-                "sign in: run `rally web --login` and open the address it prints",
+                "sign in: type `rally view` in a terminal",
             )
         }
     } else if !matches!(*request.method(), Method::GET | Method::HEAD) {
@@ -3030,10 +3031,13 @@ async fn guard(State(app): State<Arc<App>>, request: Request, next: Next) -> Res
         && let Some(offered) = query_code(request.uri().query())
     {
         sign_in_page(offered)
+    } else if request.uri().path() == "/sign-in.css" {
+        // The one file served before signing in, since that page needs it. It's the same for everyone.
+        page("text/css", SIGN_IN_CSS)
     } else if !signed_in(&app, request.headers()) {
         refused(
             StatusCode::UNAUTHORIZED,
-            "sign in: run `rally web --login` and open the address it prints",
+            "sign in: type `rally view` in a terminal",
         )
     } else {
         next.run(request).await
@@ -3160,7 +3164,7 @@ fn sign_in_page(offered: &str) -> Response {
     if !is_key(offered) {
         return (
             StatusCode::UNAUTHORIZED,
-            "that code isn't good: it was used, it expired, or it's wrong; run rally web --login",
+            "that code isn't good: it was used, it expired, or it's wrong; type `rally view` in a terminal for a new one",
         )
             .into_response();
     }
@@ -3207,7 +3211,7 @@ fn sign_in(app: &App, offered: &str) -> Response {
     let (Some(_), Some(key)) = (found, current_key(app)) else {
         return refused(
             StatusCode::UNAUTHORIZED,
-            "that code isn't good: it was used, it expired, or it's wrong; run rally web --login",
+            "that code isn't good: it was used, it expired, or it's wrong; type `rally view` in a terminal for a new one",
         );
     };
     let Ok(session) = new_key() else {

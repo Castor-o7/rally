@@ -296,8 +296,8 @@ function renderLedger(ledger, backup, now, untrusted, rally, roster) {
     key.append(el("i", "s-" + state), name + " " + count);
     legend.append(key);
   }
-  const heading = el("p", "figure", stories.length
-    + (rallyKnown(rally) ? " stories in this rally's projects" : " stories in the ledger"));
+  const heading = el("p", "figure", stories.length + (stories.length === 1 ? " story" : " stories")
+    + (rallyKnown(rally) ? " in this rally's projects" : " in the ledger"));
   root.append(heading, stack, legend);
   root.append(evidenceGroup(stories, untrusted, now));
   root.append(pastForm(check ? check.head.seq : ledger.as_of));
@@ -387,7 +387,7 @@ function renderInbox(inbox, tickInfo, now) {
     body.append(tags, el("p", "inbox-note", item.note));
     if (item.from === "question" && !done) {
       // RAL-150: a tick records no answer, so the box means the question was answered elsewhere.
-      body.append(el("p", "muted inbox-question", "A team's question. Ticking it says you've answered it elsewhere; "
+      body.append(el("p", "muted inbox-question", "A team's question. To answer it here, use the Lantern. Ticking it says you've answered it elsewhere; "
         + "the ledger records no answer, and the team is told to ask the watchman if it doesn't have one."));
     }
     if (item.ask) {
@@ -2061,7 +2061,8 @@ async function checkFresh() {
   } catch (error) { /* the 30-second refresh says when the viewer can't be reached */ }
 }
 
-refresh();
+// Which reading this is comes first: taken after the status, a change between the two would be missed.
+checkFresh().then(refresh);
 setInterval(refresh, 30000);
 setInterval(checkFresh, 3000);
 setInterval(tick, 1000);

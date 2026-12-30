@@ -725,6 +725,21 @@ fn another_site_cant_press_the_button() {
     assert_eq!(press_sign_in(&viewer, &path, "").0, 303);
 }
 
+/// The sign-in page's style is the one file anyone may read, and it's the same for everyone.
+#[test]
+fn only_the_sign_in_pages_style_is_served_before_signing_in() {
+    let viewer = start();
+    let (status, text) = bare(&viewer, "GET", "/sign-in.css", &viewer.address, "");
+    assert_eq!(status, 200, "{text}");
+    for path in ["/app.css", "/lantern.css", "/lantern.js", "/api/status"] {
+        let (status, text) = bare(&viewer, "GET", path, &viewer.address, "");
+        assert_eq!(status, 401, "{path}");
+        assert!(text.contains("rally view"), "{text}");
+    }
+    let elsewhere = bare(&viewer, "GET", "/sign-in.css", "evil.example", "");
+    assert_eq!(elsewhere.0, 403);
+}
+
 #[test]
 fn a_huge_sign_in_body_is_refused() {
     let viewer = start();
@@ -1673,7 +1688,10 @@ fn the_main_screen_draws_the_open_rally() {
         const second = document.activeElement.getAttribute("aria-label");
         const fills = segments.map((segment) => segment.getAttribute("fill"));
         const markup = document.querySelectorAll("#sky img, #sky script").length;
-        return { text, whole, first, second, fills, markup };
+        const asked = performance.getEntriesByType("resource").map((entry) => new URL(entry.name).pathname);
+        const order = asked.filter((path) => path.startsWith("/api/")).slice(0, 2);
+        const goals = document.querySelectorAll(".goal").length;
+        return { text, whole, first, second, fills, markup, order, goals };
     })()"##;
     let (ok, seen, stderr) = run_browser_env(
         &viewer,
@@ -1696,6 +1714,14 @@ fn the_main_screen_draws_the_open_rally() {
     has("first", ATTACK);
     has("second", "Second");
     assert_eq!(probe["fills"], json!(["url(#h-claimed)", "none"]), "{seen}");
+    // A story added while the page loads shows in seconds, not at the next full read.
+    assert_eq!(
+        probe["order"],
+        json!(["/api/fresh", "/api/status"]),
+        "{seen}"
+    );
+    // Its one goal has no name of its own, only the prefix APP.
+    assert_eq!(probe["goals"], 0, "{seen}");
     assert_eq!(probe["markup"], 0, "{seen}");
 
     // RAL-283: the Board names the same stories, each in its column, and opens their details.
@@ -4397,9 +4423,17 @@ fn the_page_answers_a_question_through_the_dashboards_own_pairing() {
     let red = json!({"item": 1, "answer": "red", "replaces": 3});
     assert_eq!(post(&here, &token, &red).1["recorded"], 4);
 
-    let status = inbox_status(&viewer, 1);
-    let items = status["ledger"]["inbox"]["items"].as_array().unwrap();
-    let row = items.iter().find(|row| row["seq"] == 1).unwrap();
+    // The count is already 1 after "blue", so this waits for "red" itself to be read.
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let row = loop {
+        let status = inbox_status(&viewer, 1);
+        let items = status["ledger"]["inbox"]["items"].as_array().unwrap();
+        let row = items.iter().find(|row| row["seq"] == 1).unwrap().clone();
+        if row["answer"]["text"] == "red" || std::time::Instant::now() > until {
+            break row;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    };
     assert_eq!(row["answer"]["text"], "red", "{row}");
     assert_eq!(row["answer"]["replaced"], 1, "{row}");
     assert_eq!(row["answer"]["delivery"], "waiting", "{row}");
