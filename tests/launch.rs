@@ -327,11 +327,24 @@ fn rally_starts_reattaches_begins_and_stops() {
     assert!(trial.rally(&["stop", "--teams"]).status.success());
     trial.wait_for(&["lamplighter 0", "watchman 2"]);
 
+    let parts = std::fs::read_to_string(trial.path("h/parts/parts.json")).unwrap();
+    let parts: serde_json::Value = serde_json::from_str(&parts).unwrap();
+    let parts = parts["processes"].as_object().unwrap().clone();
+    assert_eq!(parts.len(), rally::parts::NAMES.len(), "{parts:?}");
     let stopped = trial.rally(&["stop"]);
     assert!(stopped.status.success(), "{}", said(&stopped));
     trial.wait_for(&[]);
     let status = trial.rally(&["status"]);
     assert!(said(&status).contains("isn't running"), "{}", said(&status));
+    for (name, part) in parts {
+        let there = Command::new("ps")
+            .args(["-p", &part["pid"].to_string()])
+            .output();
+        assert!(
+            !there.unwrap().status.success(),
+            "the {name} is still running"
+        );
+    }
     assert!(!said(&status).contains("NOT OK"), "{}", said(&status));
 }
 
