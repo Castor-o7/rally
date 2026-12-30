@@ -462,8 +462,8 @@ pub fn through_marshal(
         && crate::launch::cannot_hear(home, first)
     {
         return Sent::Failed(
-            "This team's agent can't be sent messages. The team will see the answer when it next looks"
-                .into(),
+            // The page puts "Recorded, but it can't be sent: " in front.
+            "this team's agent takes no messages, so it sees the answer when it next looks".into(),
         );
     }
     let roster = match crate::marshal::roster_at(address, Duration::from_secs(5)) {

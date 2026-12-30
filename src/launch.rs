@@ -1031,7 +1031,7 @@ mod tests {
         let crate::marshal::Sent::Failed(why) = send(&["team-1"]) else {
             panic!("it would be tried again");
         };
-        assert!(why.contains("can't be sent messages"), "{why}");
+        assert!(why.contains("takes no messages"), "{why}");
         assert!(matches!(
             send(&["team-2"]),
             crate::marshal::Sent::NotHere(_)
