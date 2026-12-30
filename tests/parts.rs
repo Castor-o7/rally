@@ -466,6 +466,14 @@ fn stopping_setup_says_so_and_keeps_the_answers_and_a_key_can_be_changed() {
     );
     assert!(root.join("settings.json").exists() && !root.join("parts").exists());
 
+    // Nor the next time, when there's nothing left to ask.
+    let shown = typed(&scratch, &root, &[], &[]);
+    assert!(
+        shown.contains("so Rally hasn't started") && !shown.contains("1 of"),
+        "{shown}"
+    );
+    assert!(!root.join("parts").exists());
+
     let kept = || {
         rally::key::read(&home, "claude")
             .unwrap()

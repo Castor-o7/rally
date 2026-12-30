@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 /// Writes down who it is, where it runs, and its arguments, then waits as a session would.
 const CLAUDE: &str = r#"#!/bin/sh
+[ "$1" = auth ] && { echo '{"loggedIn": true}'; exit; }
 echo "$RALLY_AGENT|$PWD|$*|${CLAUDE_CODE_SESSION_ID:-}${RALLY_DB:-}" >> "$STAND_IN_LOG"
 last=
 for word in "$@"; do
