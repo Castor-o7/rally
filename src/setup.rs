@@ -111,6 +111,9 @@ pub fn run(home: &Home, current: Option<Settings>) -> Result<Option<Settings>, S
         &mut out,
         if way_in.kept {
             "To replace or remove the API key, type `rally key`.\n"
+        } else if matches!(agent, Agent::Other(_)) {
+            // It needs none, and `rally setup` is where that's changed.
+            "\n"
         } else {
             "To add an API key, type `rally key`.\n"
         },
@@ -178,8 +181,12 @@ pub fn change_key(home: &Home) -> Result<(), String> {
     )?;
     let mut input = std::io::stdin().lock();
     let changed = loop {
-        say(&mut out, "Enter = leave it as it is > ")?;
-        let typed = hidden_line(&mut input, &mut out, &Hidden::begin)?;
+        let typed = hidden_line(
+            "Enter = leave it as it is > ",
+            &mut input,
+            &mut out,
+            &Hidden::begin,
+        )?;
         match typed.as_deref().map(str::trim) {
             None | Some("" | "q") => return say(&mut out, "Nothing was changed.\n"),
             Some("remove") if kept => {
@@ -634,8 +641,12 @@ impl Asking<'_> {
 
     fn hidden_key(&mut self, enter: &str) -> Result<Option<Option<Key>>, String> {
         loop {
-            say(self.out, &format!("Enter = {enter} > "))?;
-            let typed = hidden_line(self.input, self.out, self.hide)?;
+            let typed = hidden_line(
+                &format!("Enter = {enter} > "),
+                self.input,
+                self.out,
+                self.hide,
+            )?;
             let key = match typed.as_deref().map(str::trim) {
                 None | Some("q" | "quit") => return Ok(None),
                 Some("") => None,
@@ -728,13 +739,16 @@ impl Drop for Hidden {
 
 /// A line that isn't shown. `None`: the input ended, or they pressed Ctrl+C.
 fn hidden_line(
+    prompt: &str,
     input: &mut dyn BufRead,
     out: &mut dyn Write,
     hide: &dyn Fn() -> Result<Hidden, String>,
 ) -> Result<Option<String>, String> {
     let mut line = Vec::new();
     {
+        // Hidden before it's asked for: a key pasted the moment the prompt is there would show.
         let _hidden = hide()?;
+        say(out, prompt)?;
         loop {
             let got = input.fill_buf().map_err(cant_read)?;
             let end = got.iter().position(|b| [b'\n', CTRL_C].contains(b));
@@ -882,6 +896,31 @@ mod tests {
         assert!(!out.contains(MADE_UP) && !out.contains("a key\n"), "{out}");
         assert!(out.contains("That can't be used") && out.contains(TAKEN));
         assert!(out.contains("billed to your API key"), "{out}");
+    }
+
+    #[test]
+    fn typing_is_hidden_before_the_key_is_asked_for() {
+        use std::cell::Cell;
+        /// Notes whether typing was hidden when each prompt was shown.
+        struct Shown<'a>(&'a Cell<bool>, Vec<(String, bool)>);
+        impl Write for Shown<'_> {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.1
+                    .push((String::from_utf8_lossy(bytes).into(), self.0.get()));
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let hidden = Cell::new(false);
+        let mut out = Shown(&hidden, Vec::new());
+        let hide = || {
+            hidden.set(true);
+            Ok(Hidden(None))
+        };
+        hidden_line("paste it > ", &mut &b"sk\n"[..], &mut out, &hide).unwrap();
+        assert_eq!(out.1[0], ("paste it > ".to_owned(), true));
     }
 
     #[test]
