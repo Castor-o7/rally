@@ -1356,10 +1356,12 @@ fn copy_backup(from: &Path, to: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// What this process last saw each Rally's ledger check find, and when.
-fn checked() -> MutexGuard<'static, BTreeMap<PathBuf, (Instant, Result<(), String>)>> {
-    static CHECKED: Mutex<BTreeMap<PathBuf, (Instant, Result<(), String>)>> =
-        Mutex::new(BTreeMap::new());
+/// When each Rally's ledger was last checked, and what was wrong with it.
+type Checked = BTreeMap<PathBuf, (Instant, Result<(), String>)>;
+
+/// What this process last saw of each.
+fn checked() -> MutexGuard<'static, Checked> {
+    static CHECKED: Mutex<Checked> = Mutex::new(Checked::new());
     CHECKED.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
