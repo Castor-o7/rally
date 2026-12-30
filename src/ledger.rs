@@ -1472,7 +1472,14 @@ impl fmt::Display for LedgerError {
                 write!(f, "{story} can't make this change from {from:?}")?;
                 match from {
                     // A dead end for a dropped piece of work names its exit (RAL-214).
-                    State::InReview | State::SentBack | State::Verified => write!(
+                    State::Verified => write!(
+                        f,
+                        ": it's already verified. Until it's merged, its verifier adds a commit \
+                         they also read with rally verify {story} --commit <full commit> --note \
+                         \"...\", and a reader returns it with rally send-back {story} --note \
+                         \"...\". Once it's merged, file a new story for what's wrong"
+                    ),
+                    State::InReview | State::SentBack => write!(
                         f,
                         "; if its work was dropped, the operator or the watchman withdraws it \
                          with rally withdraw {story} --note \"...\" (to dropped, or --ready to \
