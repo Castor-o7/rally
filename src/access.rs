@@ -24,6 +24,11 @@ const PAIR_PREFIX: &str = "rally-pair:v1/";
 pub struct Machine {
     token_sha256: String,
     pub read_only: bool,
+    /// The dashboard's own pairing (RAL-284): it reads, ticks an inbox item off and answers one,
+    /// and writes nothing else. Left out of the file when it isn't one, since a build from before
+    /// RAL-284 refuses the whole file over a field it doesn't know.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub viewer: bool,
 }
 
 /// A connecting machine that presented a valid token.
@@ -31,6 +36,8 @@ pub struct Machine {
 pub struct Identity {
     pub credential: String,
     pub read_only: bool,
+    /// The dashboard's own pairing (RAL-284).
+    pub viewer: bool,
 }
 
 /// What a client needs to reach the service: its address, its pinned certificate and a token.
@@ -216,6 +223,7 @@ impl StateDir {
             Machine {
                 token_sha256: sha256_hex(token.as_bytes()),
                 read_only,
+                viewer: false,
             },
         );
         self.save(&machines)?;
@@ -237,9 +245,13 @@ impl StateDir {
     }
 
     /// Finds who a token belongs to, comparing against every machine's hash.
-    /// Whether `name` is paired, and if so whether it can only read (RAL-53).
+    /// Whether `name` is paired, and if so whether it can't write a team's or the watchman's
+    /// records (RAL-53): it only reads, or it's the dashboard's (RAL-284).
     pub fn paired(&self, name: &str) -> Result<Option<bool>, AccessError> {
-        Ok(self.machines()?.get(name).map(|machine| machine.read_only))
+        Ok(self
+            .machines()?
+            .get(name)
+            .map(|machine| machine.read_only || machine.viewer))
     }
 
     pub fn identify(&self, token: &str) -> Result<Option<Identity>, AccessError> {
@@ -251,6 +263,7 @@ impl StateDir {
             .map(|(credential, machine)| Identity {
                 credential,
                 read_only: machine.read_only,
+                viewer: machine.viewer,
             }))
     }
 
@@ -369,7 +382,8 @@ mod tests {
             state.identify(&pairing.token).unwrap(),
             Some(Identity {
                 credential: "a1".into(),
-                read_only: false
+                read_only: false,
+                viewer: false
             })
         );
         assert_eq!(state.identify("wrong").unwrap(), None);

@@ -6,7 +6,7 @@
 
 use serde_json::{Value, json};
 
-use crate::ledger::{Blocker, ItemKind, Ledger, OperatorItem};
+use crate::ledger::{Blocker, Given, ItemKind, Ledger, OperatorItem};
 
 /// The note a tick in the viewer closes an item or a question with (RAL-146).
 pub const VIEWER_TICK_NOTE: &str = "ticked in the viewer";
@@ -30,12 +30,24 @@ fn age(now_ms: i64, at_ms: i64) -> i64 {
     now_ms.saturating_sub(at_ms).max(0)
 }
 
+/// The person's answer in force, with how many came before it (RAL-284), or null.
+fn answer_of(answers: &[Given]) -> Value {
+    answers.last().map_or(Value::Null, |given| {
+        json!({
+            "seq": given.seq, "at_ms": given.at_ms, "text": given.text, "via": given.via,
+            "credential": given.source.credential, "replaced": answers.len() - 1,
+        })
+    })
+}
+
 fn item_row(item: &OperatorItem, now_ms: i64) -> Row {
+    let answer = answer_of(&item.answers);
     let closed = item.closed.as_ref().map(|close| {
         json!({
             "seq": close.seq, "kind": close.kind, "at_ms": close.at_ms,
             "by": close.source.declared_name, "credential": close.source.credential,
-            "note": close.note, "via": item.closed_via,
+            "note": close.note,
+            "via": if answer.is_null() { json!(item.closed_via) } else { answer["via"].clone() },
         })
     });
     Row {
@@ -58,12 +70,14 @@ fn item_row(item: &OperatorItem, now_ms: i64) -> Row {
             },
             "at_ms": item.at_ms,
             "age_ms": age(now_ms, item.at_ms),
+            "answer": answer,
             "closed": closed,
         }),
     }
 }
 
 fn question_row(blocker: &Blocker, now_ms: i64) -> Row {
+    let given = answer_of(&blocker.answers);
     let holds_up = match &blocker.story {
         Some(story) => json!({"story": story}),
         None => json!({"team": blocker.team}),
@@ -77,7 +91,7 @@ fn question_row(blocker: &Blocker, now_ms: i64) -> Row {
             "seq": close.seq, "kind": close.kind, "at_ms": close.at_ms,
             "by": close.source.declared_name, "credential": close.source.credential,
             "note": close.note, "answer": close.answer,
-            "via": if ticked { json!("viewer") } else { Value::Null },
+            "via": if ticked { json!("viewer") } else { given["via"].clone() },
         })
     });
     Row {
@@ -101,6 +115,7 @@ fn question_row(blocker: &Blocker, now_ms: i64) -> Row {
             },
             "at_ms": blocker.at_ms,
             "age_ms": age(now_ms, blocker.at_ms),
+            "answer": given,
             "closed": closed,
         }),
     }

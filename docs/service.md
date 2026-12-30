@@ -47,6 +47,8 @@ Records that end the rollback window, because a binary older than the one named 
 | a write's idempotency key (`source.request`), once `--request-keys` is on | not yet deployed | RAL-224 |
 | a submit's `diff`, once `--submit-diffs` is on | not yet deployed | RAL-226 |
 | a `merge` with `on_behalf` (`rally merge --on-behalf`) | not yet deployed | RAL-262 |
+| an `answer` from the dashboard, once `--answers` is on | not yet deployed | RAL-284 |
+| a pairing marked `viewer` in the state folder's `machines.json`: not a record, but an older build refuses the whole file, so nobody can connect until it's revoked with the newer one | not yet deployed | RAL-284 |
 
 Before rolling back to a binary older than the story that added one, check that none has been written.
 

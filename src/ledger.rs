@@ -18,6 +18,7 @@ use crate::record::{Kind, Record, Source};
 
 const MAX_TEAM_CHARS: usize = 64;
 const MAX_NOTE_CHARS: usize = 4_000;
+const MAX_ANSWER_CHARS: usize = 2_000;
 const MAX_EVIDENCE_CHARS: usize = 1_000;
 /// A new story's title (RAL-55), which a roadmap line repeats.
 const MAX_TITLE_CHARS: usize = 200;
@@ -509,6 +510,34 @@ pub enum Change {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         via: Option<CloseVia>,
     },
+    /// The person answers an open item in the operator's inbox, or an open question to the
+    /// operator, in their own words (RAL-284). It closes what it answers. A later answer with
+    /// other text corrects an earlier one: the newest is in force, and every one is kept. The
+    /// service takes one only from the viewer's own pairing, so an agent's can't write it; what
+    /// that can't prove is in docs/inbox.md.
+    Answer {
+        item: u64,
+        text: String,
+        via: AnswerVia,
+    },
+}
+
+/// Where the person gave an answer (RAL-284).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnswerVia {
+    /// The answer box in a Rally viewer.
+    Dashboard,
+}
+
+/// One answer the person gave to an inbox item or a question (RAL-284).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Given {
+    pub seq: u64,
+    pub source: Source,
+    pub at_ms: i64,
+    pub text: String,
+    pub via: AnswerVia,
 }
 
 /// Where the operator ticked an item off (RAL-146).
@@ -621,6 +650,9 @@ pub struct OperatorItem {
     /// Where it was ticked off, when the operator closed it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub closed_via: Option<CloseVia>,
+    /// The person's answers, oldest first; the last is in force (RAL-284).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub answers: Vec<Given>,
 }
 
 /// How serious a rally's event is (RAL-104).
@@ -654,6 +686,7 @@ impl Change {
             | Self::BatchEnd { .. }
             | Self::OperatorItem { .. }
             | Self::CloseItem { .. }
+            | Self::Answer { .. }
             | Self::Shelve { .. }
             | Self::OperatorAway { .. }
             | Self::Designate { .. }
@@ -952,6 +985,10 @@ pub struct Blocker {
     /// (RAL-56), oldest first. More than one only when an away hour ended and it was asked again.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub shelves: Vec<Shelf>,
+    /// The person's answers to a question to the operator, oldest first; the last is in force
+    /// (RAL-284).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub answers: Vec<Given>,
 }
 
 impl Blocker {
@@ -1278,6 +1315,8 @@ pub enum LedgerError {
     InvalidStandingTarget(u64),
     /// A close of something that isn't an open operator item (RAL-146).
     InvalidItemTarget(u64),
+    /// The person already gave this answer, at the record named (RAL-284).
+    AlreadyAnswered(u64),
     /// A rally is opened while another is open, which names the open one's record (RAL-76).
     RallyAlreadyOpen(u64),
     /// A rally is closed while none is open (RAL-76).
@@ -1536,6 +1575,9 @@ impl fmt::Display for LedgerError {
             Self::InvalidBlockerTarget(seq) => write!(f, "record {seq} isn't an open blocker"),
             Self::InvalidItemTarget(seq) => {
                 write!(f, "record {seq} isn't an open item in the operator's inbox")
+            }
+            Self::AlreadyAnswered(seq) => {
+                write!(f, "that answer was already given, at record {seq}")
             }
             Self::InvalidStandingTarget(seq) => {
                 write!(f, "record {seq} isn't a hold, condition or grant in force")
@@ -2055,6 +2097,18 @@ impl Ledger {
         &self.annotations
     }
 
+    /// An answer from the operator, at record `seq`, restarts the run of unanswered shelves and
+    /// ends an away hour early, by the service's time on it (RAL-56).
+    fn operator_answered(&mut self, seq: u64, at_ms: i64) {
+        self.unanswered_shelves.clear();
+        if let Some(away) = self.aways.last_mut()
+            && away.active_at(at_ms)
+        {
+            away.ended_early_by = Some(seq);
+            away.ended_early_at_ms = Some(at_ms);
+        }
+    }
+
     /// The shelves since the last answer from the operator or away hour, across the whole rally,
     /// as of `at_ms`: once an away hour has run out, the run starts again (RAL-56).
     pub fn unanswered_shelves(&self, at_ms: i64) -> Vec<u64> {
@@ -2485,6 +2539,14 @@ impl Ledger {
                 // Closing an operator item depends only on that item.
                 if let Some(open) = self.operator_items.get(&item) {
                     trial.operator_items.insert(item, open.clone());
+                }
+            } else if let Change::Answer { item, .. } = change {
+                // An answer depends only on what it answers: an item, or a question.
+                if let Some(open) = self.operator_items.get(&item) {
+                    trial.operator_items.insert(item, open.clone());
+                }
+                if let Some(open) = self.blockers.get(&item) {
+                    trial.blockers.insert(item, open.clone());
                 }
             } else if let Change::BatchStart { cars, on_batch, .. } = &change {
                 // A start depends on its cars' stories existing and on the batch it's built on.
@@ -2989,6 +3051,7 @@ impl Ledger {
                         note,
                         closed: None,
                         shelves: Vec::new(),
+                        answers: Vec::new(),
                     },
                 );
                 self.last_seq = seq;
@@ -3053,6 +3116,7 @@ impl Ledger {
                         ask,
                         closed: None,
                         closed_via: None,
+                        answers: Vec::new(),
                     },
                 );
                 self.last_seq = seq;
@@ -3344,6 +3408,55 @@ impl Ledger {
                 self.last_seq = seq;
                 return Ok(());
             }
+            Change::Answer { item, text, via } => {
+                require_kind(record, Kind::Declared)?;
+                if backfill.is_some() {
+                    return Err(LedgerError::InvalidChange(
+                        "an answer can't be backfilled".into(),
+                    ));
+                }
+                let (closed, answers, question) = match self.operator_items.get_mut(&item) {
+                    Some(open) => (&mut open.closed, &mut open.answers, false),
+                    None => self
+                        .blockers
+                        .get_mut(&item)
+                        .filter(|open| open.waits_on_operator())
+                        .map(|open| (&mut open.closed, &mut open.answers, true))
+                        .ok_or(LedgerError::InvalidItemTarget(item))?,
+                };
+                // Closed some other way, such as ticked off: there's nothing left to answer.
+                if closed.is_some() && answers.is_empty() {
+                    return Err(LedgerError::InvalidItemTarget(item));
+                }
+                if let Some(last) = answers.last()
+                    && last.text.trim() == text.trim()
+                {
+                    return Err(LedgerError::AlreadyAnswered(last.seq));
+                }
+                // The newest answer is the one in force, so it's the close that's told.
+                *closed = Some(Closure {
+                    seq,
+                    kind: record.kind(),
+                    source: record.source().clone(),
+                    at_ms: record.at_ms(),
+                    backfilled: None,
+                    note: text.clone(),
+                    answer: question.then_some(Answer::Direct),
+                });
+                answers.push(Given {
+                    seq,
+                    source: record.source().clone(),
+                    at_ms: record.at_ms(),
+                    text,
+                    via,
+                });
+                // As any answer from the operator does (RAL-56).
+                if question {
+                    self.operator_answered(seq, record.at_ms());
+                }
+                self.last_seq = seq;
+                return Ok(());
+            }
             Change::EndStanding { standing, note } => {
                 require_kind(record, Kind::Declared)?;
                 let open = self
@@ -3382,13 +3495,7 @@ impl Ledger {
                 // An answer from the operator restarts the run, and ends an away hour early, by
                 // the service's time on this record, never a time the writer declared (RAL-56).
                 if open.waits_on_operator() && answer.is_some() {
-                    self.unanswered_shelves.clear();
-                    if let Some(away) = self.aways.last_mut()
-                        && away.active_at(record.at_ms())
-                    {
-                        away.ended_early_by = Some(seq);
-                        away.ended_early_at_ms = Some(record.at_ms());
-                    }
+                    self.operator_answered(seq, record.at_ms());
                 }
                 let open = self.blockers.get_mut(&blocker).expect("found above");
                 open.closed = Some(Closure {
@@ -3639,6 +3746,7 @@ fn transition(
         | Change::BatchEnd { .. }
         | Change::OperatorItem { .. }
         | Change::CloseItem { .. }
+        | Change::Answer { .. }
         | Change::Shelve { .. }
         | Change::OperatorAway { .. }
         | Change::Designate { .. }
@@ -4317,6 +4425,7 @@ fn check_fields(change: &Change) -> Result<(), LedgerError> {
             | Change::BatchEnd { .. }
             | Change::OperatorItem { .. }
             | Change::CloseItem { .. }
+            | Change::Answer { .. }
             | Change::Shelve { .. }
             | Change::OperatorAway { .. }
             | Change::Designate { .. }
@@ -4431,6 +4540,7 @@ fn check_fields(change: &Change) -> Result<(), LedgerError> {
         | Change::EndStanding { note, .. }
         | Change::CloseItem { note, .. }
         | Change::CloseRally { note } => &[("note", note)],
+        Change::Answer { text, .. } => &[("answer", text)],
         Change::OperatorItem {
             team, note, ask, ..
         } => {
@@ -4808,6 +4918,7 @@ fn limited_text(change: &Change) -> Vec<(&'static str, &str)> {
         | Change::CloseRally { note }
         | Change::RequestRead { note, .. }
         | Change::WithdrawRead { note, .. } => text.push(("note", note)),
+        Change::Answer { text: answer, .. } => text.push(("answer", answer)),
         Change::OperatorItem {
             team,
             note,
@@ -5060,6 +5171,7 @@ fn check_limit(name: &'static str, value: &str) -> Result<(), LedgerError> {
         "team" => MAX_TEAM_CHARS,
         "evidence" => MAX_EVIDENCE_CHARS,
         "title" => MAX_TITLE_CHARS,
+        "answer" => MAX_ANSWER_CHARS,
         _ => MAX_NOTE_CHARS,
     };
     if value.chars().count() > limit {
@@ -5709,6 +5821,58 @@ mod tests {
             ledger.check(4, &team(elsewhere)),
             Err(LedgerError::InvalidItemTarget(9))
         );
+    }
+
+    /// RAL-284: the person's answer closes an item or a question; other words later correct it, and
+    /// the same words again are refused, naming the answer they repeat.
+    #[test]
+    fn an_answer_closes_what_it_answers_and_a_later_one_corrects_it() {
+        let answer = |item: u64, text: &str| {
+            let body = json!({"change": "answer", "item": item, "text": text, "via": "dashboard"});
+            record(Kind::Declared, "operator", body)
+        };
+        let mut ledger = Ledger::default();
+        for body in [
+            json!({"change": "operator_item", "item": "action", "team": "ral", "note": "which?"}),
+            json!({"change": "block", "team": "ral", "on_team": "operator", "note": "may we?"}),
+            json!({"change": "block", "team": "ral", "on_team": "mus", "note": "theirs"}),
+            json!({"change": "operator_item", "item": "notice", "team": "ral", "note": "fyi"}),
+            json!({"change": "close_item", "item": 4, "note": "seen", "via": "terminal"}),
+        ] {
+            let seq = ledger.last_seq() + 1;
+            ledger.apply(seq, &team(body)).unwrap();
+        }
+        ledger.apply(6, &answer(1, "the blue one")).unwrap();
+        ledger.apply(7, &answer(2, "yes")).unwrap();
+        let question = &ledger.blockers()[&2];
+        let closed = question.closed.as_ref().unwrap();
+        assert_eq!((closed.seq, closed.note.as_str()), (7, "yes"));
+        assert_eq!(closed.answer, Some(Answer::Direct));
+
+        assert_eq!(
+            ledger.check(8, &answer(1, " the blue one\n")),
+            Err(LedgerError::AlreadyAnswered(6))
+        );
+        ledger.apply(8, &answer(1, "the green one")).unwrap();
+        let item = &ledger.operator_items()[&1];
+        assert_eq!(item.closed.as_ref().unwrap().note, "the green one");
+        let given: Vec<_> = item.answers.iter().map(|a| (a.seq, &*a.text)).collect();
+        assert_eq!(given, [(6, "the blue one"), (8, "the green one")]);
+
+        // Another team's blocker, an item ticked off, and a record that's neither.
+        for item in [3, 4, 6, 99] {
+            let refused = ledger.check(9, &answer(item, "yes"));
+            assert_eq!(refused, Err(LedgerError::InvalidItemTarget(item)));
+        }
+        assert!(ledger.check(9, &answer(2, " ")).is_err());
+        assert!(ledger.check(9, &answer(2, &"x".repeat(2_001))).is_err());
+        assert!(
+            ledger
+                .check(9, &answer(2, &format!("ghp_{}", "a".repeat(36))))
+                .is_err()
+        );
+        let verified = json!({"change": "answer", "item": 2, "text": "no", "via": "dashboard"});
+        assert!(ledger.check(9, &verifier(verified)).is_err());
     }
 
     /// RAL-108: while a rally is open, the ledger keeps who recorded under which team, so a

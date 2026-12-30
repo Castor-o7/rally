@@ -97,10 +97,28 @@ is labelled by how it was made rather than refused, since he is the system's onl
 the machine it came from: on Murph, any session could have ticked it, and the record says it came from there.
 Signing a close with the operator's key, so that it reads as verified, is possible later and isn't required.
 
+## Answers from the dashboard (RAL-284)
+
+The person can answer an item or a question in their own words. The answer closes it, and the team that asked is told
+the words, not just that it's closed. A later answer with other words corrects the first: the newest is in force, all
+of them are kept, and the same words again are refused with the record they repeat.
+
+An answer is words for that one question. It gives no permission in Claude Code, and Rally treats it as none.
+
+**Who can write one.** Only the dashboard's own pairing. The service refuses an `answer` from any other, whatever name
+it declares, and refuses everything from the dashboard's but an answer and a tick. It takes answers only when started
+with `--answers` (`RALLY_ANSWERS`); `/v1/whoami` says `answers`, and `viewer` for the dashboard's pairing.
+
+**What that can't prove.** Every program under one computer account can read the dashboard's pairing and its sign-in
+key. So the record shows that an answer came through the dashboard's pairing, not that a person typed it: an agent
+that went and used those files could forge one.
+
 ## Records
 
 - `operator_item`: `item` (`action` or `notice`), `urgent`, `team` (who raised it), `note`, `holds_up`
   (`{"story": ...}`, `{"team": ...}` or `"service"`), `ask`. Declared, or observed when Rally files it.
+- `answer`: `item` (the record number of an item or a question), `text` (up to 2,000 characters), `via`
+  (`dashboard`). Declared.
 - `close_item`: `item` (the record number), `note`, `via` (`viewer` or `terminal`). Declared, or observed with no
   `via` when Rally closes its own.
 
