@@ -87,8 +87,9 @@ sh ~/.local/share/rally/uninstall.sh
 
 This stops Rally, then removes its programs and the line it added for your shell. `~/.rally` stays. Adding
 `--delete-data` deletes that too, for good: the ledger, its backups, and the teams' copies of your project. It refuses
-while one of those copies holds work that isn't on a branch, and says which. Afterwards, `git worktree prune` in your
-project takes the deleted copies off git's list.
+while one of those copies holds work that isn't on a branch, and says which. It also names files that Git ignores there,
+such as a `.env`, and says how to go on without them. Afterwards, `git worktree prune` in your project takes the deleted
+copies off git's list.
 
 ---
 
