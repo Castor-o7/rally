@@ -51,8 +51,8 @@ set -g set-titles-string "Rally: #{session_name}"
 set -g status-style "bg=default,fg=default,dim"
 set -g status-left " Rally: #{session_name} "
 set -g status-left-length 40
-set -g status-right " closing this window leaves it running; `rally stop` ends it "
-set -g status-right-length 70
+set -g status-right "`rally view` dashboard | `rally stop` ends all | closing this ends nothing "
+set -g status-right-length 80
 set -g window-status-format ""
 set -g window-status-current-format ""
 "##;
@@ -100,7 +100,7 @@ pub fn start(home: &Home) -> Result<(), String> {
             None => return Ok(()),
         },
     };
-    let project = {
+    let (project, new) = {
         let _lock = Lock::take(home)?;
         let tmux = Tmux::new(home)?;
         let project = match tmux.sessions()?.is_empty() {
@@ -109,12 +109,9 @@ pub fn start(home: &Home) -> Result<(), String> {
         };
         println!("Starting Rally in {} …", project.display());
         let found = parts::start(home)?;
-        if let Some(viewer) = found.viewer {
-            println!("The dashboard is at {viewer}");
-        }
         save_running(home, &project)?;
         ensure(home, &tmux, &project, WATCHMAN)?;
-        project
+        (project, found.started.contains(&"viewer"))
     };
     if project != here {
         println!(
@@ -127,6 +124,11 @@ pub fn start(home: &Home) -> Result<(), String> {
         let _ = std::io::stdin().read_line(&mut String::new());
     }
     let app = window_app(&settings)?;
+    // Once for each start, and through `rally view`, which signs the browser in: the address alone
+    // would ask for a key.
+    if !(new && app.is_some() && open_dashboard(home)) {
+        println!("`rally view` opens the dashboard.");
+    }
     if settings.lamplighter == Lamplighter::Background || app.is_none() {
         println!("The Lamplighter runs out of sight: `rally attach lamplighter` shows it.");
     }
@@ -688,17 +690,30 @@ fn open_rally(
     Ok(json!("opened"))
 }
 
-/// Runs a command on this Rally's ledger: as the agent whose session this is, or as the person,
+fn open_dashboard(home: &Home) -> bool {
+    let view = rally(home).map(|mut run| {
+        run.arg("view").stdin(Stdio::null());
+        run.output().is_ok_and(|out| out.status.success())
+    });
+    view.unwrap_or(false)
+}
+
+/// This same program, on this Rally: as the agent whose session this is, or as the person,
 /// whose shell may be set up for another ledger.
-fn ledger(home: &Home, args: &[String]) -> Result<Value, String> {
+fn rally(home: &Home) -> Result<Command, String> {
     let rally = std::env::current_exe().map_err(|why| why.to_string())?;
     let mut run = Command::new(rally);
-    run.args(args).env_remove("RALLY_DB");
+    run.env_remove("RALLY_DB");
     if std::env::var_os(AGENT_ENV).is_none() {
         run.env("RALLY_CONFIG", parts::person_pairing(home))
             .env("RALLY_NAME", parts::PERSON);
     }
-    let out = run
+    Ok(run)
+}
+
+fn ledger(home: &Home, args: &[String]) -> Result<Value, String> {
+    let out = rally(home)?
+        .args(args)
         .stdin(Stdio::null())
         .output()
         .map_err(|why| why.to_string())?;
