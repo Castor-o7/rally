@@ -122,12 +122,12 @@ What Rally gives a team, each part built and verified by the watchman:
   about who wrote it.
 - **Reads that can't change anything, and a viewer.** The API's reads can't change the ledger (RAL-25), and the
   viewer shows each roadmap's progress, labelled with what a tick means there, never merged with what the ledger
-  has verified (RAL-37). The viewer's one write is the operator ticking off an item in his inbox (RAL-146).
+  has verified (RAL-37). The viewer's one write is the operator ticking off an item in their inbox (RAL-146).
 - **Evidence checked against GitHub.** Rally reads each submission's commit, whether it names the story, and what
   its CI says, with a read-only token, and records that as observed (RAL-5). See
   [docs/evidence.md](docs/evidence.md).
 - **An inbox for the operator.** Everything waiting on the operator in one list, urgent first: items any team
-  raises, questions to the operator, and faults Rally files itself, such as GitHub refusing its token. He ticks
+  raises, questions to the operator, and faults Rally files itself, such as GitHub refusing its token. They tick
   them off in the viewer (RAL-146). See [docs/inbox.md](docs/inbox.md).
 - **One message for the watchman when something changed.** `rally digest` sends a batched digest of what's new,
   and nothing when nothing is (RAL-8). See [docs/digest.md](docs/digest.md).
@@ -331,7 +331,7 @@ before the later test files, so pass `--no-fail-fast` to see them all.
 
 Rally runs on Murph: the service, with the ledger in Postgres there, the viewer, and the watchman's digest. After
 each verified merge the lamplighter stages the newest commit on `main` whose CI is green; on Murph the service goes
-live with it only once the operator restarts it, which needs his `sudo` (see "Keeping it current" in
+live with it only once the operator restarts it, which needs their `sudo` (see "Keeping it current" in
 [docs/service.md](docs/service.md)). Work follows the [roadmap](docs/roadmap.md).
 
 ## Licence
