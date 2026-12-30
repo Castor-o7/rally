@@ -1129,3 +1129,113 @@ fn six_agents_at_once_dont_hold_each_other_up() {
     // One that's told to wait waits at least a second, and then some.
     assert!(longest.as_secs() < 5, "{who} waited {longest:?} for {what}");
 }
+
+/// What `rally view` was given can't stop Rally from starting (RAL-309).
+#[test]
+fn settings_the_viewer_cant_start_with_are_set_aside_and_good_ones_kept() {
+    let mut scratch = Scratch::new();
+    // This `rally`, whose viewer fails while the file `broken` is there, whatever it's given.
+    let broken = scratch.root("broken");
+    let program = scratch.root("bin").join("rally");
+    std::fs::create_dir_all(program.parent().unwrap()).unwrap();
+    let script = format!(
+        "#!/bin/sh\ncase \" $* \" in *' web '*) [ ! -e '{}' ] || {{ echo 'rally: broken' >&2; exit 1; }} ;; esac\nexec '{}' \"$@\"\n",
+        broken.display(),
+        env!("CARGO_BIN_EXE_rally")
+    );
+    std::fs::write(&program, script).unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    scratch.programs.rally = program;
+    let root = scratch.root("one");
+    let pairings = root.join("parts/pairing");
+    let set = Stop(scratch.set("one"));
+    set.0.start().unwrap();
+
+    let kept = |name: &str| {
+        let text = std::fs::read(pairings.join(name)).unwrap();
+        serde_json::from_slice::<serde_json::Value>(&text).unwrap()
+    };
+    let asides = || {
+        std::fs::read_dir(&pairings)
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().contains("set-aside"))
+            .count()
+    };
+    // `rally restart viewer`, as the person types it.
+    let restart = || {
+        let out = Command::new(env!("CARGO_BIN_EXE_rally"))
+            .args(["restart", "viewer"])
+            .env("RALLY_HOME", &root)
+            .env_remove("RALLY_AGENT")
+            .env("RALLY_POSTGRES_BIN", &scratch.programs.postgres)
+            .env(
+                "RALLY_MARSHAL_BIN",
+                scratch.programs.marshal_daemon.parent().unwrap(),
+            )
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stderr).into_owned();
+        (out.status.success(), text)
+    };
+    let folder = scratch.dir.path().display().to_string();
+    let missing = scratch.root("none.json").display().to_string();
+
+    // Given on the command line. Each stops the viewer, and is remembered.
+    for (n, flag, value, field, reason) in [
+        (
+            1,
+            "--summaries",
+            format!("APP={folder}"),
+            "summaries",
+            "APP, which isn't a listed project",
+        ),
+        (2, "--projects", missing, "projects", "No such file"),
+    ] {
+        let (ok, said) = rally(&set.0, "watchman", &["view", "--no-open", flag, &value]);
+        assert!(!ok, "{said}");
+        set.0.stop().unwrap();
+        // Rally can't start here before RAL-309. This is also one that was already stuck.
+        assert!(
+            kept("view-settings.json")[field]
+                .to_string()
+                .contains(&value)
+        );
+        set.0.start().unwrap();
+        assert!(all_ok(&set.0), "{:?}", set.0.health());
+        assert_eq!(asides(), n);
+        let aside = format!("view-settings.set-aside-{n}.json");
+        assert!(kept(&aside)[field].to_string().contains(&value));
+        let now = kept("view-settings.json");
+        assert!(!now.to_string().contains(&value), "{now}");
+
+        // It says what it did, once.
+        std::fs::copy(pairings.join(&aside), pairings.join("view-settings.json")).unwrap();
+        std::fs::remove_file(pairings.join(&aside)).unwrap();
+        let (ok, said) = restart();
+        assert!(ok, "{said}");
+        let line = said.lines().find(|l| l.contains("set-aside")).unwrap();
+        assert!(line.contains(&aside) && line.contains(reason), "{said}");
+        assert!(!restart().1.contains("set-aside"));
+    }
+
+    // Good ones stay, also when its port is taken, and when it can't start for another reason.
+    let mut good = kept("view-settings.json");
+    good["watchman_summaries"] = folder.clone().into();
+    std::fs::write(pairings.join("view-settings.json"), good.to_string()).unwrap();
+    set.0.restart("viewer").unwrap();
+    set.0.stop().unwrap();
+    let taken = std::net::TcpListener::bind(ports(&root)["viewer"].as_str().unwrap()).unwrap();
+    set.0.start().unwrap();
+    drop(taken);
+    assert_eq!(kept("view-settings.json")["watchman_summaries"], folder);
+    set.0.stop().unwrap();
+    std::fs::write(&broken, "").unwrap();
+    let why = set.0.start().unwrap_err();
+    assert!(why.contains("rally: broken"), "{why}");
+    assert_eq!(kept("view-settings.json")["watchman_summaries"], folder);
+    std::fs::remove_file(&broken).unwrap();
+    set.0.start().unwrap();
+    assert_eq!(kept("view-settings.json")["watchman_summaries"], folder);
+    assert_eq!(asides(), 2);
+}
