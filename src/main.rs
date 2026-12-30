@@ -26,6 +26,34 @@ use rally::web::{
 };
 use rally::window;
 
+/// The standard `println!`, but a reader that has gone, as in `rally show | head`, isn't a fault
+/// (RAL-279): what's left is dropped, and the command ends as it would have. Any other failure,
+/// such as a full disk, is said, and the command fails.
+macro_rules! println {
+    ($($arg:tt)*) => {
+        out(format_args!($($arg)*))
+    };
+}
+
+/// The standard `eprintln!`, without its panic when nobody is reading (RAL-279).
+macro_rules! eprintln {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($arg)*);
+    }};
+}
+
+fn out(text: std::fmt::Arguments) {
+    use std::io::Write as _;
+    let mut stdout = std::io::stdout().lock();
+    if let Err(error) = writeln!(stdout, "{text}").and_then(|()| stdout.flush())
+        && error.kind() != std::io::ErrorKind::BrokenPipe
+    {
+        eprintln!("rally: can't write the output: {error}");
+        std::process::exit(1);
+    }
+}
+
 /// A ledger of progress for a muster of agents.
 #[derive(Parser)]
 #[command(version = rally::version())]
@@ -285,6 +313,11 @@ enum Command {
         /// It can read but not write, as the web app will.
         #[arg(long)]
         read_only: bool,
+        /// It's the dashboard's (RAL-284): it reads, and the person can tick inbox items off and
+        /// answer them there, but it can write nothing else. An older service can't read the list
+        /// of paired machines with one of these in it, so upgrade the service first.
+        #[arg(long, conflicts_with = "read_only")]
+        viewer: bool,
     },
     /// On the service's host, stop a machine's token working.
     Revoke {
@@ -803,6 +836,8 @@ enum Command {
         team: String,
         /// The roadmap to pick from. Without it, the projects list's path for --prefix, or for the
         /// project whose repo is this checkout's origin, and otherwise docs/roadmap.md (RAL-145).
+        /// With no such file, or no stories in it, the ledger's own stories are picked from
+        /// (RAL-277).
         #[arg(long)]
         roadmap: Option<PathBuf>,
         /// The story ID prefix, such as RAL. Without it, the one most of the roadmap's stories use.
@@ -3947,6 +3982,59 @@ fn wake_pass(
     Ok(serde_json::to_string_pretty(&report)?)
 }
 
+/// The roadmap's prefix and stories for `rally next`, or, as the inner error, why there are none
+/// to pick from: no such file, or one with no story IDs in it, such as a project's own prose. A
+/// roadmap named with `--roadmap`, or one that's there and can't be read, is an outer error.
+#[allow(clippy::type_complexity)]
+fn roadmap_stories(
+    roadmap: &Path,
+    from: &str,
+    prefix: Option<String>,
+) -> Result<Result<(String, Vec<rally::next::Item>), String>, Box<dyn std::error::Error>> {
+    let named = from == "--roadmap";
+    // The file and its story files (RAL-251).
+    let text = match rally::roadmap_d::read_local(roadmap) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !named => {
+            return Ok(Err(format!("there's no {} here", roadmap.display())));
+        }
+        Err(e) => {
+            return Err(format!("can't read {} (from {from}): {e}", roadmap.display()).into());
+        }
+    };
+    match prefix.or_else(|| rally::next::prefix_of(&text)) {
+        Some(prefix) => {
+            let items = rally::next::items(&text, &prefix);
+            if items.is_empty() && !named {
+                return Ok(Err(format!(
+                    "{} has no {prefix} stories",
+                    roadmap.display()
+                )));
+            }
+            Ok(Ok((prefix, items)))
+        }
+        None if named => Err(format!(
+            "{} has no stories with IDs: pass --prefix",
+            roadmap.display()
+        )
+        .into()),
+        None => Ok(Err(format!(
+            "{} has no stories with IDs",
+            roadmap.display()
+        ))),
+    }
+}
+
+/// The title a story was made with (RAL-55), from its detail, or null if it was made without one.
+fn story_title(shown: &Value) -> Value {
+    shown["detail"]["history"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find_map(|entry| entry["change"]["title"].as_str())
+        .map_or(Value::Null, |title| json!(title))
+}
+
 fn next(
     team: &str,
     (roadmap, roadmap_from): &(PathBuf, String),
@@ -3954,26 +4042,50 @@ fn next(
     location: Option<&Location>,
     config: &Path,
 ) -> Result<String, Box<dyn std::error::Error>> {
-    // The file and its story files (RAL-251).
-    let text = rally::roadmap_d::read_local(roadmap).map_err(|e| {
-        format!(
-            "can't read {} (from {roadmap_from}): {e}; give --roadmap or --prefix",
-            roadmap.display()
-        )
-    })?;
-    let prefix = match prefix {
-        Some(prefix) => prefix,
-        None => rally::next::prefix_of(&text).ok_or_else(|| {
-            format!(
-                "{} has no stories with IDs: pass --prefix",
-                roadmap.display()
-            )
-        })?,
-    };
-    let items = rally::next::items(&text, &prefix);
     let backend = Backend::choose(location, config, false)?;
     let read = PickRead::read(&backend)?;
-    let mut result = read.pick(team, &items);
+    let (mut result, prefix) = match roadmap_stories(roadmap, roadmap_from, prefix.clone())? {
+        Ok((prefix, items)) => {
+            let mut result = read.pick(team, &items);
+            result["roadmap"] = json!(roadmap);
+            result["roadmap_from"] = json!(roadmap_from);
+            (result, Some(prefix))
+        }
+        // No roadmap to pick from (RAL-277): the ledger's stories are, those of `--prefix`, else of
+        // the open rally's projects, else all of them.
+        Err(why) => {
+            let prefixes = match prefix {
+                Some(prefix) => Some(vec![prefix]),
+                None => open_rally_projects(&backend.read_value(
+                    "/v1/rallies",
+                    None,
+                    &Page::default(),
+                    views::rallies,
+                )?),
+            };
+            let empty = serde_json::Map::new();
+            let stories = read.stories["stories"].as_object().unwrap_or(&empty);
+            let items = rally::next::ledger_items(stories, prefixes.as_deref());
+            let mut result = read.pick(team, &items);
+            rally::next::say_ledger_order(&mut result);
+            result["roadmap"] = Value::Null;
+            result["roadmap_from"] = json!(format!("the ledger's own stories: {why}"));
+            let only = prefixes.filter(|list| list.len() == 1);
+            (result, only.and_then(|mut list| list.pop()))
+        }
+    };
+    // A story the roadmap doesn't title has the title it was made with (RAL-55).
+    if let Some(story) = result["next"]["story"].as_str().map(str::to_owned)
+        && result["next"]["title"].is_null()
+    {
+        let shown = backend.read_value(
+            &format!("/v1/stories/{}", encode(&story)),
+            None,
+            &Page::default(),
+            |ledger, page| views::stories(ledger, Some(&story), page),
+        )?;
+        result["next"]["title"] = story_title(&shown);
+    }
     // A team's own declared state, such as resting (RAL-54).
     let teams = backend.read_value("/v1/teams", None, &Page::default(), |ledger, page| {
         views::teams(ledger, None, page)
@@ -3983,14 +4095,27 @@ fn next(
     }
     // Where the project's roadmap stands (RAL-131): until it's cleared, its stories are offered
     // as the roadmap orders them, but the roadmap comes first.
-    if let Some(summary) = read_roadmaps(&backend, std::slice::from_ref(&prefix)).pop() {
+    if !result["roadmap"].is_null()
+        && let Some(prefix) = &prefix
+        && let Some(summary) = read_roadmaps(&backend, std::slice::from_ref(prefix)).pop()
+    {
         if let Some(note) = rally::roadmaps::first_note(&summary) {
             result["roadmap_first"] = json!(note);
         }
         result["project_roadmap"] = summary;
     }
-    result["roadmap"] = json!(roadmap);
-    result["roadmap_from"] = json!(roadmap_from);
+    // What the person answered this team lately (RAL-284), in case messaging didn't bring it. An
+    // older service, or a read that fails, leaves it out.
+    let now = now_ms()?;
+    if let Ok(all) = backend.read_value("/v1/inbox/all", None, &Page::default(), |ledger, _| {
+        Ok(rally::inbox::inbox(ledger, true, now))
+    }) {
+        let answers = rally::inbox::answers_to(&all, team, now);
+        if !answers.is_empty() {
+            result["answers"] = json!({"from_the_dashboard": answers,
+                                       "note": rally::answers::NO_PERMISSION});
+        }
+    }
     result["prefix"] = json!(prefix);
     result["untrusted_text"] = json!(views::UNTRUSTED_TEXT);
     Ok(serde_json::to_string_pretty(&result)?)
@@ -4279,18 +4404,22 @@ fn ledger_mark(location: Option<Location>, config: PathBuf) -> web::MarkReader {
 }
 
 /// Reads the ledger's stories, teams and check, from its database or through the service.
-fn ledger_reader(location: Option<Location>, config: PathBuf) -> LedgerReader {
+fn ledger_reader(
+    location: Option<Location>,
+    config: PathBuf,
+    answers: Option<std::sync::Arc<rally::answers::Answers>>,
+) -> LedgerReader {
     let read = move || -> Result<Value, Box<dyn std::error::Error>> {
         // Read-only, straight from Postgres: the viewer has no write path.
         let backend = Backend::choose(location.as_ref(), &config, false)?;
         // Check first: reads refuse a broken chain, and the failure itself is what has to show.
-        let (check, read_only) = match &backend {
+        let (check, read_only, who) = match &backend {
             // Opened read-only above.
-            Backend::File(store) => (json!(store.verify(None)?), json!(true)),
+            Backend::File(store) => (json!(store.verify(None)?), json!(true), Value::Null),
             Backend::Service(pairing) => {
                 let check = reply_value(&client::request(pairing, "GET", "/v1/check", None, &[])?)?;
                 let who = reply_value(&client::request(pairing, "GET", "/v1/whoami", None, &[])?)?;
-                (check, who["read_only"].clone())
+                (check, who["read_only"].clone(), who)
             }
         };
         if check["ok"] != json!(true) {
@@ -4346,6 +4475,9 @@ fn ledger_reader(location: Option<Location>, config: PathBuf) -> LedgerReader {
                 }
             }
         };
+        if let Some(answers) = &answers {
+            answers.look(&who, &inbox, &rallies["open"]);
+        }
         // What's standing in force (RAL-136). An older service without the read says so.
         let standings = match &backend {
             Backend::File(_) => backend
@@ -4382,6 +4514,7 @@ fn ledger_reader(location: Option<Location>, config: PathBuf) -> LedgerReader {
             "truncated": more_stories || more_teams,
             "check": check,
             "read_only": read_only,
+            "viewer": who["viewer"] == true,
         }))
     };
     Box::new(move || read().map_err(|error| error.to_string()))
@@ -4415,12 +4548,25 @@ fn inbox_close(
 const TICK_NAME: &str = rally::inbox::TICK_NAME;
 
 /// How the viewer ticks inbox items off (RAL-146): with the writing pairing beside its own,
-/// `client.json`, when there is one. The viewer reads with its read-only pairing; this is its one
-/// write, declared as the operator's, and the service records which machine's credential made it.
-fn inbox_ticker(config: &Path) -> Option<web::Ticker> {
-    let writer = config.with_file_name("client.json");
-    let pairing: Pairing = serde_json::from_str(&std::fs::read_to_string(&writer).ok()?).ok()?;
-    Some(Box::new(move |item| {
+/// `client.json`, when there is one; or with its own, when that's the dashboard's (RAL-284). The
+/// tick is declared as the operator's, and the service records which machine's credential made it.
+/// Also whether only the viewer's own pairing could do it.
+fn inbox_ticker(config: &Path) -> (Option<web::Ticker>, bool) {
+    let read = |path: &Path| -> Option<Pairing> {
+        serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
+    };
+    let own = read(config);
+    let beside = read(&config.with_file_name("client.json"));
+    let only_own = beside.is_none();
+    if own.is_none() && only_own {
+        return (None, false);
+    }
+    let ticker: web::Ticker = Box::new(move |item| {
+        let as_viewer = own.as_ref().filter(|own| whoami_says(own, "viewer"));
+        let pairing = as_viewer
+            .or(beside.as_ref())
+            .ok_or("this viewer's pairing can't tick items off")?
+            .clone();
         let backend = Backend::Service(pairing.clone());
         let tick = || -> Result<Value, Box<dyn std::error::Error>> {
             let body = inbox_close(&backend, item, rally::inbox::VIEWER_TICK_NOTE, "viewer")?;
@@ -4431,7 +4577,43 @@ fn inbox_ticker(config: &Path) -> Option<web::Ticker> {
         tick().or_else(|error| {
             already_closed(&Backend::Service(pairing.clone()), item).ok_or(error.to_string())
         })
-    }))
+    });
+    (Some(ticker), only_own)
+}
+
+/// The person's answers (RAL-284), through the viewer's own pairing at `config`, with which were
+/// sent kept beside `key_file`.
+fn inbox_answers(
+    config: &Path,
+    key_file: &Path,
+) -> Option<std::sync::Arc<rally::answers::Answers>> {
+    let pairing: Pairing = serde_json::from_str(&std::fs::read_to_string(config).ok()?).ok()?;
+    let writer = pairing.clone();
+    let mut file = key_file.file_name().unwrap_or_default().to_os_string();
+    file.push(".answers");
+    Some(std::sync::Arc::new(rally::answers::Answers::new(
+        Box::new(move || {
+            client::request(&pairing, "GET", "/v1/inbox/all", None, &[])
+                .and_then(|reply| reply_value(&reply))
+                .map_err(|error| error.to_string())
+        }),
+        Box::new(move |body, key| {
+            let request = json!({"kind": Kind::Declared, "declared_name": TICK_NAME, "body": body});
+            let reply = client::request(
+                &writer,
+                "POST",
+                "/v1/records",
+                Some(&request.to_string()),
+                &[("Idempotency-Key", key)],
+            )
+            .map_err(|error| error.to_string())?;
+            let value = serde_json::from_str(&reply.body)
+                .unwrap_or_else(|_| json!({"error": reply.body.trim()}));
+            Ok((reply.status, value))
+        }),
+        Box::new(rally::answers::through_marshal),
+        key_file.with_file_name(file),
+    )))
 }
 
 /// When a tick from the viewer wasn't written (RAL-234): whether its item is closed now, by
@@ -4741,13 +4923,19 @@ fn run_viewer(
                "sign_in": format!("rally web --bind {listening} --login")})
     );
     std::io::Write::flush(&mut std::io::stdout())?;
-    let reader = ledger_reader(location.clone(), config.clone());
+    let answers = match &location {
+        None => inbox_answers(&config, key_file),
+        Some(_) => None,
+    };
+    let reader = ledger_reader(location.clone(), config.clone(), answers.clone());
     let mark = ledger_mark(location.clone(), config.clone());
-    let tick = match (&location, credential) {
+    let (tick, tick_as_viewer) = match (&location, credential) {
         (None, _) => inbox_ticker(&config),
-        (Some(location), Some(credential)) => Some(host_ticker(location.clone(), credential)),
+        (Some(location), Some(credential)) => {
+            (Some(host_ticker(location.clone(), credential)), false)
+        }
         // On the host without --credential, the viewer reads only.
-        (Some(_), None) => None,
+        (Some(_), None) => (None, false),
     };
     let past = past_reader(location, config);
     tokio::runtime::Runtime::new()?.block_on(web::serve(
@@ -4757,6 +4945,8 @@ fn run_viewer(
         web::LedgerAccess {
             read: reader,
             tick,
+            tick_as_viewer,
+            answers,
             mark: Some(mark),
         },
         past,
@@ -4825,11 +5015,17 @@ fn run(cli: Cli, command: Command) -> Result<String, Box<dyn std::error::Error>>
             state_dir,
             out,
             read_only,
+            viewer,
         } => {
             // Claim the file first, so a failure can't leave a machine whose token nobody has.
             create_new_private(&out)?;
             let state = StateDir::open(&state_dir)?;
-            let pairing = match state.add_machine(&name, &address, read_only) {
+            let paired = if viewer {
+                state.add_viewer(&name, &address)
+            } else {
+                state.add_machine(&name, &address, read_only)
+            };
+            let pairing = match paired {
                 Ok(pairing) => pairing,
                 Err(error) => {
                     let _ = std::fs::remove_file(&out);

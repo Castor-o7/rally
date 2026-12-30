@@ -2433,6 +2433,78 @@ fn a_designation_is_refused_by_a_service_without_secure() {
     );
 }
 
+/// RAL-277: in a project with no roadmap file, `rally next` picks from the ledger's own stories,
+/// and a roadmap named by hand must still be there.
+#[test]
+fn next_picks_from_the_ledger_when_the_project_has_no_roadmap() {
+    let service = start();
+    let pairing = service.add("a1", false);
+    let config = service.dir.path().join("client/config.json");
+    assert!(pair(&config, &pairing.code()).status.success());
+    let project = service.dir.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let run = |args: &[&str]| {
+        rally()
+            .current_dir(&project)
+            .arg("--config")
+            .arg(&config)
+            .args(["--as", "team-1"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let ok = |args: &[&str]| -> Value {
+        let out = run(args);
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    ok(&["new-story", "WEB", "--title", "Another project's"]);
+    ok(&["new-story", "APP", "--title", "The first"]);
+    ok(&["new-story", "APP", "--title", "The second"]);
+    let next = || ok(&["next", "--team", "team-1"]);
+
+    // No rally open: every story, by prefix and number.
+    let first = next();
+    assert_eq!(first["next"]["story"], "APP-1", "{first}");
+    assert_eq!(first["next"]["title"], "The first");
+    assert!(first["roadmap"].is_null());
+    assert_eq!(
+        first["roadmap_from"],
+        "the ledger's own stories: there's no docs/roadmap.md here"
+    );
+    assert!(first["roadmap_first"].is_null(), "{first}");
+    assert_eq!(
+        ok(&["next", "--team", "team-1", "--prefix", "WEB"])["next"]["story"],
+        "WEB-1"
+    );
+
+    // A rally open: its projects only. An assigned story comes first.
+    ok(&["open-rally", "--name", "r", "--project", "WEB"]);
+    assert_eq!(next()["next"]["story"], "WEB-1");
+    ok(&["assign", "APP-2", "--team", "team-1", "--note", "yours"]);
+    let assigned = next();
+    assert_eq!(assigned["next"]["story"], "APP-2");
+    assert_eq!(assigned["next"]["title"], "The second");
+
+    // The project's own prose, with no stories in it, is no roadmap either.
+    std::fs::create_dir_all(project.join("docs")).unwrap();
+    std::fs::write(
+        project.join("docs/roadmap.md"),
+        "# Plans\n\n- [ ] Dark mode\n",
+    )
+    .unwrap();
+    assert_eq!(next()["next"]["story"], "APP-2");
+
+    let out = run(&["next", "--team", "team-1", "--roadmap", "nowhere.md"]);
+    assert!(!out.status.success());
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(error.contains("can't read nowhere.md"), "{error}");
+}
+
 /// RAL-56 end to end: a question to the operator holds the pick until the service's window
 /// passes, the service measures the shelve by its own clock and window, and the answer, which
 /// says where it came from, brings the story back first.
@@ -5069,4 +5141,99 @@ fn only_a_submit_says_whether_its_diff_was_recorded() {
     ]);
     assert_eq!(submit["diff_recorded"], false, "{submit}");
     assert!(submit["diff"]["unread"].is_string(), "{submit}");
+}
+
+/// RAL-284: the person's answers come only from the dashboard's own pairing, which writes nothing
+/// but an answer and a tick, and only once the service is started with `--answers`.
+#[test]
+fn only_the_dashboards_pairing_answers_and_it_writes_nothing_else() {
+    // The dashboard's pairing, as its file on the host marks it.
+    let dashboard = |service: &Service| {
+        let pairing = service.add("dashboard", false);
+        let path = service.state_dir().join("machines.json");
+        let mut machines: Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(machines["dashboard"].get("viewer").is_none(), "{machines}");
+        machines["dashboard"]["viewer"] = json!(true);
+        std::fs::write(&path, machines.to_string()).unwrap();
+        pairing
+    };
+    let ask = |note: &str| json!({"change": "block", "team": "rally", "on_team": "operator", "note": note});
+    let answer = |item: u64, text: &str| json!({"change": "answer", "item": item, "text": text, "via": "dashboard"});
+
+    let plain = start();
+    let a1 = plain.add("a1", false);
+    let page = dashboard(&plain);
+    assert_eq!(write(&a1, "rally", "declared", ask("may we?")).status, 200);
+    let early = write(&page, "operator", "declared", answer(1, "yes"));
+    assert_eq!(early.status, 400, "{}", early.body);
+    assert!(early.body.contains("--answers"), "{}", early.body);
+
+    let mut limits = GENEROUS.to_vec();
+    limits.push("--answers");
+    let taking = start_with(&limits);
+    let a1 = taking.add("a1", false);
+    let page = dashboard(&taking);
+    let whoami: Value = serde_json::from_str(&call(&page, "GET", "/v1/whoami", None).body).unwrap();
+    assert_eq!(whoami["answers"], true, "{whoami}");
+    assert_eq!(whoami["viewer"], true, "{whoami}");
+    assert_eq!(write(&a1, "rally", "declared", ask("may we?")).status, 200);
+    assert_eq!(
+        write(&a1, "rally", "declared", ask("which one?")).status,
+        200
+    );
+
+    // An agent's pairing can't, under any name, nor by backfilling it.
+    let backfilled = json!({"change": "backfill", "approximate": false, "backing": "x",
+                            "entry": answer(1, "yes")});
+    for body in [answer(1, "yes"), backfilled] {
+        let refused = write(&a1, "operator", "declared", body);
+        assert_eq!(refused.status, 403, "{}", refused.body);
+    }
+
+    let first = write(&page, "operator", "declared", answer(1, "yes"));
+    assert_eq!(first.status, 200, "{}", first.body);
+    let again = write(&page, "operator", "declared", answer(1, "yes"));
+    assert_eq!(again.status, 409, "{}", again.body);
+    assert!(
+        again.body.contains("already given, at record 3"),
+        "{}",
+        again.body
+    );
+    let corrected = write(&page, "operator", "declared", answer(1, "no, wait"));
+    assert_eq!(corrected.status, 200, "{}", corrected.body);
+    let all: Value = serde_json::from_str(&call(&a1, "GET", "/v1/inbox/all", None).body).unwrap();
+    let row = all["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["seq"] == 1)
+        .unwrap();
+    assert_eq!(row["answer"]["text"], "no, wait", "{row}");
+    assert_eq!(row["answer"]["replaced"], 1, "{row}");
+    assert_eq!(row["closed"]["via"], "dashboard", "{row}");
+    assert_eq!(all["open"], 1, "{all}");
+
+    // A tick is its only other write.
+    let tick = json!({"change": "unblock", "blocker": 2, "note": "ticked in the viewer",
+                      "answer": {"from": "direct"}});
+    let mut words = tick.clone();
+    words["note"] = json!("go ahead");
+    for body in [
+        json!({"change": "ready", "story": "RAL-1"}),
+        json!({"change": "open_rally", "name": "x", "projects": ["RAL"], "teams": ["a"]}),
+        json!({"change": "operator_item", "item": "notice", "team": "rally", "note": "x"}),
+        json!({"change": "standing", "standing": "grant", "team": "rally", "note": "x",
+               "scope": "all", "given": {"from": "direct"}}),
+        words,
+    ] {
+        let refused = write(&page, "operator", "declared", body.clone());
+        assert_eq!(refused.status, 403, "{body}: {}", refused.body);
+    }
+    let kind = write(&page, "operator", "verified", answer(2, "yes"));
+    assert_eq!(kind.status, 403, "{}", kind.body);
+    let broadcast = call(&page, "POST", "/v1/rally/broadcast", Some("{}"));
+    assert_eq!(broadcast.status, 403, "{}", broadcast.body);
+    let ticked = write(&page, "operator", "declared", tick);
+    assert_eq!(ticked.status, 200, "{}", ticked.body);
 }

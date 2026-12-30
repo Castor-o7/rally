@@ -4210,3 +4210,218 @@ fn a_route_marks_the_item_it_names_or_says_it_isnt_there() {
     assert_eq!(p["home"]["marked"], json!([]), "{seen}");
     assert_eq!(p["home"]["note"], Value::Null, "{seen}");
 }
+
+/// A child killed when it goes out of scope.
+struct Stopped(std::process::Child);
+
+impl Drop for Stopped {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Starts `command` and gives what its first line says.
+fn started(command: &mut Command) -> (std::process::Child, Value) {
+    let mut child = command.stdout(Stdio::piped()).spawn().unwrap();
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    (child, serde_json::from_str(&line).unwrap())
+}
+
+/// RAL-284, through a real service: a viewer with the dashboard's own pairing (`add-machine
+/// --viewer`) and nothing beside it ticks and answers, an answer comes only from its page, and one
+/// Marshal can't take is kept, shown as waiting, and found by the team at `rally next`.
+#[test]
+fn the_page_answers_a_question_through_the_dashboards_own_pairing() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = scratch_pg::shared().database();
+    let state = dir.path().join("state");
+    let (service, said) = started(
+        on(&db, dir.path())
+            .args([
+                "serve",
+                "--bind",
+                "127.0.0.1:0",
+                "--min-free-bytes",
+                "0",
+                "--answers",
+            ])
+            .args([
+                "--burst",
+                "1000",
+                "--write-burst",
+                "1000",
+                "--heavy-burst",
+                "1000",
+            ])
+            .arg("--state-dir")
+            .arg(&state),
+    );
+    let _service = Stopped(service);
+    let at = said["listening"].as_str().unwrap().to_owned();
+    for _ in 0..600 {
+        if TcpStream::connect(&at).is_ok() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let pair = |name: &str, flags: &[&str]| {
+        let code = dir.path().join(format!("{name}.pair"));
+        let out = rally()
+            .args(["add-machine", name, "--address", &at])
+            .args(flags)
+            .arg("--state-dir")
+            .arg(&state)
+            .arg("--out")
+            .arg(&code)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let pairing = rally::access::Pairing::parse(&std::fs::read_to_string(&code).unwrap());
+        let config = dir.path().join(format!("{name}.json"));
+        std::fs::write(&config, serde_json::to_string(&pairing.unwrap()).unwrap()).unwrap();
+        config
+    };
+    let team = pair("a1", &[]);
+    let dashboard = pair("dashboard", &["--viewer"]);
+    let elsewhere = tempfile::tempdir().unwrap();
+    let as_team = |args: &[&str]| -> Value {
+        let out = rally()
+            .env("RALLY_CONFIG", &team)
+            .env("RALLY_NAME", "calm-otter")
+            .current_dir(elsewhere.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    as_team(&[
+        "block",
+        "--team",
+        "ral",
+        "--on-team",
+        "operator",
+        "--note",
+        "which colour?",
+    ]);
+    as_team(&[
+        "inbox",
+        "add",
+        "--team",
+        "ral",
+        "--action",
+        "--note",
+        "restart it",
+    ]);
+
+    let projects = dir.path().join("projects.json");
+    std::fs::write(&projects, "[]").unwrap();
+    let key_file = dir.path().join("web-key");
+    let (child, said) = started(
+        rally()
+            .env("RALLY_CONFIG", &dashboard)
+            .args(["web", "--bind", "127.0.0.1:0", "--projects"])
+            .arg(&projects)
+            .arg("--key-file")
+            .arg(&key_file),
+    );
+    let mut viewer = Viewer {
+        child,
+        address: said["listening"].as_str().unwrap().to_owned(),
+        key: std::fs::read_to_string(&key_file).unwrap(),
+        key_file,
+        session: String::new(),
+        _db: db,
+        _dir: dir,
+    };
+    viewer.session = sign_in(&viewer);
+
+    let status = inbox_status(&viewer, 2);
+    assert_eq!(status["answers"]["available"], true, "{status}");
+    assert_eq!(status["tick"]["available"], true, "{status}");
+    assert_eq!(status["ledger"]["inbox"]["items"][0]["answerable"], true);
+    let token = format!(
+        "x-rally-tick: {}\r\n",
+        status["tick"]["token"].as_str().unwrap()
+    );
+    let post = |origin: &str, extra: &str, body: &Value| {
+        let body = body.to_string();
+        let headers = format!(
+            "Cookie: rally_view={}\r\nOrigin: {origin}\r\nContent-Length: {}\r\n{extra}",
+            viewer.session,
+            body.len()
+        );
+        let (code, text) = bare_with_body(
+            &viewer,
+            "POST",
+            "/api/answer",
+            &viewer.address,
+            &headers,
+            &body,
+        );
+        let said = serde_json::from_str(body_of(&text)).unwrap_or(Value::Null);
+        (code, said)
+    };
+    let here = format!("http://{}", viewer.address);
+    let blue = json!({"item": 1, "answer": "blue", "key": "0123456789abcdef"});
+    assert_eq!(post(&here, "", &blue).0, 403, "without the page's token");
+    assert_eq!(post("http://evil.example", &token, &blue).0, 403);
+
+    let (code, said) = post(&here, &token, &blue);
+    assert_eq!(
+        (code, &said["delivery"]),
+        (200, &json!("waiting")),
+        "{said}"
+    );
+    assert_eq!(said["recorded"], 3, "{said}");
+    assert_eq!(post(&here, &token, &blue).1["repeat"], true);
+    let (code, said) = post(&here, &token, &json!({"item": 1, "answer": "red"}));
+    assert_eq!(
+        (code, &said["answer"]["text"]),
+        (409, &json!("blue")),
+        "{said}"
+    );
+    let red = json!({"item": 1, "answer": "red", "replaces": 3});
+    assert_eq!(post(&here, &token, &red).1["recorded"], 4);
+
+    let status = inbox_status(&viewer, 1);
+    let items = status["ledger"]["inbox"]["items"].as_array().unwrap();
+    let row = items.iter().find(|row| row["seq"] == 1).unwrap();
+    assert_eq!(row["answer"]["text"], "red", "{row}");
+    assert_eq!(row["answer"]["replaced"], 1, "{row}");
+    assert_eq!(row["answer"]["delivery"], "waiting", "{row}");
+    let next = as_team(&["next", "--team", "ral"]);
+    let told = &next["answers"]["from_the_dashboard"][0];
+    assert_eq!(
+        (&told["asked"], &told["answer"]),
+        (&json!("which colour?"), &json!("red")),
+        "{next}"
+    );
+
+    // Its tick goes through the same pairing.
+    let (code, text) = post_tick(&viewer, 2, &token);
+    assert_eq!(code, 200, "{text}");
+    let all = as_team(&["inbox", "--all"]);
+    let ticked = all["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["seq"] == 2);
+    assert_eq!(
+        ticked.unwrap()["closed"]["credential"],
+        "dashboard",
+        "{all}"
+    );
+}

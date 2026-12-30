@@ -32,6 +32,7 @@ use axum::routing::get;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::answers::{Answers, Asked};
 use crate::views::UNTRUSTED_TEXT;
 
 const INDEX: &str = include_str!("../web/index.html");
@@ -1011,6 +1012,12 @@ pub const TICK_PATH: &str = "/api/tick";
 /// The header a tick carries its token in (RAL-146).
 const TICK_HEADER: &str = "x-rally-tick";
 
+/// Where an answer is posted (RAL-284), the viewer's other write.
+pub const ANSWER_PATH: &str = "/api/answer";
+
+/// The most an answer's body may be: its characters, each escaped as JSON can, and the rest.
+const ANSWER_BODY_LIMIT: usize = 32 * 1024;
+
 /// The most a tick's body may be: `{"item": <record number>}`.
 const TICK_BODY_LIMIT: usize = 256;
 
@@ -1019,6 +1026,11 @@ const TICK_BODY_LIMIT: usize = 256;
 pub struct LedgerAccess {
     pub read: LedgerReader,
     pub tick: Option<Ticker>,
+    /// Whether ticking needs this viewer's own pairing to be the dashboard's (RAL-284), as there's
+    /// no other that can write.
+    pub tick_as_viewer: bool,
+    /// The person's answers (RAL-284), when the viewer reads through the service.
+    pub answers: Option<Arc<Answers>>,
     /// Looked at every few seconds, when given, so a change shows within seconds (RAL-234).
     pub mark: Option<MarkReader>,
 }
@@ -2067,6 +2079,9 @@ struct App {
     roster_from: Vec<String>,
     /// How an item in the operator's inbox is ticked off, when this viewer can write (RAL-146).
     tick: Option<Ticker>,
+    tick_as_viewer: bool,
+    /// How the person answers an item in it (RAL-284).
+    answers: Option<Arc<Answers>>,
     /// Set after a tick, so the ledger is read again at once rather than at the next poll.
     reread: (Mutex<bool>, std::sync::Condvar),
 }
@@ -2227,6 +2242,8 @@ pub async fn serve(
     let LedgerAccess {
         read: ledger,
         tick,
+        tick_as_viewer,
+        answers,
         mark,
     } = ledger;
     let LocalReads {
@@ -2259,6 +2276,8 @@ pub async fn serve(
         past: Mutex::new(past),
         roster_from,
         tick,
+        tick_as_viewer,
+        answers,
         reread: (Mutex::new(false), std::sync::Condvar::new()),
     });
     let refresher = app.clone();
@@ -2266,6 +2285,14 @@ pub async fn serve(
     if let Some(home) = home {
         let watcher = app.clone();
         std::thread::spawn(move || watch_local(&watcher, &home));
+    }
+    if let Some(answers) = app.answers.clone() {
+        std::thread::spawn(move || {
+            loop {
+                std::thread::sleep(crate::answers::TRY_EVERY);
+                answers.send_waiting(now_ms() as i64);
+            }
+        });
     }
     if let Some(mark) = mark {
         let watcher = app.clone();
@@ -2674,10 +2701,16 @@ async fn status(State(app): State<Arc<App>>, headers: axum::http::HeaderMap) -> 
     // and a request can't wait on each other (the watchman's read of RAL-133).
     let app_projects = app.projects.lock().expect("no panics").clone();
     let snapshot = app.snapshot.lock().expect("no panics");
-    let ledger = snapshot
+    let mut ledger = snapshot
         .ledger
         .clone()
         .unwrap_or_else(|| json!({"available": false, "reason": "still reading it."}));
+    if let Some(answers) = &app.answers
+        && ledger["inbox"].is_object()
+    {
+        answers.decorate(&mut ledger["inbox"], now_ms() as i64);
+    }
+    let tick = tick_status(&app, &headers, &ledger);
     let roster = snapshot
         .roster
         .clone()
@@ -2737,15 +2770,22 @@ async fn status(State(app): State<Arc<App>>, headers: axum::http::HeaderMap) -> 
         "projects_file": projects_file_status(&app),
         "rally": rally,
         "muster_summary": muster_summary,
-        "tick": tick_status(&app, &headers),
+        "tick": tick,
+        "answers": app.answers.as_ref().map_or_else(
+            || json!({"available": false,
+                "reason": "this viewer reads the ledger itself, and answers go through the service"}),
+            |answers| answers.status(),
+        ),
     }))
     .into_response()
 }
 
 /// Whether this viewer can tick inbox items off, and the token a tick from this session carries
 /// (RAL-146). Only this page reads it: the status is served same-origin to a signed-in session.
-fn tick_status(app: &App, headers: &axum::http::HeaderMap) -> Value {
-    match (&app.tick, cookie_key(headers)) {
+fn tick_status(app: &App, headers: &axum::http::HeaderMap, ledger: &Value) -> Value {
+    let tick = app.tick.as_ref();
+    let tick = tick.filter(|_| !app.tick_as_viewer || ledger["viewer"] == true);
+    match (tick, cookie_key(headers)) {
         (Some(_), Some(session)) => json!({"available": true, "token": tick_token(session)}),
         (Some(_), None) => json!({"available": false, "reason": "not signed in"}),
         (None, _) => json!({"available": false,
@@ -2766,16 +2806,7 @@ async fn ticked(app: Arc<App>, request: Request) -> Response {
     if app.tick.is_none() {
         return refused(StatusCode::NOT_FOUND, "this viewer can't tick items off");
     }
-    let token_good = match (
-        cookie_key(request.headers()),
-        request.headers().get(TICK_HEADER),
-    ) {
-        (Some(session), Some(offered)) => offered
-            .to_str()
-            .is_ok_and(|offered| same_key(offered, &tick_token(session))),
-        _ => false,
-    };
-    if !token_good {
+    if !from_this_page(request.headers()) {
         return refused(StatusCode::FORBIDDEN, "that tick isn't from this page");
     }
     let Ok(body) = axum::body::to_bytes(request.into_body(), TICK_BODY_LIMIT).await else {
@@ -2803,6 +2834,47 @@ async fn ticked(app: Arc<App>, request: Request) -> Response {
             StatusCode::INTERNAL_SERVER_ERROR,
             "the tick couldn't be sent",
         ),
+    }
+}
+
+/// Whether a write carries the token of its session of this page (RAL-146).
+fn from_this_page(headers: &axum::http::HeaderMap) -> bool {
+    match (cookie_key(headers), headers.get(TICK_HEADER)) {
+        (Some(session), Some(offered)) => offered
+            .to_str()
+            .is_ok_and(|offered| same_key(offered, &tick_token(session))),
+        _ => false,
+    }
+}
+
+/// The person's answer to an inbox item (RAL-284), under a tick's own protections: a signed-in
+/// session of this page, with its token. Its body is an [`Asked`].
+async fn answered(app: Arc<App>, request: Request) -> Response {
+    let refused = |status: u16, body: Value| {
+        let status = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
+        (status, Json(body)).into_response()
+    };
+    let Some(answers) = app.answers.clone() else {
+        return refused(404, json!({"error": "this viewer can't answer"}));
+    };
+    if !from_this_page(request.headers()) {
+        return refused(403, json!({"error": "that answer isn't from this page"}));
+    }
+    let Ok(body) = axum::body::to_bytes(request.into_body(), ANSWER_BODY_LIMIT).await else {
+        return refused(413, json!({"error": "that answer is too long"}));
+    };
+    let Ok(asked) = serde_json::from_slice::<Asked>(&body) else {
+        return refused(
+            400,
+            json!({"error": "an answer is {\"item\", \"answer\", \"key\", \"replaces\"}"}),
+        );
+    };
+    let done = tokio::task::spawn_blocking(move || answers.answer(&asked, now_ms() as i64)).await;
+    ask_reread(&app);
+    match done {
+        Ok(Ok(answer)) => Json(answer).into_response(),
+        Ok(Err(no)) => refused(no.status, no.body),
+        Err(_) => refused(500, json!({"error": "the answer couldn't be sent"})),
     }
 }
 
@@ -2848,10 +2920,16 @@ async fn guard(State(app): State<Arc<App>>, request: Request, next: Next) -> Res
         mint_code(&app, request.headers())
     } else if *request.method() == Method::POST && request.uri().path() == "/" {
         sign_in_posted(&app, request).await
-    } else if *request.method() == Method::POST && request.uri().path() == TICK_PATH {
-        // The viewer's one write (RAL-146), only from a signed-in session of this page.
+    } else if *request.method() == Method::POST
+        && matches!(request.uri().path(), TICK_PATH | ANSWER_PATH)
+    {
+        // The viewer's two writes (RAL-146, RAL-284), only from a signed-in session of this page.
         if signed_in(&app, request.headers()) {
-            ticked(app.clone(), request).await
+            if request.uri().path() == TICK_PATH {
+                ticked(app.clone(), request).await
+            } else {
+                answered(app.clone(), request).await
+            }
         } else {
             refused(
                 StatusCode::UNAUTHORIZED,

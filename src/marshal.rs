@@ -233,6 +233,11 @@ fn machine() -> String {
 /// Sends `body` to `to`, a session id or a nickname on the roster, from Rally's own `command`
 /// session, through the daemon at [`daemon_address`].
 pub fn send(command: &str, to: &str, body: &str) -> Sent {
+    send_from(&daemon_address(), command, to, body)
+}
+
+/// [`send`], through the daemon at `address`.
+pub fn send_from(address: &str, command: &str, to: &str, body: &str) -> Sent {
     let state_dir = std::env::var_os("RALLY_STATE_DIR")
         .map(PathBuf::from)
         .or_else(|| {
@@ -240,7 +245,7 @@ pub fn send(command: &str, to: &str, body: &str) -> Sent {
         })
         .unwrap_or_else(|| PathBuf::from("/"));
     send_at(
-        &daemon_address(),
+        address,
         &service_id(command),
         &state_dir.to_string_lossy(),
         to,
