@@ -3362,17 +3362,26 @@ fn start_ticking() -> Viewer {
 }
 
 /// The status, once the viewer has read the inbox and it shows `open` items.
+///
+/// Only for a change that moves that count. For any other, name what changed, with [`status_when`].
 fn inbox_status(viewer: &Viewer, open: u64) -> Value {
+    status_when(viewer, &format!("{open} open"), |status| {
+        status["ledger"]["inbox"]["open"] == open
+    })
+}
+
+/// The status, once the viewer has read what makes `shows` true. `what` names it if it never does.
+fn status_when(viewer: &Viewer, what: &str, shows: impl Fn(&Value) -> bool) -> Value {
     let mut status = Value::Null;
     for _ in 0..200 {
         let (_, text) = get(viewer, "/api/status");
         status = serde_json::from_str(body_of(&text)).unwrap_or(Value::Null);
-        if status["ledger"]["inbox"]["open"] == open {
+        if shows(&status) {
             return status;
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
-    panic!("the inbox never showed {open} open: {status}");
+    panic!("the status never showed {what}: {status}");
 }
 
 /// A tick as the page sends it, with these extra headers.
@@ -4284,10 +4293,16 @@ fn the_page_answers_a_question_through_the_dashboards_own_pairing() {
     let red = json!({"item": 1, "answer": "red", "replaces": 3});
     assert_eq!(post(&here, &token, &red).1["recorded"], 4);
 
-    let status = inbox_status(&viewer, 1);
-    let items = status["ledger"]["inbox"]["items"].as_array().unwrap();
-    let row = items.iter().find(|row| row["seq"] == 1).unwrap();
-    assert_eq!(row["answer"]["text"], "red", "{row}");
+    // The first answer already left one open, so the count can't say that the second has been read.
+    let answered = |status: &Value| {
+        let items = status["ledger"]["inbox"]["items"].as_array()?;
+        items.iter().find(|row| row["seq"] == 1).cloned()
+    };
+    let status = status_when(&viewer, "the changed answer", |status| {
+        answered(status).is_some_and(|row| row["answer"]["text"] == "red")
+    });
+    assert_eq!(status["ledger"]["inbox"]["open"], 1, "{status}");
+    let row = answered(&status).unwrap();
     assert_eq!(row["answer"]["replaced"], 1, "{row}");
     assert_eq!(row["answer"]["delivery"], "waiting", "{row}");
     let next = as_team(&["next", "--team", "ral"]);
