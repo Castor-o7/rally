@@ -1891,6 +1891,27 @@ class HeartbeatTests(unittest.TestCase):
         self.assertEqual(second["oldest_queued"],
                          {"head": key, "job": "check", "ref": "pull/7", "since": 1000})
         self.assertEqual(second["next_poll_at"], second["at"] + 60)
+        # Its short job's start and end move its own line only.
+        self.assertEqual(second["running"], [])
+        self.assertEqual(second["stalled"], {"head": key, "job": "check", "ref": "pull/7",
+                                             "since": 1000, "waiting": 1})
+
+    def test_a_line_stands_still_only_when_nothing_in_it_runs_or_ends(self):
+        # RAL-300. Lines are (repository, job); times are seconds.
+        old, new, m = ("rally@" + "a" * 40, "check"), ("rally@" + "b" * 40, "check"), "marshal@" + "c" * 40
+        queued = {new: ("pull/8", 500.0), old: ("pull/7", 100.0)}
+        run = {("rally@" + "d" * 40, "check"): ("pull/6", 900.0, 2400)}
+        self.assertIsNone(ci_local.stalled_line({}, {}, {}))
+        self.assertIsNone(ci_local.stalled_line(queued, run, {}))              # it moves
+        self.assertEqual(ci_local.stalled_line(queued, {}, {("rally", "check"): 1200.0}),
+                         {"head": old[0], "job": "check", "ref": "pull/7", "since": 1200, "waiting": 2})
+        # A line idle for long, then given a job, is still only since that job was found.
+        self.assertEqual(ci_local.stalled_line(queued, {}, {("rally", "check"): 5.0})["since"], 100)
+        # Another line running, of the same repository or another, doesn't hide it (12-21).
+        other = {(old[0], "dependency-audit"): ("pull/7", 900.0, 600), (m, "check"): ("main", 900.0, 2400)}
+        self.assertEqual(ci_local.stalled_line(queued, other, {("marshal", "check"): 900.0})["since"], 100)
+        self.assertEqual(ci_local.stalled_line({(m, ci_local.QUEUED_HEAD): ("main", 50.0)}, run, {}),
+                         {"head": m, "job": None, "ref": "main", "since": 50, "waiting": 1})
 
     def test_run_commit_tracks_each_job_queued_started_and_ended(self):
         cfg = ci_local.RepoConfig(workflows=[], jobs={
@@ -1915,12 +1936,63 @@ class HeartbeatTests(unittest.TestCase):
         ci_local.run_job = run_job
         tracked = []
         ci_local.run_commit("rally", "x/rally", "b" * 40, None, threading.Event(),
-                            track=lambda job, event: tracked.append((job, event)))
+                            track=lambda job, event, *_: tracked.append((job, event)))
         by_job = {}
         for job, event in tracked:
             by_job.setdefault(job, []).append(event)
         self.assertEqual(by_job, {"dependency-audit": ["queued", "started", "ended"],
                                   "check": ["queued", "ended"]})
+
+    def test_the_heartbeat_says_what_runs_and_when_its_line_last_moved(self):
+        a, b = "a" * 40, "b" * 40
+        step, now, beats = [threading.Event() for _ in range(3)], [1000.0], []
+        ready = [threading.Event() for _ in range(3)]
+
+        def run_commit(name, full, sha, gh, stop=None, only=None, ref="main", drop=None,
+                       order=None, track=None):
+            track("check", "queued")
+            if sha == b:
+                ready[0].set()
+                step[2].wait(10)
+                track("check", "ended")         # dropped while it waited: moves nothing
+                return False
+            ready[0].wait(10)
+            track("check", "started", 2400)
+            ready[1].set()
+            step[1].wait(10)
+            track("check", "ended")
+            ready[2].set()
+            return True
+        ci_local.run_commit = run_commit
+
+        class Gh:
+            def backoff_seconds(self):
+                return 0.0
+
+            def heads(self, full):
+                return [{"sha": a, "ref": "main", "fork": False}, {"sha": b, "ref": "pull/7", "fork": False}]
+
+        def sleep(pause):
+            beats.append(json.loads(self.beat.read_text()))
+            if len(beats) == 1:
+                ready[1].wait(10)
+            if len(beats) == 2:
+                step[1].set()
+                ready[2].wait(10)
+            if len(beats) == 3:
+                step[2].set()
+            now[0] += pause
+        state = ci_local.State(Path(self.tmp.name) / "s.json")
+        alarm = ci_local.TokenAlarm(Path(self.tmp.name) / "alarm.json", inbox=lambda *x: {})
+        ci_local.serve({"rally": "x/rally"}, Gh(), state, alarm=alarm, sleep=sleep, polls=4,
+                       heartbeat=self.beat, clock=lambda: now[0])
+        running, ended = beats[1], beats[2]
+        self.assertEqual(running["running"], [{"head": "rally@" + a, "job": "check", "ref": "main",
+                                               "since": 1000, "limit": 2400}])
+        self.assertIsNone(running["stalled"])            # one waits, but its line moves
+        self.assertEqual(ended["running"], [])
+        self.assertEqual(ended["stalled"], {"head": "rally@" + b, "job": "check", "ref": "pull/7",
+                                            "since": 1060, "waiting": 1})
 
     def test_a_backoff_says_when_the_next_poll_is_due(self):
         class Gh:
