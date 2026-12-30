@@ -109,6 +109,7 @@ function middle(data, story) {
   if (!data.total) {
     box.replaceChildren(eye(data.watchman), h("p", "dim", "Watchman"), h("p", "title", "No stories yet"),
       h("p", "dim", data.phase === "open" ? "They appear here as the Watchman adds them." : "This rally closed without any."));
+    if (left(data).length) box.replaceChildren(eye(data.watchman), h("p", "dim", "Watchman"), h("p", "title", "Nothing was started"), planned(data, 3));
     return;
   }
   const watch = data.watchman;
@@ -120,7 +121,19 @@ function middle(data, story) {
   if (data.phase === "closed" || watch.not_started || watch.running === false) watched = null;
   box.replaceChildren(h("p", "count", String(data.checked)), h("p", "dim", "of " + data.total + (data.incomplete ? " or more" : "") + " checked"),
     eye(watch), watched || "", h("p", "", doing),
-    watch.running === false && data.phase !== "closed" ? h("p", "dim", "Type rally in a terminal to start it.") : "");
+    watch.running === false && data.phase !== "closed" ? h("p", "dim", "Type rally in a terminal to start it.") : "",
+    left(data).length ? h("p", "dim", plannedLine(data)) : "");
+}
+
+// What a closed rally had planned that nobody started. It's beside the count, never in it.
+const left = (data) => data.planned_not_started || [];
+const plannedLine = (data) => left(data).length + " planned, not started";
+function planned(data, most) {
+  const names = left(data).slice(0, most).map((story) => h("li", "", String(story.title || story.id)));
+  const more = left(data).length - names.length;
+  const box = h("div", "", h("p", "dim", plannedLine(data)), h("ul", "", ...names, more ? h("li", "dim", "and " + more + " more") : null));
+  box.className = "planned";
+  return box;
 }
 
 function drawRing(data, width, height, small) {
@@ -387,6 +400,8 @@ function drawBoard(data) {
   board.id = "columns";
   if (data.total > 40) board.className = "many";
   box.append(board);
+  // Below the columns, since it can be long.
+  if (left(data).length) box.append(planned(data, 10));
   return box;
 }
 

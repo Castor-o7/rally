@@ -1140,6 +1140,11 @@ pub struct Rally {
     /// Its legs (RAL-212), the goals its work serves, in the order they were first added.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub legs: Vec<Leg>,
+    /// Once it's closed, the stories planned for it that nobody had started then (RAL-301). Worked
+    /// out from the records as each close is applied, and not in any of them: an older build would
+    /// refuse to write to a ledger that held a field it doesn't know.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub planned_not_started: Vec<String>,
 }
 
 /// One leg of a rally (RAL-212): its id and one-line title, and the record that last set it.
@@ -2422,6 +2427,42 @@ impl Ledger {
         &self.rallies
     }
 
+    /// The ready stories on the open rally's board, by RAL-299's rule as `web::open_board` has it:
+    /// recorded on since it opened, or first recorded after their project's previous rally closed.
+    fn planned_not_started(&self) -> Vec<String> {
+        let Some(open) = self.open_rally() else {
+            return Vec::new();
+        };
+        let previous_close = |prefix: &str| {
+            let past = self.rallies.iter();
+            past.filter(|rally| rally.projects.iter().any(|project| project == prefix))
+                .filter_map(|rally| Some(rally.closed.as_ref()?.seq))
+                .max()
+                .unwrap_or(0)
+        };
+        let mut planned: Vec<String> = self
+            .stories
+            .iter()
+            .filter(|(id, story)| {
+                let prefix = id.split_once('-').map_or("", |(prefix, _)| prefix);
+                story.state == State::Ready
+                    && open.projects.iter().any(|project| project == prefix)
+                    && (story.history.last().is_some_and(|last| last.seq > open.seq)
+                        || story
+                            .history
+                            .first()
+                            .is_some_and(|first| first.seq > previous_close(prefix)))
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        // As they were numbered: 2 before 10.
+        planned.sort_by_cached_key(|id| {
+            let (prefix, number) = id.split_once('-').unwrap_or((id, ""));
+            (prefix.to_owned(), number.parse().unwrap_or(u64::MAX))
+        });
+        planned
+    }
+
     /// The rally that's open, if one is (RAL-76).
     pub fn open_rally(&self) -> Option<&Rally> {
         self.rallies.last().filter(|rally| rally.closed.is_none())
@@ -3153,17 +3194,20 @@ impl Ledger {
                     opened_with: None,
                     project_changes: Vec::new(),
                     legs: Vec::new(),
+                    planned_not_started: Vec::new(),
                 });
                 self.last_seq = seq;
                 return Ok(());
             }
             Change::CloseRally { note } => {
                 require_kind(record, Kind::Declared)?;
+                let planned_not_started = self.planned_not_started();
                 let open = self
                     .rallies
                     .last_mut()
                     .filter(|rally| rally.closed.is_none())
                     .ok_or(LedgerError::NoRallyOpen)?;
+                open.planned_not_started = planned_not_started;
                 open.closed = Some(Closure {
                     seq,
                     kind: record.kind(),
@@ -6465,6 +6509,46 @@ mod tests {
             ledger.check(6, &by(add("CAT"))),
             Err(LedgerError::NoRallyOpen)
         );
+    }
+
+    /// RAL-301: worked out as each close is applied, so nothing that comes after changes it.
+    #[test]
+    fn a_closed_rally_knows_what_was_planned_and_never_started() {
+        let mut ledger = Ledger::default();
+        let mut apply = |body: serde_json::Value| {
+            let seq = ledger.last_seq() + 1;
+            ledger.apply(seq, &team(body)).unwrap();
+            ledger.rallies().to_vec()
+        };
+        let ready = |story: &str| json!({"change": "ready", "story": story});
+        let claim = |story: &str| json!({"change": "claim", "story": story, "team": "rally"});
+        let open = json!({"change": "open_rally", "name": "x", "projects": ["APP"]});
+        let close = json!({"change": "close_rally", "note": "done"});
+        for story in ["APP-1", "APP-2", "WEB-1"] {
+            apply(ready(story));
+        }
+        let opened = apply(open.clone());
+        assert!(opened[0].planned_not_started.is_empty(), "it's still open");
+        let first = apply(close.clone())[0].clone();
+        assert_eq!(first.planned_not_started, ["APP-1", "APP-2"]);
+
+        // The next rally does one of them, takes on a new one, and leaves the other alone.
+        apply(ready("APP-3"));
+        apply(open.clone());
+        apply(claim("APP-1"));
+        apply(ready("APP-10"));
+        apply(ready("APP-4"));
+        let rallies = apply(close.clone());
+        assert_eq!(rallies[0], first, "a later rally changes nothing");
+        assert_eq!(rallies[1].planned_not_started, ["APP-3", "APP-4", "APP-10"]);
+
+        // Everything started: nothing to say, and nothing in what's served.
+        apply(open);
+        for story in ["APP-2", "APP-3", "APP-4", "APP-10"] {
+            apply(claim(story));
+        }
+        let last = apply(close)[2].clone();
+        assert!(json!(last).get("planned_not_started").is_none(), "{last:?}");
     }
 
     #[test]

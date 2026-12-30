@@ -2675,6 +2675,13 @@ pub fn past_board(record: &Value, past: &Value) -> Value {
     rally["closed"] = json!(true);
     rally["closed_seq"] = record["closed"]["seq"].clone();
     rally["closed_at_ms"] = record["closed"]["at_ms"].clone();
+    rally["planned_not_started"] = record["planned_not_started"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(|id| json!({"id": id, "title": past["stories"][id]["title"]}))
+        .collect();
     rally["note"] = record["closed"]["note"].clone();
     rally["closed_by"] = record["closed"]["source"]["declared_name"].clone();
     rally["rule"] = json!(
