@@ -24,6 +24,7 @@ pub fn version() -> &'static str {
 }
 
 pub mod access;
+pub mod agent;
 pub mod backup;
 pub mod brief;
 pub mod builds;

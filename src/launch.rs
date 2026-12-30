@@ -1,10 +1,10 @@
 //! Bare `rally`, and `begin`, `attach`, `status` and `stop` (RAL-273): the agents' sessions.
 //!
-//! Each agent is Claude Code in a session of Rally's own tmux server, whose socket is in Rally's
+//! Each agent (`agent.rs`) is in a session of Rally's own tmux server, whose socket is in Rally's
 //! home, so the person's own tmux is never touched. Closing a window only hides a session. What is
 //! running is asked of tmux each time, never remembered, so nothing is started twice.
 //!
-//! Agents start with Claude Code's normal permission prompts, and nothing is typed into a session.
+//! Agents start with their normal permission prompts, and nothing is typed into a session.
 
 use std::io::{IsTerminal as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
+use crate::agent::{self, Agent, Start};
 use crate::home::{HOME_ENV, Home};
 use crate::settings::{Lamplighter, MAX_TEAMS, Settings};
 use crate::terminal::{self, Desktop};
@@ -163,7 +164,7 @@ fn light(home: &Home, settings: &Settings, project: &Path) -> Result<bool, Strin
         .sessions()?
         .join(slug(project))
         .join(format!("{WATCHMAN}.id"));
-    if !std::fs::read_to_string(id).is_ok_and(|id| has_conversation(id.trim())) {
+    if !std::fs::read_to_string(id).is_ok_and(|id| Agent::default().has_conversation(id.trim())) {
         return Ok(false);
     }
     let _lock = Lock::take(home)?;
@@ -389,8 +390,8 @@ fn ensure(home: &Home, tmux: &Tmux, project: &Path, who: &str) -> Result<bool, S
         }
         tmux.run(&["kill-session", "-t", &format!("={who}")])?;
     }
-    let claude = terminal::find("claude")
-        .ok_or("Claude Code isn't installed, or `claude` isn't on the PATH. See https://claude.com/claude-code")?;
+    let agent = Agent::default();
+    let program = agent.find()?;
     let ours = home.sessions()?.join(slug(project));
     std::fs::create_dir_all(&ours)
         .map_err(|why| format!("can't make {}: {why}", ours.display()))?;
@@ -412,10 +413,10 @@ fn ensure(home: &Home, tmux: &Tmux, project: &Path, who: &str) -> Result<bool, S
     let earlier = std::fs::read_to_string(&id_file)
         .ok()
         .map(|id| id.trim().to_owned())
-        .filter(|id| has_conversation(id));
-    let (which, id, line) = match earlier {
-        Some(id) => ("--resume", id, RESUMED_LINE),
-        None => ("--session-id", uuid::Uuid::new_v4().to_string(), FIRST_LINE),
+        .filter(|id| agent.has_conversation(id));
+    let (resume, id, line) = match earlier {
+        Some(id) => (true, id, RESUMED_LINE),
+        None => (false, uuid::Uuid::new_v4().to_string(), FIRST_LINE),
     };
     write(&id_file, &id)?;
     let watchman = address(home, WATCHMAN).unwrap_or_default();
@@ -445,7 +446,7 @@ fn ensure(home: &Home, tmux: &Tmux, project: &Path, who: &str) -> Result<bool, S
     for (name, value) in &env {
         run.args(["-e", &format!("{name}={value}")]);
     }
-    // tmux's server can hold these too, so they're taken away in front of Claude Code itself. Not
+    // tmux's server can hold these too, so they're taken away in front of the agent itself. Not
     // the ones just set: at `rally begin` they're in the Watchman's own session as well.
     run.args(["--", "env"]);
     for name in &wiring.unset {
@@ -453,21 +454,15 @@ fn ensure(home: &Home, tmux: &Tmux, project: &Path, who: &str) -> Result<bool, S
             run.args(["-u", name]);
         }
     }
-    run.arg(claude);
-    if let Some(config) = wiring.mcp_config {
-        // First: it takes every word up to the next option.
-        run.arg("--mcp-config").arg(config);
-    }
-    if let Some(settings) = wiring.settings {
-        run.arg("--settings").arg(settings);
-    }
-    if has_checkout {
-        run.arg("--add-dir").arg(&check);
-    }
-    run.args(["--name", who, which, &id])
-        .arg("--append-system-prompt-file")
-        .arg(&role)
-        .arg(line);
+    run.arg(program).args(agent.arguments(&Start {
+        who,
+        files: &wiring.files,
+        role: &role,
+        other_folder: has_checkout.then_some(check.as_path()),
+        conversation: &id,
+        resume,
+        line,
+    }));
     let out = run
         .output()
         .map_err(|why| format!("couldn't run tmux: {why}"))?;
@@ -552,7 +547,7 @@ fn role_text(
         .replace("{{EVIDENCE}}", evidence))
 }
 
-/// Where Marshal delivers to `who`: the id its Claude Code session was started with. `None`: it
+/// Where Marshal delivers to `who`: the id its session was started with. `None`: it
 /// has never been started in the project now being worked on.
 pub fn address(home: &Home, who: &str) -> Option<String> {
     let project = running(home).ok()??;
@@ -563,17 +558,6 @@ pub fn address(home: &Home, who: &str) -> Option<String> {
         .join(format!("{who}.id"));
     let id = std::fs::read_to_string(file).ok()?.trim().to_owned();
     (!id.is_empty()).then_some(id)
-}
-
-/// Whether Claude Code has saved a conversation with this id. Without one, resuming would fail.
-fn has_conversation(id: &str) -> bool {
-    let config = std::env::var_os("CLAUDE_CONFIG_DIR")
-        .map(PathBuf::from)
-        .or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".claude")));
-    let file = format!("{id}.jsonl");
-    config
-        .and_then(|config| std::fs::read_dir(config.join("projects")).ok())
-        .is_some_and(|dirs| dirs.flatten().any(|dir| dir.path().join(&file).is_file()))
 }
 
 // ---- The project ----
@@ -809,29 +793,13 @@ fn session(line: &str) -> Option<Session> {
     })
 }
 
-/// Variables that tie a program to the Claude Code session, Marshal or Rally it was started from.
-/// The person's own choices, such as `CLAUDE_CONFIG_DIR` or a sign-in token, aren't among them.
+/// Variables that tie a program to the agent session, Marshal or Rally it was started from.
 fn is_another_session_s(name: &str) -> bool {
-    const CLAUDE: [&str; 9] = [
-        "CLAUDECODE",
-        "CLAUDE_PID",
-        "CLAUDE_EFFORT",
-        "CLAUDE_CODE_ENTRYPOINT",
-        "CLAUDE_CODE_EXECPATH",
-        "CLAUDE_CODE_SSE_PORT",
-        "CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS",
-        "AI_AGENT",
-        "TMUX_PANE",
-    ];
-    CLAUDE.contains(&name)
-        || [
-            "CLAUDE_CODE_SESSION_",
-            "CLAUDE_CODE_CHILD_",
-            "CLAUDE_CODE_MESSAGING_",
-        ]
-        .iter()
-        .chain(&["MARSHAL_", "MYKO_", "RALLY_"])
-        .any(|start| name.starts_with(start))
+    agent::is_a_session_s(name)
+        || name == "TMUX_PANE"
+        || ["MARSHAL_", "MYKO_", "RALLY_"]
+            .iter()
+            .any(|start| name.starts_with(start))
 }
 
 /// The tmux shipped beside `rally`, or else the one on the `PATH`.
