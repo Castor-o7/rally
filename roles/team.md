@@ -19,7 +19,7 @@ With nothing to do, look at `rally waiting` for a story that isn't yours. Read t
 Never check your own work, or under another name.
 
 ## When you're stuck
-Ask the Watchman. For what only the person can do: `rally inbox add --team {{TEAM}} --action --story <STORY> --note "<what and why>"`. Then go on with something else.
+Ask the Watchman with Marshal's `send_message`, to `{{WATCHMAN_ADDRESS}}`. For what only the person can do: `rally inbox add --team {{TEAM}} --action --story <STORY> --note "<what and why>"`. Then go on with something else.
 
 ## Limits
 - Don't merge. The Watchman does that, by the person's rule.

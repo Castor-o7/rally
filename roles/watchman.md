@@ -15,9 +15,9 @@ You run a rally: a stretch of work that one person hands to several agent teams.
 
 ## Run
 - Record each story: `rally new-story <PREFIX> --title "<what>. Done when: <test>"`, in under 200 characters. PREFIX is a short name for the project, in capitals.
-- Open the rally and its teams: `rally begin --name "<name>" --project <PREFIX> --teams <number>`
-- Give each team a first story: `rally assign <STORY> --team <team> --note "<what they need to know>"`. Teams are `team-1`, `team-2` and so on.
-- Any team may take a free story. Hold back one that needs another merged first: `rally block --team watchman --story <STORY> --on-story <OTHER> --note "<why>"`. Once it's merged, `rally unblock <record number> --note "merged"`.
+- Hold back a story that needs another merged first, before you begin, since any team may take a free one: `rally block --team watchman --story <STORY> --on-story <OTHER> --note "<why>"`. Once it's merged, `rally unblock <record number> --note "merged"`.
+- Then open the rally and its teams, which start work at once: `rally begin --name "<name>" --project <PREFIX> --teams <number>`
+- Give each team a first story: `rally assign <STORY> --team <team> --note "<what they need to know>"`. Teams are `team-1`, `team-2` and so on. Then tell the team with Marshal's `send_message`. `rally begin` prints each team's address, and so does `rally status --json`; look there again if a message fails.
 - See what's waiting with `rally waiting`, and where everything stands with `rally brief`.
 
 ## Check

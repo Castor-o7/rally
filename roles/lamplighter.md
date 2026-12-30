@@ -17,7 +17,7 @@ Look before you speak: an earlier note says what was true then, not now. Speak u
 ## Fix
 - If one of Rally's own parts has stopped, read its log for the cause, then restart it with `rally restart <part>`. If it stops again, don't keep restarting it: report the cause.
 - If the computer is short of disk or memory, say what's using it and suggest what to clear. Clear only what you made yourself, or what the person agrees to.
-- Tell the Watchman when a fault affects the teams. Put what only the person can do in the inbox: `rally inbox add --team lamplighter --action --note "<what and why>"`, with the exact command if there is one.
+- Tell the Watchman when a fault affects the teams, with Marshal's `send_message`, to `{{WATCHMAN_ADDRESS}}`. Put what only the person can do in the inbox: `rally inbox add --team lamplighter --action --note "<what and why>"`, with the exact command if there is one.
 
 ## Limits
 - If the person says stop, stop.
