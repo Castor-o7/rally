@@ -8,6 +8,11 @@ Claude Code runs it when it needs the key. So the key is in no environment varia
 inherit it. The line is there only while there's a key, because Claude Code uses it before the person's own sign-in: with
 a key, use is billed to the key. An `ANTHROPIC_API_KEY` in the person's own shell comes before ours.
 
+Another agent reads its key from a variable, which the person names in setup. `rally with-key` sets it and becomes the agent,
+so the key is on no command line. The commands that agent runs can see it, and setup says so.
+
+**Later.** `rally key` adds, replaces or removes it, typed hidden as in setup.
+
 **What an agent is refused.** The same settings deny the reading command and the key's folder, and Claude Code asks
 the person before an agent runs `rally key`. An agent works
 as the person, though, and this isn't a wall: one set on reading the file could, as it could read Claude Code's own sign-in.

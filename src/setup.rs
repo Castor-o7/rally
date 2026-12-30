@@ -29,12 +29,14 @@ struct WayIn {
 }
 
 impl WayIn {
-    fn now(home: &Home) -> Self {
-        let agent = Agent::default();
+    fn now(home: &Home, agent: &Agent) -> Self {
         Self {
-            signed_in: signed_in(&run_tool),
-            kept: key::kept(home, agent.program()),
-            in_shell: std::env::var_os(agent.key_variable()).is_some_and(|key| !key.is_empty()),
+            signed_in: signed_in(agent, &run_tool),
+            kept: key::kept(home, agent.key_name()),
+            in_shell: agent
+                .key_variable()
+                .and_then(std::env::var_os)
+                .is_some_and(|key| !key.is_empty()),
         }
     }
 
@@ -42,6 +44,11 @@ impl WayIn {
     fn shut(self) -> bool {
         self.signed_in == Some(false) && !self.kept && !self.in_shell
     }
+}
+
+/// The agent these settings choose. One Rally can't run yet is asked about again.
+fn chosen(settings: &Settings) -> Agent {
+    settings.agent().unwrap_or(Agent::Claude)
 }
 
 /// What the person answered.
@@ -56,13 +63,12 @@ struct Answers {
 /// now, and they've been told why.
 pub fn run(home: &Home, current: Option<Settings>) -> Result<Option<Settings>, String> {
     let mut out = std::io::stdout();
-    check_tools(&run_tool)?;
     let first = current.is_none();
-    let current = current.or_else(|| unfinished(home));
-    let mut way_in = WayIn::now(home);
+    let current = current.or_else(|| unfinished(home)).unwrap_or_default();
+    check_tools(&chosen(&current), &run_tool)?;
     let answers = ask(
         current,
-        way_in,
+        &|agent| WayIn::now(home, agent),
         &mut std::io::stdin().lock(),
         &mut out,
         &Hidden::begin,
@@ -83,10 +89,14 @@ pub fn run(home: &Home, current: Option<Settings>) -> Result<Option<Settings>, S
         }
         return Ok(None);
     }
+    let agent = chosen(&answers.settings);
     if let Some(key) = &answers.key {
-        key::save(home, Agent::default().program(), key)?;
-        way_in.kept = true;
+        key::save(home, agent.key_name(), key)?;
+    } else if matches!(agent, Agent::Other(_)) && answers.settings.agent_key_variable.is_none() {
+        // They said it needs none.
+        key::remove(home, agent.key_name())?;
     }
+    let way_in = WayIn::now(home, &agent);
     answers.settings.save(home)?;
     let _ = std::fs::remove_file(unfinished_file(home));
     say(
@@ -102,7 +112,7 @@ pub fn run(home: &Home, current: Option<Settings>) -> Result<Option<Settings>, S
         },
     )?;
     if way_in.shut() {
-        say(&mut out, &no_way_in())?;
+        say(&mut out, &no_way_in(&agent))?;
         return Ok(None);
     }
     Ok(Some(answers.settings))
@@ -118,14 +128,14 @@ pub fn defaults(home: &Home) -> Result<Settings, String> {
 /// Refuses to start Rally when the agent isn't signed in and has no key: each session would only
 /// ask for a sign-in.
 pub fn check_way_in(home: &Home) -> Result<(), String> {
-    if WayIn::now(home).shut() {
-        return Err(no_way_in());
+    let agent = chosen(&Settings::load(home)?.unwrap_or_default());
+    if WayIn::now(home, &agent).shut() {
+        return Err(no_way_in(&agent));
     }
     Ok(())
 }
 
-fn no_way_in() -> String {
-    let agent = Agent::default();
+fn no_way_in(agent: &Agent) -> String {
     format!(
         "{} still needs a way in, so Rally hasn't started. Type `{}` to sign in, or `rally key` to \
          add a key. Then type `rally`.\n",
@@ -136,9 +146,17 @@ fn no_way_in() -> String {
 
 /// `rally key`: adds, replaces or removes the key.
 pub fn change_key(home: &Home) -> Result<(), String> {
-    let agent = Agent::default();
-    let (name, program) = (agent.name(), agent.program());
-    let kept = key::kept(home, program);
+    let settings = Settings::load(home)?.unwrap_or_default();
+    let agent = chosen(&settings);
+    if matches!(agent, Agent::Other(_)) && settings.agent_key_variable.is_none() {
+        return Err(
+            "Rally doesn't know which variable your agent reads its key from. Type `rally setup`, \
+             which asks for both"
+                .to_owned(),
+        );
+    }
+    let (name, kept_as) = (agent.name(), agent.key_name());
+    let kept = key::kept(home, kept_as);
     let mut out = std::io::stdout();
     say(
         &mut out,
@@ -150,7 +168,7 @@ pub fn change_key(home: &Home) -> Result<(), String> {
         } else {
             format!(
                 "Rally has no API key for {name}.\n\
-                 To add one, paste it here. Rally's sessions are then billed to that key. {KEPT_IN}\n"
+                 To add one, paste it here. Rally's sessions are then billed to that key.\n{KEPT_IN}\n"
             )
         },
     )?;
@@ -161,12 +179,12 @@ pub fn change_key(home: &Home) -> Result<(), String> {
         match typed.as_deref().map(str::trim) {
             None | Some("" | "q") => return say(&mut out, "Nothing was changed.\n"),
             Some("remove") if kept => {
-                key::remove(home, program)?;
+                key::remove(home, kept_as)?;
                 break "The key is removed.";
             }
             Some(typed) => match Key::new(typed) {
                 Ok(key) => {
-                    key::save(home, program, &key)?;
+                    key::save(home, kept_as, &key)?;
                     break TAKEN;
                 }
                 Err(why) => say(&mut out, &format!("That can't be used: {why}.\n"))?,
@@ -212,16 +230,16 @@ enum Ran {
 type RunTool<'a> = &'a dyn Fn(&str, &[&str]) -> Result<Ran, std::io::Error>;
 
 /// Refuses, saying what to do, when the agent or git is missing.
-fn check_tools(run: RunTool) -> Result<(), String> {
-    let agent = Agent::default();
+fn check_tools(agent: &Agent, run: RunTool) -> Result<(), String> {
     let (name, program) = (agent.name(), agent.program());
-    if !matches!(
-        run(program, &["--version"]),
-        Ok(Ran::Finished { ok: true, .. })
-    ) {
+    if let Some(from) = agent.install_from()
+        && !matches!(
+            run(program, &["--version"]),
+            Ok(Ran::Finished { ok: true, .. })
+        )
+    {
         return Err(format!(
-            "`{program}` doesn't run here. Install {name} from {}, then type `rally` to carry on.",
-            agent.install_from()
+            "`{program}` doesn't run here. Install {name} from {from}, then type `rally` to carry on."
         ));
     }
     // On a Mac without Apple's command line tools, `git` is there but fails.
@@ -242,9 +260,8 @@ fn check_tools(run: RunTool) -> Result<(), String> {
 }
 
 /// Whether the person is signed in to the agent. `None`: it couldn't be told.
-fn signed_in(run: RunTool) -> Option<bool> {
-    let agent = Agent::default();
-    match run(agent.program(), agent.sign_in_check()) {
+fn signed_in(agent: &Agent, run: RunTool) -> Option<bool> {
+    match run(agent.program(), agent.sign_in_check()?) {
         Ok(Ran::Finished { printed, .. }) => agent.signed_in(&printed),
         _ => None,
     }
@@ -274,7 +291,7 @@ fn run_tool(name: &str, args: &[&str]) -> Result<Ran, std::io::Error> {
 }
 
 const KEPT_IN: &str =
-    "It's kept in a file\nonly your account can read, and nothing shows as you type.";
+    "It's kept in a file only your account can read, and nothing shows as you type.";
 const TAKEN: &str = "Key taken. It hasn't been tried yet.";
 
 /// The person at the terminal, and how far through the questions they are.
@@ -289,8 +306,8 @@ const QUESTIONS: usize = 4;
 
 /// The questions, in order. Stopping at one keeps the answers to those before it.
 fn ask(
-    current: Option<Settings>,
-    way_in: WayIn,
+    current: Settings,
+    way_in: &dyn Fn(&Agent) -> WayIn,
     input: &mut dyn BufRead,
     out: &mut dyn Write,
     hide: &dyn Fn() -> Result<Hidden, String>,
@@ -303,7 +320,7 @@ fn ask(
         ),
     )?;
     let mut answers = Answers {
-        settings: current.unwrap_or_default(),
+        settings: current,
         key: None,
         finished: false,
     };
@@ -319,22 +336,33 @@ fn ask(
 
 impl Asking<'_> {
     /// `None`: they stopped.
-    fn all(&mut self, answers: &mut Answers, way_in: WayIn) -> Result<Option<()>, String> {
-        let agent = Agent::default();
+    fn all(
+        &mut self,
+        answers: &mut Answers,
+        way_in: &dyn Fn(&Agent) -> WayIn,
+    ) -> Result<Option<()>, String> {
+        let settings = &mut answers.settings;
+        let agent = chosen(settings);
         let name = agent.name();
-        let Some(key) = self.key(way_in)? else {
+        let way_in = way_in(&agent);
+        let taken = match agent {
+            Agent::Claude => self.key(&agent, way_in)?,
+            Agent::Other(_) => self.others_key(settings, way_in)?,
+        };
+        let Some(key) = taken else {
             return Ok(None);
         };
-        let paid = if way_in.in_shell || way_in.kept || key.is_some() {
-            "are billed to your API key".to_owned()
+        let each = if matches!(agent, Agent::Other(_)) {
+            "session of your agent, and uses whatever account or key it uses".to_owned()
+        } else if way_in.in_shell || way_in.kept || key.is_some() {
+            format!("{name} session, and all of them are billed to your API key")
         } else if way_in.signed_in == Some(true) {
-            format!("use {}", agent.plan())
+            format!("{name} session, and all of them use {}", agent.plan())
         } else {
-            "use the same account".to_owned()
+            format!("{name} session, and all of them use the same account")
         };
         answers.key = key;
 
-        let settings = &mut answers.settings;
         let shown = match settings.lamplighter {
             Lamplighter::Window => "window",
             Lamplighter::Background => "background",
@@ -358,7 +386,7 @@ impl Asking<'_> {
         let Some(teams) = self.answer(
             &format!(
                 "How many teams should work at once?\n\
-                 Each team is its own {name} session, and all of them {paid}."
+                 Each team is its own {each}."
             ),
             &settings.teams.to_string(),
             &format!("Please type a number from 1 to {MAX_TEAMS}."),
@@ -397,8 +425,7 @@ impl Asking<'_> {
 
     /// One hidden prompt, with no question in the open before it: a key would be pasted there.
     /// `Some(None)`: they skipped it.
-    fn key(&mut self, way_in: WayIn) -> Result<Option<Option<Key>>, String> {
-        let agent = Agent::default();
+    fn key(&mut self, agent: &Agent, way_in: WayIn) -> Result<Option<Option<Key>>, String> {
         let (name, plan) = (agent.name(), agent.plan());
         let mut enter = "no key";
         let question = if way_in.in_shell {
@@ -406,32 +433,91 @@ impl Asking<'_> {
                 "Your terminal already has an API key set, in {}. {name} uses that one\n\
                  first, so Rally's sessions are billed to it, even if you give another here.\n\
                  To stop that, unset it and type `rally` again.",
-                agent.key_variable()
+                agent.key_variable().unwrap_or_default()
             )
         } else if way_in.kept {
             enter = "keep it";
             format!(
                 "Rally already has an API key for {name}, and its sessions are billed to it.\n\
-                 To use another, paste it here. {KEPT_IN}"
+                 To use another, paste it here.\n{KEPT_IN}"
             )
         } else {
             match way_in.signed_in {
                 Some(true) => format!(
                     "You're signed in to {name}, so you don't need an API key.\n\
                      To use a key instead, paste it here. Rally's sessions would then be billed to that key,\n\
-                     not {plan}. {KEPT_IN}"
+                     not {plan}.\n{KEPT_IN}"
                 ),
                 Some(false) => format!(
                     "{name} isn't signed in. Paste an API key here, or press Enter to skip and sign in\n\
-                     later. Use is billed to that key. {KEPT_IN}"
+                     later. Use is billed to that key.\n{KEPT_IN}"
                 ),
                 None => format!(
                     "Rally couldn't tell whether {name} is signed in. If it is, you don't need an API key.\n\
-                     If not, paste one here. Use is billed to that key. {KEPT_IN}"
+                     If not, paste one here. Use is billed to that key.\n{KEPT_IN}"
                 ),
             }
         };
         self.say_question(&question)?;
+        self.hidden_key(enter)
+    }
+
+    /// For another agent: which variable it reads, asked in the open, and then the key, hidden.
+    fn others_key(
+        &mut self,
+        settings: &mut Settings,
+        way_in: WayIn,
+    ) -> Result<Option<Option<Key>>, String> {
+        self.say_question(
+            "Does your agent need an API key from Rally?\n\
+             If so, type the name of the variable it reads, not the key itself. Its documentation gives\n\
+             the name.",
+        )?;
+        let variable = loop {
+            let now = settings.agent_key_variable.clone();
+            let shown = now.as_deref().unwrap_or("no, it doesn't");
+            say(self.out, &format!("Enter = {shown} > "))?;
+            let mut line = String::new();
+            let got = self.input.read_line(&mut line).map_err(cant_read)?;
+            match line.trim() {
+                _ if got == 0 => return Ok(None),
+                "q" | "quit" => return Ok(None),
+                "" => break now,
+                "no" => break None,
+                // Capitals only, as these names are: a key would hardly pass.
+                name if name.starts_with(|c: char| c.is_ascii_uppercase() || c == '_')
+                    && name
+                        .chars()
+                        .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_') =>
+                {
+                    break Some(name.to_owned());
+                }
+                _ => say(
+                    self.out,
+                    "That isn't a variable's name, such as MY_AGENT_KEY. If it was your key, it has shown \
+                     on this screen.\n",
+                )?,
+            }
+        };
+        settings.agent_key_variable = variable;
+        let Some(variable) = &settings.agent_key_variable else {
+            say(self.out, "\n")?;
+            return Ok(Some(None));
+        };
+        say(
+            self.out,
+            &format!(
+                "\nPaste the key for {variable}.\n{KEPT_IN}\nCommands your agent runs can see this key too.\n"
+            ),
+        )?;
+        self.hidden_key(if way_in.kept {
+            "keep the one it has"
+        } else {
+            "no key"
+        })
+    }
+
+    fn hidden_key(&mut self, enter: &str) -> Result<Option<Option<Key>>, String> {
         loop {
             say(self.out, &format!("Enter = {enter} > "))?;
             let typed = hidden_line(self.input, self.out, self.hide)?;
@@ -572,9 +658,13 @@ mod tests {
 
     fn asked_with(current: Option<Settings>, way_in: WayIn, typed: &str) -> (Answers, String) {
         let mut out = Vec::new();
-        let got = ask(current, way_in, &mut typed.as_bytes(), &mut out, &|| {
-            Ok(Hidden(None))
-        });
+        let got = ask(
+            current.unwrap_or_default(),
+            &|_| way_in,
+            &mut typed.as_bytes(),
+            &mut out,
+            &|| Ok(Hidden(None)),
+        );
         (got.unwrap(), String::from_utf8(out).unwrap())
     }
 
@@ -683,6 +773,29 @@ mod tests {
         }
     }
 
+    #[test]
+    fn another_agent_says_which_variable_its_key_goes_in() {
+        let other = Settings {
+            agent: crate::settings::AgentChoice::Other,
+            agent_command: vec!["my-agent".to_owned()],
+            ..Settings::default()
+        };
+        let asked = |current: &Settings, typed: &str| {
+            asked_with(Some(current.clone()), WayIn::default(), typed)
+        };
+        let (got, out) = asked(&other, &format!("{MADE_UP}\nMY_KEY\n{MADE_UP}\n\n\n\n"));
+        assert!(got.finished && out.contains("it has shown on this screen"));
+        assert!(!out.contains(MADE_UP), "{out}");
+        assert_eq!(got.key.unwrap().reveal(), MADE_UP);
+        let chose = got.settings;
+        assert_eq!(chose.agent_key_variable.as_deref(), Some("MY_KEY"));
+        // Asked again, Enter keeps it and `no` ends it.
+        let (got, _) = asked(&chose, "\n\n\n\n\n");
+        assert!(got.finished && got.settings == chose);
+        let (got, _) = asked(&chose, "no\n\n\n\n");
+        assert!(got.finished && got.settings == other);
+    }
+
     /// Runs `check` where each tool is there or not, and the sign-in check prints `auth`.
     fn tools<T>(there: (bool, bool), auth: Option<&str>, check: impl Fn(RunTool) -> T) -> T {
         check(&|name, args| {
@@ -706,10 +819,11 @@ mod tests {
 
     #[test]
     fn a_missing_tool_says_what_to_do_and_a_sign_in_is_read() {
-        assert_eq!(tools((true, true), None, check_tools), Ok(()));
-        let why = tools((false, true), None, check_tools).unwrap_err();
+        let check = |run: RunTool| check_tools(&Agent::Claude, run);
+        assert_eq!(tools((true, true), None, check), Ok(()));
+        let why = tools((false, true), None, check).unwrap_err();
         assert!(why.contains("Install Claude Code from"), "{why}");
-        let why = tools((true, false), None, check_tools).unwrap_err();
+        let why = tools((true, false), None, check).unwrap_err();
         assert!(why.contains("needs git"), "{why}");
         for (printed, is) in [
             (Some(r#"{"loggedIn": true}"#), Some(true)),
@@ -719,7 +833,11 @@ mod tests {
             (Some("{}"), None),
             (None, None),
         ] {
-            assert_eq!(tools((true, true), printed, signed_in), is, "{printed:?}");
+            assert_eq!(
+                tools((true, true), printed, |run| signed_in(&Agent::Claude, run)),
+                is,
+                "{printed:?}"
+            );
         }
     }
 

@@ -71,7 +71,9 @@ impl Drop for Stop<'_> {
 
 /// `rally` as an agent runs it, with only what `wiring` gave.
 fn rally(set: &Set, who: &str, args: &[&str]) -> (bool, String) {
-    let wiring = set.wiring(who, false).unwrap();
+    let wiring = set
+        .wiring(&rally::agent::Agent::Claude, who, false)
+        .unwrap();
     let mut command = Command::new(env!("CARGO_BIN_EXE_rally"));
     for name in wiring.unset {
         command.env_remove(name);
@@ -270,11 +272,16 @@ fn an_agent_gets_this_marshal_and_only_the_permission_it_was_given() {
     let scratch = Scratch::new();
     let set = Stop(scratch.set("one"));
     assert!(
-        set.0.wiring("team-1", false).is_err(),
+        set.0
+            .wiring(&rally::agent::Agent::Claude, "team-1", false)
+            .is_err(),
         "nothing to wire before a start"
     );
     set.0.start().unwrap();
-    let wiring = set.0.wiring("team-1", false).unwrap();
+    let wiring = set
+        .0
+        .wiring(&rally::agent::Agent::Claude, "team-1", false)
+        .unwrap();
     let env: std::collections::HashMap<_, _> = wiring.env.into_iter().collect();
     assert!(
         !env.contains_key("RALLY_DB"),
@@ -283,7 +290,7 @@ fn an_agent_gets_this_marshal_and_only_the_permission_it_was_given() {
     assert_eq!(env["RALLY_NAME"], "team-1");
     let other: std::collections::HashMap<_, _> = set
         .0
-        .wiring("team-2", false)
+        .wiring(&rally::agent::Agent::Claude, "team-2", false)
         .unwrap()
         .env
         .into_iter()
@@ -311,7 +318,7 @@ fn an_agent_gets_this_marshal_and_only_the_permission_it_was_given() {
     );
     let allowed = read(
         set.0
-            .wiring("team-1", true)
+            .wiring(&rally::agent::Agent::Claude, "team-1", true)
             .unwrap()
             .files
             .settings
@@ -322,7 +329,12 @@ fn an_agent_gets_this_marshal_and_only_the_permission_it_was_given() {
         serde_json::json!({"deny": denied, "allow": rally::agent::claude_rules("team-1")})
     );
     for bad in ["", "../x", "Team 1", "a;b", "rally", "viewer", "you"] {
-        assert!(set.0.wiring(bad, false).is_err(), "{bad:?}");
+        assert!(
+            set.0
+                .wiring(&rally::agent::Agent::Claude, bad, false)
+                .is_err(),
+            "{bad:?}"
+        );
     }
 }
 
@@ -504,7 +516,10 @@ fn an_agents_key_is_found_in_its_own_file_only() {
         "{shown}"
     );
     set.0.start().unwrap();
-    let wiring = set.0.wiring("team-1", true).unwrap();
+    let wiring = set
+        .0
+        .wiring(&rally::agent::Agent::Claude, "team-1", true)
+        .unwrap();
     for (name, value) in &wiring.env {
         assert!(!value.contains(MADE_UP), "{name}");
     }
@@ -596,7 +611,10 @@ fn the_watchman_hears_what_a_team_records() {
     );
 
     // A session's own shim, as Claude Code starts it from the files `wiring` wrote.
-    let wiring = set.0.wiring("watchman", false).unwrap();
+    let wiring = set
+        .0
+        .wiring(&rally::agent::Agent::Claude, "watchman", false)
+        .unwrap();
     let mcp: serde_json::Value =
         serde_json::from_slice(&std::fs::read(wiring.files.mcp_config.unwrap()).unwrap()).unwrap();
     let server = &mcp["mcpServers"]["marshal"];

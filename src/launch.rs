@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
-use crate::agent::{self, Agent, Start};
+use crate::agent::{self, Start};
 use crate::home::{HOME_ENV, Home};
 use crate::settings::{Lamplighter, MAX_TEAMS, Settings};
 use crate::terminal::{self, Desktop};
@@ -31,6 +31,9 @@ const ROLES: [(&str, &str); 3] = [
     (LAMPLIGHTER, include_str!("../roles/lamplighter.md")),
     ("team", include_str!("../roles/team.md")),
 ];
+
+/// Added to the role of an agent that can't be sent messages.
+const NO_MESSAGES: &str = include_str!("../roles/no-messages.md");
 
 const FIRST_LINE: &str = "Start, as your role says.";
 const RESUMED_LINE: &str =
@@ -163,11 +166,14 @@ pub fn start(home: &Home) -> Result<(), String> {
 /// Starts the Lamplighter, and its window, once the Watchman's conversation has begun. `false`: it
 /// hasn't yet.
 fn light(home: &Home, settings: &Settings, project: &Path) -> Result<bool, String> {
+    let agent = settings.agent()?;
     let id = home
         .sessions()?
         .join(slug(project))
         .join(format!("{WATCHMAN}.id"));
-    if !std::fs::read_to_string(id).is_ok_and(|id| Agent::default().has_conversation(id.trim())) {
+    if agent.asks_to_trust()
+        && !std::fs::read_to_string(id).is_ok_and(|id| agent.has_conversation(id.trim()))
+    {
         return Ok(false);
     }
     let _lock = Lock::take(home)?;
@@ -393,7 +399,8 @@ fn ensure(home: &Home, tmux: &Tmux, project: &Path, who: &str) -> Result<bool, S
         }
         tmux.run(&["kill-session", "-t", &format!("={who}")])?;
     }
-    let agent = Agent::default();
+    let settings = Settings::load(home)?.unwrap_or_default();
+    let agent = settings.agent()?;
     let program = agent.find()?;
     let ours = home.sessions()?.join(slug(project));
     std::fs::create_dir_all(&ours)
@@ -403,7 +410,6 @@ fn ensure(home: &Home, tmux: &Tmux, project: &Path, who: &str) -> Result<bool, S
         None => project.to_owned(),
     };
     let role = ours.join(format!("{who}.md"));
-    let settings = Settings::load(home)?.unwrap_or_default();
     let check = home.worktrees()?.join(slug(project)).join(WATCHMAN);
     // Claude Code takes a worktree of a trusted project without a word, and asks about any other
     // folder. So it's named only once it is one: with no commit yet, from the next start on.
@@ -421,12 +427,16 @@ fn ensure(home: &Home, tmux: &Tmux, project: &Path, who: &str) -> Result<bool, S
         Some(id) => (true, id, RESUMED_LINE),
         None => (false, uuid::Uuid::new_v4().to_string(), FIRST_LINE),
     };
-    write(&id_file, &id)?;
+    // Kept for the day the person chooses that agent again.
+    if agent.hears() {
+        write(&id_file, &id)?;
+    }
     let watchman = address(home, WATCHMAN).unwrap_or_default();
-    write(
-        &role,
-        &role_text(who, project, settings.teams, &check, &watchman)?,
-    )?;
+    let mut text = role_text(who, project, settings.teams, &check, &watchman)?;
+    if !agent.hears() {
+        text += NO_MESSAGES;
+    }
+    write(&role, &text)?;
 
     let mut run = tmux.command();
     run.args([
@@ -551,8 +561,12 @@ fn role_text(
 }
 
 /// Where Marshal delivers to `who`: the id its session was started with. `None`: it
-/// has never been started in the project now being worked on.
+/// has never been started in the project now being worked on, or its agent can't be sent messages.
 pub fn address(home: &Home, who: &str) -> Option<String> {
+    let settings = Settings::load(home).ok()?.unwrap_or_default();
+    if !settings.agent().is_ok_and(|agent| agent.hears()) {
+        return None;
+    }
     let project = running(home).ok()??;
     let file = home
         .sessions()
