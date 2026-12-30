@@ -19,9 +19,9 @@ use std::time::{Duration, Instant};
 
 use marshal_entities::{
     BroadcastMessage, BroadcastMessageResult, DeleteSession, DeleteSessionResult,
-    GetAllRoomMembers, GetAllSessionNicknames, GetAllSessions, GetAllWakeWatchers, HostInfo,
-    RegisterSession, RoomId, RoomMember, SendMessage, SendMessageResult, Session, SessionId,
-    SessionNickname, WakeWatcher,
+    GetAllRoomMembers, GetAllSessionNicknames, GetAllSessions, GetAllWakeWatchers,
+    GetMessageReadsByIds, HostInfo, MessageRead, MessageReadId, RegisterSession, RoomId,
+    RoomMember, SendMessage, SendMessageResult, Session, SessionId, SessionNickname, WakeWatcher,
 };
 use myko::client::MykoClient;
 use myko::prelude::Gettable as _;
@@ -252,6 +252,36 @@ pub fn send_from(address: &str, command: &str, to: &str, body: &str) -> Sent {
         body,
         SEND_LIMIT,
     )
+}
+
+/// Whether session `to` hasn't read `message` yet, by the daemon at `address`.
+pub fn unread_at(address: &str, message: &str, to: &str, limit: Duration) -> Result<bool, String> {
+    let dial = Dial::prepare(address, limit)?;
+    marshal_entities::link();
+    let until = Instant::now() + limit;
+    let client = MykoClient::new_with_auto_reconnect(false);
+    let ids = vec![MessageReadId(Arc::from(MessageRead::make_id(message, to)))];
+    let reads = client.watch_query_state::<GetMessageReadsByIds>(GetMessageReadsByIds { ids });
+    dial.apply(&client);
+    let read = wait(until, || {
+        if let Some(error) = reads.error().get() {
+            return Some(Err(format!(
+                "the daemon at {address} refused a query: {error}"
+            )));
+        }
+        reads
+            .ready()
+            .get()
+            .then(|| Ok(!reads.items().get().is_empty()))
+    })
+    .unwrap_or_else(|| {
+        Err(dial.explain(format!(
+            "no answer from the daemon at {address} within {}s",
+            limit.as_secs()
+        )))
+    });
+    client.close();
+    read.map(|read| !read)
 }
 
 /// [`send`] to the daemon at `address`, as the session `id` started in `cwd`, within `limit`.

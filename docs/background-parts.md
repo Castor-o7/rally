@@ -10,6 +10,7 @@ is, and `rally restart <part>` starts one again.
 | `service` | The ledger's service |
 | `viewer` | The page that shows the ledger, with a pairing that can't write |
 | `digest` | Tells the Watchman what the teams record, within about a minute |
+| `checks` | While a rally is open, tells the Watchman every 10 minutes and the Lamplighter every 15 that a check is due, unless they haven't read the last one |
 | `backups` | Copies the ledger each day |
 
 Everything is in `~/.rally`, or the folder `RALLY_HOME` names, and only your account can open it. The database listens on

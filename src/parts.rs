@@ -29,11 +29,11 @@ use crate::settings::Settings;
 use crate::{backup, client, view};
 
 /// The names `rally restart` takes, in the order they start.
-pub const NAMES: [&str; 6] = [
-    "database", "messages", "service", "viewer", "digest", "backups",
+pub const NAMES: [&str; 7] = [
+    "database", "messages", "service", "viewer", "digest", "checks", "backups",
 ];
 /// Rally works without these for a while, so one that fails doesn't stop a start. [`health`] says so.
-const HELPERS: [&str; 2] = ["digest", "backups"];
+const HELPERS: [&str; 3] = ["digest", "checks", "backups"];
 
 /// How long a part may take to answer. The first start of the service makes its tables.
 const ANSWER: Duration = Duration::from_secs(60);
@@ -324,6 +324,7 @@ impl<'a> Set<'a> {
                 "service" => self.start_service(written)?,
                 "viewer" => self.start_viewer(written)?,
                 "digest" => self.start_digest(written)?,
+                "checks" => self.start_checks(written)?,
                 _ => self.start_backups(written)?,
             }
             started.push(name);
@@ -633,6 +634,7 @@ impl<'a> Set<'a> {
                     (None, None) => Ok("nothing to back up yet".into()),
                 }
             }
+            "checks" => crate::checks::health(&Home::at(&self.root), now_ms()),
             "digest" => {
                 let kept: Option<serde_json::Value> =
                     view::read_json(&self.pairings().join("digest.json"))?;
@@ -1293,7 +1295,22 @@ impl<'a> Set<'a> {
             .arg("--config")
             .arg(self.pairing())
             .args(["digest", "--every", "10s", "--quiet", "15s", "--max", "1m"])
-            .args(["--watchman", WATCHMAN])
+            .args(["--watchman", WATCHMAN]);
+        self.with_marshal(written, &mut command)?;
+        self.launch(written, "digest", &mut command)
+    }
+
+    /// Tells the Watchman and the Lamplighter when a check is due.
+    fn start_checks(&self, written: &mut Written) -> Result<(), String> {
+        let mut command = Command::new(&self.programs.rally);
+        clean(&mut command).arg("keep-checks");
+        self.with_marshal(written, &mut command)?;
+        self.launch(written, "checks", &mut command)
+    }
+
+    /// Our own Marshal, for a part that sends messages.
+    fn with_marshal(&self, written: &Written, command: &mut Command) -> Result<(), String> {
+        command
             .env(HOME_ENV, &self.root)
             .env("RALLY_STATE_DIR", &self.dir)
             .env(
@@ -1302,11 +1319,11 @@ impl<'a> Set<'a> {
             )
             .env("MARSHAL_TOKEN", NO_TOKEN)
             .env("XDG_CONFIG_HOME", self.dir.join("marshal/config"));
-        self.launch(written, "digest", &mut command)
+        Ok(())
     }
 }
 
-fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |since| since.as_millis() as i64)
@@ -1430,7 +1447,7 @@ fn pair(state: &StateDir, name: &str, what: Pairs, at: &str, file: &Path) -> Res
     write_whole(file, &pairing)
 }
 
-fn read_pairing(file: &Path) -> Result<Pairing, String> {
+pub(crate) fn read_pairing(file: &Path) -> Result<Pairing, String> {
     view::read_json(file)?.ok_or_else(|| format!("there's no pairing at {}", file.display()))
 }
 

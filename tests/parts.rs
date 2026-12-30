@@ -91,6 +91,22 @@ fn pids(root: &Path) -> serde_json::Value {
     serde_json::from_str::<serde_json::Value>(&text).unwrap()["processes"].clone()
 }
 
+/// Where each part listens, by name.
+fn ports(root: &Path) -> serde_json::Value {
+    let text = std::fs::read_to_string(root.join("parts/parts.json")).unwrap();
+    let written: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let at = |(name, port): (&String, &serde_json::Value)| {
+        (name.clone(), format!("127.0.0.1:{port}").into())
+    };
+    written["ports"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .map(at)
+        .collect::<serde_json::Map<_, _>>()
+        .into()
+}
+
 fn all_ok(set: &Set) -> bool {
     set.health().iter().all(|part| part.ok)
 }
@@ -177,7 +193,7 @@ fn one_start_does_it_all_and_the_data_stays() {
 }
 
 #[test]
-fn a_part_that_died_is_started_again_and_a_restart_keeps_the_rest() {
+fn a_part_that_died_is_startedagain_and_a_restart_keeps_the_rest() {
     let scratch = Scratch::new();
     let root = scratch.root("one");
     let set = Stop(scratch.set("one"));
@@ -215,7 +231,7 @@ fn a_part_that_died_is_started_again_and_a_restart_keeps_the_rest() {
         set.0
             .restart("postgres")
             .unwrap_err()
-            .contains("database, messages, service, viewer, digest, backups")
+            .contains("database, messages, service, viewer, digest, checks, backups")
     );
 }
 
@@ -427,8 +443,20 @@ impl Listening {
     }
 
     /// What came, once something did.
-    fn heard(mut self) -> String {
+    fn heard(self) -> String {
+        self.read(None)
+    }
+
+    /// What came, once something did. Then the session has read `message`, by its shim, and ends.
+    fn read(mut self, message: Option<&str>) -> String {
+        use std::io::Write;
         let out = self.wait.wait_with_output().unwrap();
+        if let Some(message) = message {
+            let ack = serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+                "name": "ack_messages", "arguments": {"message_ids": [message]}}});
+            writeln!(self.shim.stdin.as_mut().unwrap(), "{ack}").unwrap();
+            std::thread::sleep(std::time::Duration::from_secs(2));
+        }
         let _ = self.shim.kill();
         let _ = self.shim.wait();
         String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into_owned()
@@ -721,6 +749,63 @@ fn the_watchman_hears_what_a_team_records() {
         all.contains("Rally ledger, records 1–1"),
         "never heard. The hook said: {all}\nThe digest: {log}"
     );
+}
+
+/// RAL-294, with the real Marshal and the clock put forward: an idle Watchman hears that its check is due, and
+/// gets no second one until it has read the first.
+#[test]
+fn the_watchman_hears_when_its_check_is_due() {
+    if no_real_marshal() {
+        return;
+    }
+    let scratch = Scratch::new();
+    let root = scratch.root("one");
+    let home = Home::at(&root);
+    let set = Stop(scratch.set("one"));
+    set.0.start().unwrap();
+    let marshal = format!("ws://{}", ports(&root)["messages"].as_str().unwrap());
+    let look = |minutes: i64| {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        rally::checks::look(&home, &marshal, now + minutes * 60_000).unwrap()
+    };
+    // Its session takes a moment to join.
+    let sent_after = |minutes: i64, before: Option<&rally::checks::Last>| {
+        for _ in 0..30 {
+            let kept = look(minutes);
+            if kept.last.get("watchman") != before {
+                return kept.last["watchman"].clone();
+            }
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
+        panic!("nothing was sent: {:?}", look(minutes));
+    };
+    let id = "e2e00294-0000-4000-8000-000000000294";
+    let watchman = Listening::start(&scratch, &set.0, &root, "watchman", id);
+    assert!(look(60).last.is_empty(), "no rally is open");
+    let open = [
+        "open-rally",
+        "--name=one",
+        "--project=DEMO",
+        "--team=team-1",
+    ];
+    let (ok, why) = rally(&set.0, "watchman", &open);
+    assert!(ok, "{why}");
+    assert!(look(5).last.is_empty(), "it isn't due yet");
+    let first = sent_after(11, None);
+    assert_eq!(
+        look(60).last["watchman"],
+        first,
+        "the first is still unread"
+    );
+    let heard = watchman.read(first.message.as_deref());
+    assert_eq!(heard.matches("Your check is due").count(), 1, "{heard}");
+    let again = Listening::start(&scratch, &set.0, &root, "watchman", id);
+    let second = sent_after(60, Some(&first));
+    assert_ne!(second.message, first.message);
+    assert!(again.heard().contains("Your check is due"));
 }
 
 /// Sends one request to the viewer at `at`, and gives its status and all it answered.

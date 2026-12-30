@@ -207,6 +207,9 @@ enum Command {
     /// The background part that backs the ledger up each day (RAL-274). `rally` starts it.
     #[command(hide = true)]
     KeepBackups,
+    /// The background part that says when a check is due (RAL-294). `rally` starts it.
+    #[command(hide = true)]
+    KeepChecks,
     /// Begin a rally, as the Watchman: open it in the ledger, then a terminal for each team. Run
     /// again, it opens only what's missing.
     Begin {
@@ -1537,6 +1540,7 @@ fn launcher(command: Option<&Command>, with_db: bool) -> Option<Result<(), Strin
             Ok(())
         }),
         Some(Command::KeepBackups) => run(&parts::keep_backups),
+        Some(Command::KeepChecks) => run(&rally::checks::keep),
         Some(Command::Begin {
             name,
             projects,
@@ -5154,6 +5158,7 @@ fn run(cli: Cli, command: Command) -> Result<String, Box<dyn std::error::Error>>
         | Command::Stop { .. }
         | Command::Restart { .. }
         | Command::KeepBackups
+        | Command::KeepChecks
         | Command::Begin { .. } => return Err("handled before the ledger is read".into()),
         Command::Serve(args) => return rally::serve::run(location, args),
         Command::AddMachine {
