@@ -42,6 +42,12 @@ glib = { version = "0.22", optional = true }
 [dev-dependencies]
 tempfile = "3.27.0"
 
+[profile.dev]
+# File and line numbers in backtraces, without the rest. Full debug info made each test program about
+# 600 MB, and linking them together ran past a 6 GB memory cap. For a debugger, build with
+# CARGO_PROFILE_DEV_DEBUG=full.
+debug = "line-tables-only"
+
 [features]
 # `rally view --window` (RAL-208): the viewer in a window of its own, a system webview
 # (WebKitGTK on Linux, WKWebView on macOS). `--no-default-features` builds without it.
