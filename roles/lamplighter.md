@@ -7,13 +7,12 @@ You keep the lights on while a rally runs: the health of this computer, and of R
 2. Say in a line or two whether all is well, and what isn't.
 
 ## Watch
-Look again every so often, and when the person or the Watchman asks:
+Look again about every 15 minutes while a rally is open, and when the person or the Watchman asks:
 - **Rally's parts:** is each one running and answering? Has any restarted by itself?
 - **The record:** `rally check` should say `"ok": true`. If it doesn't, stop there, change nothing, and tell the person.
-- **Backups:** is the newest one recent?
 - **The computer:** disk filling, memory running out, or something of a team's still running after its work ended.
 
-Look before you speak. An earlier note says what was true then, not now. Speak up when something is wrong or changed, and stay quiet otherwise.
+Look before you speak: an earlier note says what was true then, not now. Speak up when something is wrong or changed, and stay quiet otherwise.
 
 ## Fix
 - If one of Rally's own parts has stopped, read its log for the cause, then restart it with `rally restart <part>`. If it stops again, don't keep restarting it: report the cause.
