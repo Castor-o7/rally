@@ -14,7 +14,7 @@ const CLAUDE: &str = r#"#!/bin/sh
 echo "$RALLY_AGENT|$PWD|$*|${CLAUDE_CODE_SESSION_ID:-}" >> "$STAND_IN_LOG"
 last=
 for word in "$@"; do
-  [ "$last" = --session-id ] && : > "$CLAUDE_CONFIG_DIR/projects/p/$word.jsonl"
+  [ "$last" = --session-id ] && [ ! -e "$CLAUDE_CONFIG_DIR/untrusted" ] && : > "$CLAUDE_CONFIG_DIR/projects/p/$word.jsonl"
   last=$word
 done
 exec sleep 300
@@ -207,7 +207,7 @@ fn rally_starts_reattaches_begins_and_stops() {
     let starts = trial.starts(2);
     assert_eq!(
         (starts[0][0].as_str(), starts[1][0].as_str()),
-        ("lamplighter", "watchman")
+        ("watchman", "lamplighter")
     );
     for start in &starts {
         assert!(is_in(&start[1], &trial.path("app")), "{start:?}");
@@ -272,6 +272,27 @@ fn rally_starts_reattaches_begins_and_stops() {
     trial.wait_for(&[]);
     let status = trial.rally(&["status"]);
     assert!(said(&status).contains("isn't running"), "{}", said(&status));
+}
+
+/// Claude Code asks about a new folder in the Watchman's session, where the person is; until they
+/// say yes, no hidden session waits on the same question.
+#[test]
+fn the_lamplighter_waits_until_the_folder_is_trusted() {
+    let trial = Trial::new();
+    std::fs::write(trial.path("cc/untrusted"), "").unwrap();
+    trial.type_rally("one", "app");
+    let watchman = trial.starts(1).remove(0);
+    std::thread::sleep(Duration::from_millis(1500));
+    trial.wait_for(&["watchman 1"]);
+    let words: Vec<&str> = watchman[2].split(' ').collect();
+    let id = words[words
+        .iter()
+        .position(|word| *word == "--session-id")
+        .unwrap()
+        + 1];
+    std::fs::remove_file(trial.path("cc/untrusted")).unwrap();
+    std::fs::write(trial.path(&format!("cc/projects/p/{id}.jsonl")), "").unwrap();
+    trial.wait_for(&["lamplighter 0", "watchman 1"]);
 }
 
 #[test]

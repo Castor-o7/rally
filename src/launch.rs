@@ -90,15 +90,16 @@ fn team_number(name: &str) -> Option<u8> {
 pub fn start(home: &Home) -> Result<(), String> {
     not_from_an_agent("`rally`")?;
     let here = project_here()?;
-    let (settings, project) = {
-        let _lock = Lock::take(home)?;
-        let settings = match Settings::load(home)? {
+    // Before the lock: the person may take their time over the questions.
+    let settings = match Settings::load(home)? {
+        Some(settings) => settings,
+        None => match setup::run(home, None)? {
             Some(settings) => settings,
-            None => match setup::run(home, None)? {
-                Some(settings) => settings,
-                None => return Ok(()),
-            },
-        };
+            None => return Ok(()),
+        },
+    };
+    let project = {
+        let _lock = Lock::take(home)?;
         let tmux = Tmux::new(home)?;
         let project = match tmux.sessions()?.is_empty() {
             true => here.clone(),
@@ -110,13 +111,8 @@ pub fn start(home: &Home) -> Result<(), String> {
             println!("The dashboard is at {viewer}");
         }
         save_running(home, &project)?;
-        for who in [LAMPLIGHTER, WATCHMAN] {
-            ensure(home, &tmux, &project, who)?;
-        }
-        if settings.lamplighter == Lamplighter::Window {
-            show(home, &tmux, &settings, &[LAMPLIGHTER.to_owned()])?;
-        }
-        (settings, project)
+        ensure(home, &tmux, &project, WATCHMAN)?;
+        project
     };
     if project != here {
         println!(
@@ -128,10 +124,58 @@ pub fn start(home: &Home) -> Result<(), String> {
         let _ = std::io::stdout().flush();
         let _ = std::io::stdin().read_line(&mut String::new());
     }
-    if settings.lamplighter == Lamplighter::Background {
-        println!("The Lamplighter is in the background: `rally attach lamplighter` shows it.");
+    let app = window_app(&settings)?;
+    if settings.lamplighter == Lamplighter::Background || app.is_none() {
+        println!("The Lamplighter runs out of sight: `rally attach lamplighter` shows it.");
+    }
+    if !light(home, &settings, &project)? {
+        // The first time in a folder, Claude Code asks whether to trust it. One yes, to the
+        // Watchman, covers every session after it; asked in a hidden one, no one would see it.
+        let (home, settings, project) = (home.clone(), settings.clone(), project.clone());
+        std::thread::spawn(move || {
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                match light(&home, &settings, &project) {
+                    Ok(false) => {}
+                    Ok(true) => break,
+                    Err(why) => {
+                        // The Watchman is on this screen, so it goes to a file.
+                        if let Ok(log) = home.log("launch") {
+                            let _ = std::fs::write(log, format!("the Lamplighter: {why}\n"));
+                        }
+                        break;
+                    }
+                }
+            }
+        });
     }
     attach(home, WATCHMAN)
+}
+
+/// Starts the Lamplighter, and its window, once the Watchman's conversation has begun. `false`: it
+/// hasn't yet.
+fn light(home: &Home, settings: &Settings, project: &Path) -> Result<bool, String> {
+    let id = home
+        .sessions()?
+        .join(slug(project))
+        .join(format!("{WATCHMAN}.id"));
+    if !std::fs::read_to_string(id).is_ok_and(|id| has_conversation(id.trim())) {
+        return Ok(false);
+    }
+    let _lock = Lock::take(home)?;
+    let tmux = Tmux::new(home)?;
+    if !tmux
+        .sessions()?
+        .iter()
+        .any(|session| session.name == WATCHMAN)
+    {
+        return Ok(true); // Stopped meanwhile.
+    }
+    ensure(home, &tmux, project, LAMPLIGHTER)?;
+    if settings.lamplighter == Lamplighter::Window {
+        show(home, &tmux, settings, &[LAMPLIGHTER.to_owned()])?;
+    }
+    Ok(true)
 }
 
 /// Shows one session in this terminal, until it's detached or ends.
@@ -206,6 +250,7 @@ pub fn begin(
         "teams": names,
         "started": started,
         "windows_opened": windows,
+        "to_see_one": "the person types `rally attach <team>` in a terminal",
     }))
 }
 
@@ -383,8 +428,13 @@ fn ensure(home: &Home, tmux: &Tmux, project: &Path, who: &str) -> Result<bool, S
     }
 }
 
-/// Opens a window for each of `names` that no screen shows. With no windows to open, says how to
-/// see them.
+fn window_app(settings: &Settings) -> Result<Option<&'static str>, String> {
+    let has = |program: &str| terminal::find(program).is_some();
+    terminal::choose(&settings.terminal, &Desktop::here(), has)
+}
+
+/// Opens a window for each of `names` that no screen shows, and gives those it opened: none when
+/// there's nowhere to open one.
 fn show(
     home: &Home,
     tmux: &Tmux,
@@ -396,16 +446,7 @@ fn show(
         .iter()
         .filter(|name| sessions.iter().any(|s| s.name == **name && !s.shown))
         .collect();
-    if hidden.is_empty() {
-        return Ok(Vec::new());
-    }
-    let has = |program: &str| terminal::find(program).is_some();
-    let app = terminal::choose(&settings.terminal, &Desktop::here(), has)?;
-    let Some(app) = app else {
-        eprintln!("No windows to open here. In another terminal, type:");
-        for name in hidden {
-            eprintln!("  rally attach {name}");
-        }
+    let Some(app) = window_app(settings)? else {
         return Ok(Vec::new());
     };
     let rally = std::env::current_exe().map_err(|why| why.to_string())?;
