@@ -233,10 +233,11 @@ later ones (RAL-247). Now:
 
 - **The waiters for a directory are served in order**: main's heads first, then pull requests, each
   first-come by when the head was found. Nothing starves.
-- **A push to a pull request drops its older head's queued jobs**, as does the pull request closing: each
-  such job's status is closed as `error`, "not run: superseded by <head>" (or "... is no longer open"),
-  never left pending, and so is an aggregate that needed it. A job already running finishes. A commit that
-  is still some head (main's, or another pull request's) is kept.
+- **A push to a pull request drops its older head's jobs**, as does the pull request closing. A queued job
+  never starts; a running one is stopped by its own scope, `ci-local-<repo>-<commit>-<job>-….scope`, with
+  20 s to end before it's killed (RAL-288). Each such job's status is closed as `error`, "not run:" or
+  "stopped: superseded by <head>" (or "... is no longer open"), never left pending, and so is an aggregate
+  that needed it. A commit that is still some head (main's, or another pull request's) is kept.
 - **Slots go in order too** (RAL-260): main's runs first, then pull requests, each first-come by when it
   began to wait for a slot, and a slot given back wakes the waiters at once. Before, a waiter looked every
   5 s, and the next job of the directory whose job had just ended took the freed slot in the same second:
@@ -392,5 +393,6 @@ made rally#229's `local/check` a false red.
 ## What it doesn't do
 
 - Run a fork's pull request, run Windows or macOS jobs, or run releases (all above).
-- Cancel a superseded run: when a pull request is pushed again, the older commit's jobs finish.
+- Reach a process that left the job's scope, such as a tmux server a test started: stopping a run stops
+  only what is in its scope.
 - Link a status to its log on the web: the description gives the log's path on Murph.
