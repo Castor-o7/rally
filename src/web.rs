@@ -113,6 +113,14 @@ pub struct Project {
     /// What `rally stalls` checks for this project, as the file's keeper declares it (RAL-164).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stalls: Option<StallsConfig>,
+    /// The folder in the repository where the team keeps its day notes, as `YYYY-MM-DD.md`, such
+    /// as `docs/notes` (RAL-280). Without it none are looked for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub day_notes: Option<String>,
+    /// The folder in the repository where the watchman keeps its writeups of the whole rally, in
+    /// the same form (RAL-280). One project at most has it; the first that does is read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watchman_notes: Option<String>,
 }
 
 /// A project's own stall checks (RAL-164): its heavy-run lock files, which may hold `*` or `?` in
@@ -138,6 +146,8 @@ pub const PROJECT_FIELDS: &[&str] = &[
     "gate",
     "sessions",
     "stalls",
+    "day_notes",
+    "watchman_notes",
 ];
 
 /// A projects list, tolerating fields this build doesn't know (RAL-164): each is left out, with a
@@ -995,6 +1005,21 @@ pub fn in_rally(rally: &Value, prefix: &str) -> bool {
             .is_some_and(|list| list.iter().any(|p| p == prefix))
 }
 
+/// The projects the ledger knows and the list doesn't (RAL-280): the open rally's, and any with a
+/// story recorded, in order. Without this a project nobody has listed would show nowhere.
+fn unlisted_prefixes(listed: &[Project], rally: &Value, ledger: &Value) -> Vec<String> {
+    let named = rally["prefixes"].as_array().into_iter().flatten();
+    let recorded = ledger["stories"].as_object().into_iter().flatten();
+    named
+        .filter_map(Value::as_str)
+        .chain(recorded.filter_map(|(id, _)| Some(id.rsplit_once('-')?.0)))
+        .filter(|prefix| !prefix.is_empty() && listed.iter().all(|p| p.prefix != *prefix))
+        .map(str::to_owned)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
 /// Where the viewer reads the ledger.
 pub type LedgerReader = Box<dyn Fn() -> Result<Value, String> + Send>;
 
@@ -1567,16 +1592,6 @@ fn story_files_from(answer: &str) -> Result<Vec<(String, String)>, String> {
         .collect())
 }
 
-/// Rally's own repository, which also holds the watchman's writeup of the whole muster, in
-/// [`WATCHMAN_FOLDER`], apart from Rally's own day summaries.
-pub const RALLY_REPO: &str = "Castor-o7/rally";
-
-/// Where each team keeps its day summaries, as `YYYY-MM-DD.md`.
-const SUMMARY_FOLDER: &str = "docs/muster";
-
-/// Where the watchman keeps its writeups of the whole muster, in Rally's repository.
-const WATCHMAN_FOLDER: &str = "docs/muster/watchman";
-
 /// Lists a folder at `commit` through GraphQL, which answers a missing folder with nothing rather than
 /// an error, so "no summaries yet" isn't mistaken for a failed read.
 const LIST_FOLDER: &str = "query($owner:String!,$name:String!,$expr:String!){repository(owner:$owner,name:$name)\
@@ -1604,7 +1619,7 @@ fn read_summary(repo: &str, commit: &str, folder: &str) -> Result<Value, String>
     ])?;
     let names: Vec<String> = names.lines().map(str::to_owned).collect();
     let Some(name) = latest_summary(&names) else {
-        return Ok(json!({"missing": true, "read_at_ms": now_ms()}));
+        return Ok(json!({"missing": true, "folder": folder, "read_at_ms": now_ms()}));
     };
     let file = format!("{folder}/{name}");
     let contents = format!("repos/{repo}/contents/{file}?ref={commit}");
@@ -1750,14 +1765,15 @@ fn read_merged(repo: &str) -> Result<Value, String> {
     Ok(json!({"prs": shape_merged(&value), "read_at_ms": now_ms()}))
 }
 
-/// The watchman's writeup, read with Rally's own entry in the project list, so the viewer makes no
-/// GitHub call that isn't for a listed project. It's never Rally's own day summary.
+/// The watchman's writeup, from the first listed project with `watchman_notes`, so the viewer makes
+/// no GitHub call that isn't for a listed project. It's never that project's own day notes. With
+/// no such project there's nothing to show, and `unset` says so (RAL-280).
 fn muster_summary(projects: &[Project], roadmaps: &[Value]) -> Value {
     let Some(index) = projects
         .iter()
-        .position(|project| project.repo == RALLY_REPO)
+        .position(|project| project.watchman_notes.is_some())
     else {
-        return json!({"reason": format!("{RALLY_REPO} isn't in the project list.")});
+        return json!({"unset": true, "reason": "no listed project has `watchman_notes`."});
     };
     roadmaps
         .get(index)
@@ -1801,10 +1817,12 @@ fn refresh_roadmaps(projects: &[Project], previous: &[Value]) -> Vec<Value> {
                     value["error"] = json!(error);
                     value
                 };
-                let summary = read_summary(&project.repo, &commit, SUMMARY_FOLDER)
-                    .unwrap_or_else(|error| kept("summary", error));
-                let watchman_summary = (project.repo == RALLY_REPO).then(|| {
-                    match read_summary(&project.repo, &commit, WATCHMAN_FOLDER) {
+                let summary = project.day_notes.as_ref().map(|folder| {
+                    read_summary(&project.repo, &commit, folder)
+                        .unwrap_or_else(|error| kept("summary", error))
+                });
+                let watchman_summary = project.watchman_notes.as_ref().map(|folder| {
+                    match read_summary(&project.repo, &commit, folder) {
                         Ok(summary) => with_written_at(summary, |file| {
                             written_at(&project.repo, &commit, file)
                         }),
@@ -1814,7 +1832,6 @@ fn refresh_roadmaps(projects: &[Project], previous: &[Value]) -> Vec<Value> {
                 let merged =
                     read_merged(&project.repo).unwrap_or_else(|error| kept("merged", error));
                 let mut row = json!({
-                    "summary": summary,
                     "merged": merged,
                     "commit": commit,
                     "read_at_ms": now_ms(),
@@ -1834,6 +1851,9 @@ fn refresh_roadmaps(projects: &[Project], previous: &[Value]) -> Vec<Value> {
                     row["blame"] = blame;
                 } else {
                     row["no_roadmap"] = json!(no_roadmap_at(project, &commit));
+                }
+                if let Some(summary) = summary {
+                    row["summary"] = summary;
                 }
                 if let Some(watchman_summary) = watchman_summary {
                     row["watchman_summary"] = watchman_summary;
@@ -2168,20 +2188,20 @@ fn apply_local_summaries(projects: &[Project], roadmaps: &mut [Value], local: &L
         if let Some(folder) = local.by_prefix.get(&project.prefix) {
             row["summary"] = read_local_summary(folder);
         }
-        if project.repo == RALLY_REPO
-            && let Some(folder) = &local.watchman
-        {
-            row["watchman_summary"] = with_written_at(read_local_summary(folder), |file| {
-                let modified = std::fs::metadata(file)
-                    .and_then(|meta| meta.modified())
-                    .map_err(|error| format!("its modified time can't be read: {error}"))?;
-                modified
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|since| since.as_millis() as i64)
-                    .map_err(|_| "its modified time is before 1970".to_owned())
-            });
-        }
     }
+}
+
+/// The watchman's writeup from a folder on this machine, whatever projects are listed (RAL-280).
+fn local_writeup(folder: &std::path::Path) -> Value {
+    with_written_at(read_local_summary(folder), |file| {
+        let modified = std::fs::metadata(file)
+            .and_then(|meta| meta.modified())
+            .map_err(|error| format!("its modified time can't be read: {error}"))?;
+        modified
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|since| since.as_millis() as i64)
+            .map_err(|_| "its modified time is before 1970".to_owned())
+    })
 }
 
 /// A backup directory the viewer reports on: the head it reached, how old it is, and whether that's
@@ -2460,7 +2480,10 @@ fn refresh_forever(app: &App, ledger: &LedgerReader) {
             let previous = app.snapshot.lock().expect("no panics").roadmaps.clone();
             let mut roadmaps = refresh_roadmaps(&projects, &previous);
             apply_local_summaries(&projects, &mut roadmaps, &app.local);
-            let summary = muster_summary(&projects, &roadmaps);
+            let summary = match &app.local.watchman {
+                Some(folder) => local_writeup(folder),
+                None => muster_summary(&projects, &roadmaps),
+            };
             let mut snapshot = app.snapshot.lock().expect("no panics");
             snapshot.roadmaps = roadmaps;
             snapshot.muster_summary = Some(summary);
@@ -2738,6 +2761,20 @@ async fn status(State(app): State<Arc<App>>, headers: axum::http::HeaderMap) -> 
             row["in_rally"] = json!(in_rally(&rally, &project.prefix));
             row
         })
+        .chain(
+            unlisted_prefixes(&app_projects, &rally, &ledger)
+                .into_iter()
+                .map(|prefix| {
+                    let mut row = json!({
+                        "name": prefix, "prefix": prefix, "listed": false,
+                        "no_roadmap": "it isn't in the projects list",
+                    });
+                    row["verified"] = verified_for(&prefix, &ledger);
+                    row["progress"] = progress(&prefix, &row, &ledger);
+                    row["in_rally"] = json!(in_rally(&rally, &prefix));
+                    row
+                }),
+        )
         .collect();
     let mut muster_summary = snapshot
         .muster_summary
@@ -3303,6 +3340,9 @@ fn origin_allowed(origin: Option<&HeaderValue>, host: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// A list as someone keeps it beside their pairing.
+    const OUR_PROJECTS: &str = include_str!("../tests/fixtures/projects.json");
+
     use super::*;
 
     /// RAL-251: the viewer reads a roadmap's story files from GitHub's answer for its folder; a
@@ -3360,6 +3400,8 @@ mod tests {
             gate: Some("g".into()),
             sessions: vec!["s".into()],
             stalls: Some(StallsConfig::default()),
+            day_notes: Some("d".into()),
+            watchman_notes: Some("w".into()),
         };
         let value = serde_json::to_value(&full).unwrap();
         let mut keys: Vec<&str> = value
@@ -3794,7 +3836,7 @@ mod tests {
 
     #[test]
     fn local_folders_replace_only_the_summaries_they_name() {
-        let projects: Vec<Project> = serde_json::from_str(DEFAULT_PROJECTS).unwrap();
+        let projects: Vec<Project> = serde_json::from_str(OUR_PROJECTS).unwrap();
         let team = tempfile::tempdir().unwrap();
         std::fs::write(team.path().join("2026-11-04.md"), "rally's day").unwrap();
         let watch = tempfile::tempdir().unwrap();
@@ -3806,21 +3848,19 @@ mod tests {
         assert!(roadmaps.iter().all(|row| *row == github));
         let local = LocalSummaries {
             by_prefix: [("RAL".to_owned(), team.path().to_owned())].into(),
-            watchman: Some(watch.path().to_owned()),
+            watchman: None,
         };
         apply_local_summaries(&projects, &mut roadmaps, &local);
         for (project, row) in projects.iter().zip(&roadmaps) {
             if project.prefix == "RAL" {
                 assert_eq!(row["summary"]["text"], "rally's day");
-                assert_eq!(row["watchman_summary"]["text"], "the muster's day");
             } else {
                 assert_eq!(*row, github, "{} is untouched", project.prefix);
             }
         }
-        assert_eq!(
-            muster_summary(&projects, &roadmaps)["text"],
-            "the muster's day"
-        );
+        let writeup = local_writeup(watch.path());
+        assert_eq!(writeup["text"], "the muster's day");
+        assert!(writeup["written_at_ms"].is_i64());
     }
 
     /// RAL-133: the projects file is read again only when it changes; a version that can't be
@@ -3830,7 +3870,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rally-projects-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("projects.json");
-        let one: Vec<Project> = serde_json::from_str(DEFAULT_PROJECTS).unwrap();
+        let one: Vec<Project> = serde_json::from_str(OUR_PROJECTS).unwrap();
         std::fs::write(&path, serde_json::to_string(&one[..1]).unwrap()).unwrap();
         let (first, seen) = reload_projects(&path, None);
         assert!(
@@ -4735,8 +4775,8 @@ mod tests {
         let projects: Vec<Project> = serde_json::from_value(json!([
             {"name": "Muster", "repo": "Castor-o7/muster", "path": "docs/roadmap.md",
              "prefix": "MUS", "tick_meaning": "x"},
-            {"name": "Rally", "repo": RALLY_REPO, "path": "docs/roadmap.md",
-             "prefix": "RAL", "tick_meaning": "x"},
+            {"name": "Rally", "repo": "Castor-o7/rally", "path": "docs/roadmap.md",
+             "prefix": "RAL", "tick_meaning": "x", "watchman_notes": "docs/muster/watchman"},
         ]))
         .unwrap();
         let rows = [
@@ -4806,8 +4846,20 @@ mod tests {
     }
 
     #[test]
-    fn the_default_projects_can_be_read() {
+    fn a_project_the_ledger_knows_is_shown_though_nobody_listed_it() {
+        let listed: Vec<Project> = serde_json::from_str(OUR_PROJECTS).unwrap();
+        let ledger = json!({"stories": {"NOTES-1": {}, "NOTES-2": {}, "RAL-1": {}}});
+        let rally = json!({"prefixes": ["RAL", "APP"]});
+        assert_eq!(
+            unlisted_prefixes(&listed, &rally, &ledger),
+            ["APP", "NOTES"]
+        );
+        assert!(unlisted_prefixes(&listed, &json!({}), &json!({"available": false})).is_empty());
+    }
+
+    #[test]
+    fn no_project_is_built_in() {
         let projects: Vec<Project> = serde_json::from_str(DEFAULT_PROJECTS).unwrap();
-        assert!(projects.iter().any(|project| project.prefix == "RAL"));
+        assert!(projects.is_empty());
     }
 }

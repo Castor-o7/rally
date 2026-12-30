@@ -6,7 +6,7 @@ skip or a shelve should be recorded, it says which command to run.
 
 Which roadmap (RAL-145): `--roadmap` if given; otherwise the `path` the projects list gives for `--prefix`, or,
 without `--prefix`, for the project whose `repo` is the checkout's `origin`; otherwise `docs/roadmap.md`. The
-projects list is `--projects`, else `projects.json` beside the pairing, else the built-in list, as for the
+projects list is `--projects`, else `projects.json` beside the pairing, else the built-in list, which is empty, as for the
 viewer. The answer's `roadmap_from` says which applied. `rally new-story` finds its roadmap the same way, by its
 prefix.
 

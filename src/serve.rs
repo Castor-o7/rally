@@ -89,8 +89,9 @@ pub struct Args {
     #[arg(long, env = "RALLY_GITHUB_TOKEN_FILE")]
     pub github_token_file: Option<PathBuf>,
     /// The GitHub owners, comma-separated, whose repositories the token may read open pull
-    /// requests' roadmaps in for `new-story` (RAL-68). Requests can't widen it.
-    #[arg(long, env = "RALLY_GITHUB_OWNERS", default_value = crate::evidence::DEFAULT_OWNERS)]
+    /// requests' roadmaps in for `new-story` (RAL-68). Requests can't widen it. Without it, none
+    /// are read.
+    #[arg(long, env = "RALLY_GITHUB_OWNERS", default_value = "")]
     pub github_owners: String,
     /// The credentials, comma-separated, that may open or close a rally (RAL-77), besides
     /// one a designated watchman is bound to. Unset, any paired credential may, and each

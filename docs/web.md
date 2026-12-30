@@ -171,7 +171,8 @@ runs past the window. Reaching the page from a phone is a separate matter, RAL-3
   shown. A tick means something different in each project, so each is labelled and they're never added
   into one number. The projects and their meanings come from `--projects` if given, otherwise from
   `projects.json` beside the pairing (`~/.config/rally/projects.json`) if it exists, and otherwise from the
-  built-in `web/projects.json` (RAL-74). The viewer's first line says which, as `projects`. A file that's
+  built-in `web/projects.json` (RAL-74), which is empty (RAL-280). A project that isn't listed but has a story in the
+  ledger, or is named by the open rally, is shown too, by its prefix, with its progress from the ledger. The viewer's first line says which, as `projects`. A file that's
   there but can't be read or isn't a list stops the viewer, rather than falling back. A file is watched while
   the viewer runs (RAL-133): at each 30-second refresh its modification time is looked at, and when it has
   changed the list is read again and its roadmaps read at once, so a project added to a rally shows without
@@ -387,12 +388,12 @@ Each project's name in the roadmap list opens its own page (`#/project/<prefix>`
 
 - the roadmap's stories, open and ticked, from the same boxes the overview counts;
 - the ledger's records for that prefix, or a "not deployed yet" line until the service is (RAL-27);
-- the team's day summary: the newest `docs/muster/YYYY-MM-DD.md` in that project's repository at the
+- the team's day summary: the newest `YYYY-MM-DD.md` in the folder its entry's `day_notes` names, in that project's repository at the
   roadmap's commit, with its file, commit and read time. Other names in that folder are ignored;
 - the last 20 merged pull requests, number, title and date only. Dated ticks aren't shown yet.
 
 The overview ends with the roadmap boxes across projects (ticks still mean different things in each)
-and the watchman's writeup: the newest `docs/muster/watchman/YYYY-MM-DD.md` in Rally's own repository,
+and the watchman's writeup: the newest `YYYY-MM-DD.md` in the folder named by the one entry with `watchman_notes`, in that repository,
 kept apart from Rally's own day summaries. Summaries and PR titles are written by
 agents, so they're shown as text with the untrusted-text notice, like everything else recorded. All of
 it is read through `gh` with the roadmaps, on their five-minute cadence and with their time and size limits.

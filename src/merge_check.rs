@@ -114,6 +114,56 @@ pub fn local(dir: &Path, repo: Option<&str>, commit: &str) -> Answer {
     }
 }
 
+/// The branch finished work goes to in a repository with no remote to say (RAL-280): the one its
+/// `init.defaultBranch` names, else `main`, else `master`, else the one checked out in the
+/// repository's own folder, whichever worktree `dir` is.
+fn own_default(dir: &Path) -> Option<String> {
+    let set = git_text(dir, &["config", "--get", "init.defaultBranch"]);
+    let known = set
+        .into_iter()
+        .chain(["main".to_owned(), "master".to_owned()])
+        .find(|branch| {
+            let name = format!("refs/heads/{branch}");
+            git_text(dir, &["rev-parse", "--verify", "-q", &name]).is_some()
+        });
+    known.or_else(|| {
+        let common = git_text(
+            dir,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        )?;
+        git_text(
+            Path::new(&common),
+            &["symbolic-ref", "-q", "--short", "HEAD"],
+        )
+    })
+}
+
+/// [`local`] for work named by a local commit (RAL-278), against [`own_default`], with no remote
+/// read.
+pub fn local_only(dir: &Path, commit: &str) -> Answer {
+    if git_text(dir, &["rev-parse", "--git-dir"]).is_none() {
+        return Err("this folder isn't a git checkout".to_owned());
+    }
+    let branch = own_default(dir).ok_or("this repository's default branch can't be told")?;
+    let head = format!("refs/heads/{branch}");
+    let how = "git merge-base, in this local repository";
+    match git(dir, &["merge-base", "--is-ancestor", commit, &head])
+        .output()
+        .map_err(|e| format!("git can't run: {e}"))?
+        .status
+        .code()
+    {
+        Some(0) => Ok(Reach::OnDefault { branch, how }),
+        Some(1) => Ok(Reach::NotOnDefault { branch, how }),
+        _ => Err(format!("this checkout doesn't have {commit}")),
+    }
+}
+
+/// Whether the repository at `dir` has `commit` (RAL-278).
+pub fn has_commit(dir: &Path, commit: &str) -> bool {
+    git_text(dir, &["cat-file", "-e", &format!("{commit}^{{commit}}")]).is_some()
+}
+
 /// The checkout at `dir`'s default branch, as `<remote>/<branch>` and `<branch>`, fetched, from
 /// the remote that is `repo` (or `rally head`'s remote, when `repo` is `None`).
 fn fetched_default(dir: &Path, repo: Option<&str>) -> Result<(String, String), String> {
@@ -134,7 +184,7 @@ fn remote_repo(dir: &Path, remote: &str) -> Option<String> {
 
 /// Which remote of the checkout at `dir` to read (RAL-250). With `repo`: the remote whose URL is
 /// that repository, `origin` first if several are; teams name it `origin` or `castor`. Without:
-/// `rally head`'s rule (the branch's upstream, else the one Castor-o7 remote, else `origin`).
+/// `rally head`'s rule (the branch's upstream, else the one remote of an owner in the projects list).
 fn remote_for(dir: &Path, repo: Option<&str>) -> Result<String, String> {
     let Some(repo) = repo else {
         let branch = git_text(dir, &["rev-parse", "--abbrev-ref", "HEAD"])
@@ -550,17 +600,16 @@ mod tests {
             remote_for(&work, Some("castor-o7/MARSHAL")).as_deref(),
             Ok("castor")
         );
-        assert_eq!(
-            remote_for(&work, None).as_deref(),
-            Ok("castor"),
-            "rally head's rule"
-        );
+        // With no evidence, `rally head`'s rule: two remotes, no upstream and no projects list to
+        // say which is ours, so it's refused rather than guessed (RAL-280).
+        let err = remote_for(&work, None).unwrap_err();
+        assert!(err.contains("there are 2 remotes"), "{err}");
         assert!(matches!(
             local(&work, Some("Castor-o7/marshal"), &pushed),
             Ok(Reach::OnDefault { .. })
         ));
         assert!(matches!(
-            local(&work, None, &story),
+            local(&work, Some("Castor-o7/marshal"), &story),
             Ok(Reach::NotOnDefault { .. })
         ));
         let diff = submit_diff(&work, "Castor-o7/marshal", &story).unwrap();
@@ -721,5 +770,55 @@ mod tests {
         assert!(matches!(on("ahead"), Ok(Reach::NotOnDefault { .. })));
         assert!(matches!(on("diverged"), Ok(Reach::NotOnDefault { .. })));
         assert!(on("").is_err());
+    }
+
+    /// RAL-280: a repository with no remote may call its default branch anything.
+    #[test]
+    fn a_local_default_branch_may_have_any_name() {
+        let run = |at: &Path, args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(at)
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        let top = tempfile::tempdir().unwrap();
+        let work = top.path().join("app");
+        std::fs::create_dir(&work).unwrap();
+        run(&work, &["init", "-q", "-b", "trunk"]);
+        run(&work, &["commit", "-q", "--allow-empty", "-m", "one"]);
+        let tree = top.path().join("team-1");
+        run(
+            &work,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "app-1",
+                tree.to_str().unwrap(),
+            ],
+        );
+        run(&tree, &["commit", "-q", "--allow-empty", "-m", "two"]);
+        let story = run(&tree, &["rev-parse", "HEAD"]);
+        let on = |dir: &Path| match local_only(dir, &story).unwrap() {
+            Reach::OnDefault { branch, .. } => (branch, true),
+            Reach::NotOnDefault { branch, .. } => (branch, false),
+            Reach::Unknown(why) => panic!("{why}"),
+        };
+        assert_eq!(on(&tree), ("trunk".to_owned(), false));
+        run(&work, &["merge", "-q", "--ff-only", "app-1"]);
+        assert_eq!(on(&tree), ("trunk".to_owned(), true));
+        // Its own setting wins over what's checked out.
+        run(&work, &["config", "init.defaultBranch", "app-1"]);
+        assert_eq!(on(&work).0, "app-1");
     }
 }

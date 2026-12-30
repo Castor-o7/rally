@@ -12,7 +12,7 @@ the ledger through the paired service. Each run is one pass, or `--every <time>`
 
 ## Each pass
 
-For each project in the projects list (`--projects`, or the defaults in `web/projects.json`) that names a
+For each project in the projects list (`--projects`, or `projects.json` beside the pairing) that names a
 `team`:
 
 1. **Its sessions** are the roster's sessions listed for it in `sessions`, by Marshal project name or session
