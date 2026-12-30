@@ -462,7 +462,7 @@ pub fn through_marshal(
         && crate::launch::cannot_hear(home, first)
     {
         return Sent::Failed(
-            // The page puts "Recorded, but it can't be sent: " in front.
+            // The page puts "Recorded: " in front.
             "this team's agent takes no messages, so it sees the answer when it next looks".into(),
         );
     }
@@ -496,7 +496,7 @@ pub fn through_marshal(
         };
         return match crate::marshal::send_from(address, "answers", &to, body) {
             Sent::Failed(why) => Sent::Failed(not_sent(
-                "Rally can't tell whether it arrived. The team also finds it by itself".into(),
+                "Rally can't tell whether it arrived, but the team also finds it by itself".into(),
                 &why,
             )),
             Sent::NotHere(why) => {

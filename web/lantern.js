@@ -110,9 +110,10 @@ function middle(data, story) {
   const watch = data.watchman;
   let watched = h("p", "dim", "Watchman");
   const doing = data.phase === "closed" ? "Tell the Watchman what's next"
+    : watch.not_started ? "Watchman is starting"
     : watch.running === false ? "Watchman isn't running"
       : watch.waiting ? watch.waiting + " to check" : "Nothing to check";
-  if (data.phase === "closed" || watch.running === false) watched = null;
+  if (data.phase === "closed" || watch.not_started || watch.running === false) watched = null;
   box.replaceChildren(h("p", "count", String(data.checked)), h("p", "dim", "of " + data.total + (data.incomplete ? " or more" : "") + " checked"),
     eye(watch), watched || "", h("p", "", doing));
 }
@@ -394,16 +395,21 @@ function drawLamplighter(data) {
   if (!parts || !lamp) return box.replaceChildren();
   const wrong = parts.ok === false || lamp.running === false;
   const flame = parts.ok === null && lamp.check === "unknown" ? "unknown"
-    : parts.ok && lamp.check === "fresh" && lamp.running !== false ? "lit" : "low";
+    : parts.ok && lamp.check === "fresh" && lamp.running !== false && !lamp.not_started ? "lit" : "low";
   const words = lamp.running === false ? "Lamplighter isn't running"
     : parts.ok === false ? parts.stopped.join(", ") + " stopped"
+      : lamp.not_started === "starting" ? "Lamplighter is starting"
+      : lamp.not_started ? "Lamplighter: not started yet"
       : parts.ok ? "Everything is running" : "Lamplighter";
-  const check = lamp.check === "unknown" ? timed(parts.ok === null ? "Not known" : "No check yet", null, "")
+  // Rally can't see whether that's the trust question, a sign-in or something else.
+  const check = lamp.not_started === "waiting" ? h("small", "", "The Watchman's window may be asking you something first")
+    : lamp.not_started ? null
+    : lamp.check === "unknown" ? timed(parts.ok === null ? "Not known" : "No check yet", null, "")
     : timed("Last check ", lamp.at_ms, lamp.check === "late" ? " ago, late" : " ago", lamp.check === "late" ? "wrong" : "");
   box.replaceChildren(
     s("svg", { viewBox: "0 0 18 26", role: "img", "aria-label": "Lamplighter" },
       s("path", { class: "flame " + flame, d: "M9 1C14 8 17 12 17 17a8 8 0 0 1-16 0C1 12 6 9 9 1Z" })),
-    h("div", "", h("span", wrong ? "wrong" : "", words), check));
+    h("div", "", h("span", wrong ? "wrong" : "", words), check || ""));
 }
 
 // Why words already written can't be sent now, or null.
@@ -491,7 +497,7 @@ function answerBox(ask, stop) {
 // What the person answered, and only what Rally knows of its delivery.
 function answered(answer) {
   const note = answer.delivery_note ? ": " + answer.delivery_note : "";
-  const went = answer.delivery === "sent" ? "Sent " : answer.delivery === "waiting" ? "Recorded, not sent yet" + note : "Recorded, but it can't be sent" + note;
+  const went = answer.delivery === "sent" ? "Sent " : answer.delivery === "waiting" ? "Recorded, not sent yet" + note : "Recorded" + (note || ", but it can't be sent");
   return [h("p", "mine", String(answer.text || "")),
     answer.delivery === "sent" ? timed(went, answer.at_ms, " ago") : h("small", "wrong", went)];
 }

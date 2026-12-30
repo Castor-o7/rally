@@ -61,7 +61,8 @@ pub fn lantern(
         "checked": checked,
         "goals": goals(shown, &stories, projects),
         "teams": teams,
-        "watchman": {"waiting": waiting, "running": running(WATCHMAN, local, &Value::Null)},
+        "watchman": {"waiting": waiting, "running": running(WATCHMAN, local, &Value::Null),
+                     "not_started": local["not_started"][WATCHMAN]},
         "lamplighter": lamplighter(local, open, now_ms),
         "parts": parts(local),
         "asks": asks,
@@ -258,8 +259,11 @@ fn teams(
 }
 
 /// Whether the session called `name` runs: from the launcher when it started the rally, or else from
-/// Marshal's roster. `null` when neither can say.
+/// Marshal's roster. `null` when neither can say, and for one that hasn't started yet (RAL-296).
 fn running(name: &str, local: &Value, roster: &Value) -> Value {
+    if !local["not_started"][name].is_null() {
+        return Value::Null;
+    }
     if let Some(agents) = local["agents"].as_array() {
         return json!(agents.iter().any(|agent| {
             agent["name"]
@@ -293,10 +297,12 @@ fn lamplighter(local: &Value, open: bool, now_ms: i64) -> Value {
         Some(at_ms) if now_ms - at_ms > LATE_AFTER_MS => "old",
         Some(_) => "fresh",
     };
-    json!({"running": running(LAMPLIGHTER, local, &Value::Null), "check": check, "at_ms": at_ms})
+    json!({"running": running(LAMPLIGHTER, local, &Value::Null), "check": check, "at_ms": at_ms,
+           "not_started": local["not_started"][LAMPLIGHTER]})
 }
 
-/// Rally's background parts by their own health now: `ok` is `null` when nobody can say.
+/// Rally's background parts by their own health now: `ok` is `null` when nobody can say, or when
+/// Rally is only starting and some aren't up yet.
 fn parts(local: &Value) -> Value {
     let parts = local["parts"].as_array().filter(|parts| !parts.is_empty());
     let Some(parts) = parts else {
@@ -307,6 +313,12 @@ fn parts(local: &Value) -> Value {
         .filter(|part| part["ok"] != json!(true))
         .map(|part| &part["name"])
         .collect();
+    let starting = [WATCHMAN, LAMPLIGHTER]
+        .iter()
+        .any(|who| local["not_started"][*who] == json!("starting"));
+    if starting && !stopped.is_empty() {
+        return json!({"ok": null, "stopped": []});
+    }
     json!({"ok": stopped.is_empty(), "stopped": stopped})
 }
 
@@ -443,6 +455,23 @@ mod tests {
         assert_eq!(drawn(&ledger(), &local, 0)["parts"]["ok"], Value::Null);
         let gone = json!({"available": false, "reason": "no answer"});
         assert_eq!(drawn(&gone, &Value::Null, 0)["phase"], "unknown");
+    }
+
+    #[test]
+    fn what_is_only_starting_isn_t_shown_as_stopped() {
+        let local = |not_started: Value| json!({"agents": [], "parts": [{"name": "backups", "ok": false}], "not_started": not_started});
+        let starting = local(json!({"watchman": "starting", "lamplighter": "starting"}));
+        let got = drawn(&ledger(), &starting, 0);
+        for who in ["watchman", "lamplighter"] {
+            assert_eq!(got[who]["running"], Value::Null);
+            assert_eq!(got[who]["not_started"], "starting");
+        }
+        assert_eq!(got["parts"], json!({"ok": null, "stopped": []}));
+        // Waiting on the person can last, so a part that's down shows.
+        let got = drawn(&ledger(), &local(json!({"lamplighter": "waiting"})), 0);
+        assert_eq!(got["watchman"]["running"], false);
+        assert_eq!(got["lamplighter"]["running"], Value::Null);
+        assert_eq!(got["parts"]["stopped"], json!(["backups"]));
     }
 
     #[test]

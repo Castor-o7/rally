@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
 use crate::agent::{self, Agent, Start};
+use crate::digest_loop::now_ms;
 use crate::home::{HOME_ENV, Home};
 use crate::settings::{Lamplighter, MAX_TEAMS, Settings};
 use crate::terminal::{self, Desktop};
@@ -122,6 +123,10 @@ pub fn start(home: &Home) -> Result<(), String> {
             false => running(home)?.unwrap_or_else(|| here.clone()),
         };
         println!("Starting Rally in {} …", project.display());
+        if tmux.sessions()?.iter().all(|s| s.name != WATCHMAN) {
+            // Before the viewer, whose first look comes before any session is there.
+            write(&start_file(home)?, &now_ms().to_string())?;
+        }
         let found = parts::start(home)?;
         save_running(home, &project)?;
         ensure(home, &tmux, &project, WATCHMAN)?;
@@ -197,6 +202,39 @@ fn light(home: &Home, settings: &Settings, project: &Path) -> Result<bool, Strin
         show(home, &tmux, settings, &[LAMPLIGHTER.to_owned()])?;
     }
     Ok(true)
+}
+
+/// How long after a start a session that isn't there yet is only starting.
+const STARTING_MS: i64 = 30_000;
+
+/// When the Watchman's start last began, in milliseconds since the Unix epoch. `rally stop` removes it.
+fn start_file(home: &Home) -> Result<PathBuf, String> {
+    Ok(home.sessions()?.join("started-at"))
+}
+
+/// Why `who`, which has no session, isn't one that stopped (RAL-296): `starting`, or `waiting` when
+/// the Lamplighter is held back until the Watchman's conversation begins. `None`: it did stop, or it
+/// never came.
+fn not_yet(home: &Home, who: &str, sessions: &[Session], now_ms: i64) -> Option<&'static str> {
+    let text = std::fs::read_to_string(start_file(home).ok()?).ok()?;
+    let start: i64 = text.trim().parse().ok()?;
+    if started_as(home, who).at_ms >= start {
+        return None;
+    }
+    if now_ms - start < STARTING_MS {
+        return Some("starting");
+    }
+    let watchman = sessions.iter().any(|s| s.name == WATCHMAN && !s.dead);
+    let agent = Settings::load(home)
+        .ok()?
+        .unwrap_or_default()
+        .agent()
+        .ok()?;
+    let held = who == LAMPLIGHTER
+        && watchman
+        && agent.asks_to_trust()
+        && !address(home, WATCHMAN).is_some_and(|id| agent.has_conversation(&id));
+    held.then_some("waiting")
 }
 
 /// Shows one session in this terminal, until it's detached or ends.
@@ -295,8 +333,17 @@ pub fn status(home: &Home) -> Result<Value, String> {
         .into_iter()
         .map(|part| json!({"name": part.name, "ok": part.ok, "detail": part.detail}))
         .collect();
+    let mut not_started = serde_json::Map::new();
+    for who in [WATCHMAN, LAMPLIGHTER] {
+        if sessions.iter().all(|s| s.name != who)
+            && let Some(why) = not_yet(home, who, &sessions, now_ms())
+        {
+            not_started.insert(who.to_owned(), json!(why));
+        }
+    }
     Ok(json!({
         "running": !sessions.is_empty(),
+        "not_started": not_started,
         "project": if sessions.is_empty() { None } else { running(home)? },
         "agents": agents,
         "parts": parts,
@@ -323,10 +370,7 @@ pub fn status_words(status: &Value) -> String {
         };
         let how = match agent["last_active_ms"].as_i64() {
             Some(at) if agent["ok"] == json!(true) => {
-                format!(
-                    "{how}, last active {}",
-                    ago(crate::digest_loop::now_ms() - at)
-                )
+                format!("{how}, last active {}", ago(now_ms() - at))
             }
             _ => how.to_owned(),
         };
@@ -382,6 +426,7 @@ pub fn stop(home: &Home, only_teams: bool) -> Result<String, String> {
         }
     }
     if !only_teams {
+        let _ = std::fs::remove_file(start_file(home)?);
         parts::stop(home)?;
     }
     Ok(match (ended.is_empty(), only_teams) {
@@ -451,14 +496,6 @@ fn ensure(home: &Home, tmux: &Tmux, project: &Path, who: &str) -> Result<bool, S
         text += NO_MESSAGES;
     }
     write(&role, &text)?;
-    let started = Started {
-        hears: agent.hears(),
-        to_paste: agent.to_paste(&role),
-    };
-    write(
-        &ours.join(format!("{who}.json")),
-        &serde_json::to_string(&started).map_err(|why| why.to_string())?,
-    )?;
 
     let mut run = tmux.command();
     run.args([
@@ -508,6 +545,15 @@ fn ensure(home: &Home, tmux: &Tmux, project: &Path, who: &str) -> Result<bool, S
         .output()
         .map_err(|why| format!("couldn't run tmux: {why}"))?;
     if out.status.success() {
+        let started = Started {
+            hears: agent.hears(),
+            to_paste: agent.to_paste(&role),
+            at_ms: now_ms(),
+        };
+        write(
+            &ours.join(format!("{who}.json")),
+            &serde_json::to_string(&started).map_err(|why| why.to_string())?,
+        )?;
         Ok(true)
     } else {
         Err(format!(
@@ -631,6 +677,9 @@ struct Started {
     hears: bool,
     /// The first message, when the person has to give it by hand.
     to_paste: Option<String>,
+    /// When, in milliseconds since the Unix epoch.
+    #[serde(default)]
+    at_ms: i64,
 }
 
 fn started_as(home: &Home, who: &str) -> Started {
@@ -645,6 +694,7 @@ fn started_as(home: &Home, who: &str) -> Started {
     read().unwrap_or(Started {
         hears: true,
         to_paste: None,
+        at_ms: 0,
     })
 }
 
@@ -1000,6 +1050,39 @@ mod tests {
         save_running(&home, one).unwrap();
         assert_eq!(found(until - 1).as_deref(), Some("id-one"), "back to it");
         assert_eq!(found(until), None);
+    }
+
+    #[test]
+    fn a_session_that_hasn_t_come_yet_isn_t_one_that_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().join("home"));
+        let project = Path::new("/work/one");
+        let ours = home.sessions().unwrap().join(slug(project));
+        std::fs::create_dir_all(&ours).unwrap();
+        save_running(&home, project).unwrap();
+        let watchman = [session("watchman 0 1 0").unwrap()];
+        let lamp = |sessions: &[Session], at| not_yet(&home, LAMPLIGHTER, sessions, at);
+        assert_eq!(lamp(&watchman, 1_000), None, "no start is known");
+
+        std::fs::write(start_file(&home).unwrap(), "1000").unwrap();
+        assert_eq!(not_yet(&home, WATCHMAN, &[], 1_001), Some("starting"));
+        assert_eq!(lamp(&[], 1_001), Some("starting"));
+        // Past that, the Watchman never came, and the Lamplighter waits only while there's a Watchman.
+        let later = 1_000 + STARTING_MS;
+        assert_eq!(not_yet(&home, WATCHMAN, &[], later), None);
+        assert_eq!(lamp(&[], later), None);
+        assert_eq!(lamp(&watchman, later), Some("waiting"));
+
+        // Started since, and not there now: it stopped. A start before this one says nothing.
+        let started = |at_ms: i64| {
+            let text = json!({"hears": true, "to_paste": null, "at_ms": at_ms}).to_string();
+            std::fs::write(ours.join("lamplighter.json"), text).unwrap();
+        };
+        started(999);
+        assert_eq!(lamp(&watchman, 1_001), Some("starting"));
+        started(1_000);
+        assert_eq!(lamp(&watchman, 1_001), None);
+        assert_eq!(lamp(&watchman, later), None);
     }
 
     /// An answer for one is recorded, and never tried again (RAL-290).
