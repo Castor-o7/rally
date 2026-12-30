@@ -412,26 +412,50 @@ function patternsOnly() {
   return holder;
 }
 
+function flameOf(kind) {
+  return s("svg", { viewBox: "0 0 18 26", role: "img", "aria-label": "Lamplighter" },
+    s("path", { class: "flame " + kind, d: "M9 1C14 8 17 12 17 17a8 8 0 0 1-16 0C1 12 6 9 9 1Z" }));
+}
+
+// Whether what's on the screen is too old to speak for now.
+function isStale() {
+  const read = status && status.lantern && status.lantern.read_at_ms;
+  return problem || !read || Date.now() - read > STALE_MS;
+}
+
+let staleDrawn = false; // Whether the Lamplighter was last drawn as not known.
 function drawLamplighter(data) {
+  staleDrawn = isStale();
   const box = byId("lamplighter");
   const parts = data.parts, lamp = data.lamplighter;
   if (!parts || !lamp) return box.replaceChildren();
-  const wrong = parts.ok === false || lamp.running === false;
+  // Nobody knows what runs now, so nothing is said to.
+  if (isStale()) {
+    return box.replaceChildren(flameOf("unknown"), h("div", "", h("span", "", "Not known now"),
+      problem ? h("small", "", "If Rally is stopped, type rally in a terminal") : ""));
+  }
+  const open = data.phase === "open";
+  const down = open ? data.teams.filter((team) => team.running === false) : [];
+  const waiting = open ? data.teams.filter((team) => team.not_started) : [];
+  const watch = data.watchman || {};
+  const wrong = parts.ok === false || lamp.running === false || watch.running === false || down.length > 0;
   const flame = parts.ok === null && lamp.check === "unknown" ? "unknown"
-    : parts.ok && lamp.check === "fresh" && lamp.running !== false && !lamp.not_started ? "lit" : "low";
+    : parts.ok && !wrong && lamp.check === "fresh" && lamp.running !== false && !lamp.not_started ? "lit" : "low";
   const words = lamp.running === false ? "Lamplighter isn't running"
     : parts.ok === false ? parts.stopped.join(", ") + " stopped"
+      : watch.running === false ? "Watchman isn't running"
+      : down.length ? (down.length === 1 ? down[0].name + " isn't running" : down.length + " teams aren't running")
+      : watch.not_started ? "Watchman is starting"
       : lamp.not_started === "starting" ? "Lamplighter is starting"
       : lamp.not_started ? "Lamplighter: not started yet"
+      : waiting.length ? "Teams not started yet"
       : parts.ok ? "Everything is running" : "Lamplighter";
   // Rally can't see whether that's the trust question, a sign-in or something else.
   const check = lamp.not_started === "waiting" ? h("small", "", "The Watchman's window may be asking you something first")
     : lamp.not_started ? null
     : lamp.check === "unknown" ? timed(parts.ok === null ? "Not known" : lamp.running === false ? "Type rally in a terminal" : "Lamplighter hasn't looked yet", null, "")
     : timed("Lamplighter looked ", lamp.at_ms, lamp.check === "late" ? " ago, late" : " ago", lamp.check === "late" ? "wrong" : "");
-  box.replaceChildren(
-    s("svg", { viewBox: "0 0 18 26", role: "img", "aria-label": "Lamplighter" },
-      s("path", { class: "flame " + flame, d: "M9 1C14 8 17 12 17 17a8 8 0 0 1-16 0C1 12 6 9 9 1Z" })),
+  box.replaceChildren(flameOf(flame),
     h("div", "", h("span", wrong ? "wrong" : "", words), check || ""));
 }
 
@@ -622,7 +646,8 @@ function tick() {
   document.querySelectorAll("[data-timed]").forEach((node) => node.timed());
   const data = status && status.lantern;
   const read = data && data.read_at_ms;
-  const stale = problem || !read || Date.now() - read > STALE_MS;
+  const stale = isStale();
+  if (data && stale !== staleDrawn) drawLamplighter(data);
   const live = byId("live");
   const words = problem ? "Can't reach Rally" + (read ? ", as it was " + lasted(read) + " ago" : "")
     : !read ? (status ? "Not live" : "Loading") : stale ? "Not live, as it was " + lasted(read) + " ago" : "Live";

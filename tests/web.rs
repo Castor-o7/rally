@@ -1951,6 +1951,183 @@ fn a_team_not_started_yet_isn_t_drawn_as_one_that_stopped() {
     }
 }
 
+/// A click on a story opens it, though its project isn't listed and has no roadmap (RAL-312). What
+/// agents wrote stays text.
+#[test]
+fn a_story_opens_on_a_page_of_its_own() {
+    let sha = "0123456789abcdef0123456789abcdef01234567";
+    let viewer = start_after("[]", None, 60, |db, dir| {
+        let write = |credential: &str, name: &str, args: &[&str]| {
+            let out = on(db, dir)
+                .args(["--credential", credential, "--as", name])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        let title = format!("Export {ATTACK}");
+        let evidence = format!("local:app@{sha}");
+        write("a1", "watchman", &["new-story", "APP", "--title", &title]);
+        write("a1", "team-1", &["claim", "APP-1", "--team", "team-1"]);
+        let submit = [
+            "submit",
+            "APP-1",
+            "--team",
+            "team-1",
+            "--evidence",
+            &evidence,
+        ];
+        let untested = ["--untested", "Phones", "--not-checkable"];
+        write("a1", "team-1", &[&submit[..], &untested].concat());
+        let note = format!("Empty when there are no notes {ATTACK}");
+        write("b2", "watchman", &["send-back", "APP-1", "--note", &note]);
+        write(
+            "a1",
+            "team-1",
+            &[
+                "block",
+                "--team",
+                "team-1",
+                "--story",
+                "APP-1",
+                "--on-team",
+                "operator",
+                "--note",
+                "Which format?",
+            ],
+        );
+    });
+    let (code, text) = get(&viewer, "/api/story?id=APP-1");
+    assert_eq!(code, 200, "{text}");
+    assert_eq!(get(&viewer, "/api/story?id=APP-2").0, 404);
+    for bad in ["", "?id=APP", "?id=../APP-1", "?id=APP-1&before=x"] {
+        assert_eq!(get(&viewer, &format!("/api/story{bad}")).0, 400, "{bad}");
+    }
+    assert_eq!(
+        bare(&viewer, "GET", "/api/story?id=APP-1", &viewer.address, "").0,
+        401
+    );
+
+    let Some(chrome) = browser() else { return };
+    let probe = r##"(async () => {
+        const wait = async (ready) => {
+            const until = Date.now() + 20000;
+            while (!ready() && Date.now() < until) await new Promise((r) => setTimeout(r, 50));
+        };
+        const page = document.getElementById("story-page");
+        await wait(() => page.querySelector(".story-history li"));
+        const texts = (chosen) => [...page.querySelectorAll(chosen)].map((node) => node.textContent);
+        const seen = {
+            title: texts("h2"), panels: texts("h3"), did: texts(".story-history b"),
+            words: page.textContent, note: document.getElementById("focus-note").hidden,
+            alone: document.getElementById("overview").hidden && document.getElementById("project-page").hidden,
+            markup: page.querySelectorAll("img, script").length,
+        };
+        location.hash = "#/story/APP-2";
+        await wait(() => page.querySelector(".warning"));
+        return { ...seen, missing: texts(".warning") };
+    })()"##;
+    let (ok, seen, stderr) = run_browser_env(
+        &viewer,
+        &chrome,
+        Some(probe),
+        None,
+        None,
+        &[("RALLY_BROWSER_PAGE", "/details#/story/APP-1")],
+    );
+    assert!(ok, "{seen}\n{stderr}");
+    let seen = &seen["probe"];
+    assert_eq!(seen["title"], json!([format!("Export {ATTACK}")]), "{seen}");
+    assert_eq!(
+        seen["panels"],
+        json!([
+            "What was sent back",
+            "What it waits on",
+            "The work",
+            "History"
+        ])
+    );
+    assert_eq!(
+        seen["did"],
+        json!(["Sent back", "Handed in", "Taken", "Planned"]),
+        "{seen}"
+    );
+    let words = seen["words"].as_str().unwrap();
+    for part in [
+        "Sent back to be fixed",
+        "Empty when there are no notes",
+        "Waiting for you: Which format?",
+        "Phones",
+        sha,
+    ] {
+        assert!(words.contains(part), "{part}: {words}");
+    }
+    assert_eq!(
+        (&seen["note"], &seen["alone"], &seen["markup"]),
+        (&json!(true), &json!(true), &json!(0))
+    );
+    let missing = seen["missing"].to_string();
+    assert!(missing.contains("APP-2 isn't in the ledger"), "{missing}");
+}
+
+/// "Everything is running" is said only when it is, and Rally can be reached (RAL-312).
+#[test]
+fn everything_is_running_is_said_only_when_it_is() {
+    let Some(chrome) = browser() else { return };
+    let viewer = start();
+    let probe = r##"(async () => {
+        const until = Date.now() + 20000;
+        while (!status?.lantern && Date.now() < until) await new Promise((r) => setTimeout(r, 50));
+        const team = (name, more) => ({ name, story: null, state: null, running: true, ...more });
+        const look = (teams, more) => {
+            status.lantern = { ...status.lantern, phase: "open", read_at_ms: Date.now(), parts: { ok: true, stopped: [] },
+                lamplighter: { running: true, check: "fresh", at_ms: Date.now() }, watchman: { waiting: 0, running: true }, teams, ...more };
+            draw(true);
+            return document.querySelector("#lamplighter span").textContent;
+        };
+        const down = { running: false };
+        const seen = [look([team("team-1")]), look([team("team-1"), team("team-2", down)]),
+            look([team("team-1", down), team("team-2", down)]),
+            look([team("team-1", { running: null, not_started: "waiting" })]),
+            look([team("team-1")], { watchman: { waiting: 0, running: false } }),
+            look([team("team-1", down)], { phase: "closed", closed_at_ms: 1 })];
+        problem = true;
+        tick();
+        seen.push(document.querySelector("#lamplighter div").textContent);
+        problem = false;
+        tick();
+        seen.push(document.querySelector("#lamplighter span").textContent);
+        return seen;
+    })()"##;
+    let (ok, seen, stderr) = run_browser_env(
+        &viewer,
+        &chrome,
+        Some(probe),
+        None,
+        None,
+        &[("RALLY_BROWSER_PAGE", "/")],
+    );
+    assert!(ok, "{seen}\n{stderr}");
+    assert_eq!(
+        seen["probe"],
+        json!([
+            "Everything is running",
+            "team-2 isn't running",
+            "2 teams aren't running",
+            "Teams not started yet",
+            "Watchman isn't running",
+            "Everything is running",
+            "Not known nowIf Rally is stopped, type rally in a terminal",
+            "Everything is running"
+        ]),
+        "{seen}"
+    );
+}
+
 /// RAL-90, in the browser: ages tick between polls, the live indicator shows, Verified is green
 /// and In review amber, a commit in evidence is shortened with the whole of it in its title, and
 /// IDs and ages don't wrap.

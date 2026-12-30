@@ -304,6 +304,44 @@ fn rally_starts_reattaches_begins_and_stops() {
     let status = said(&trial.rally(&["status"]));
     assert!(!status.contains("NOT OK"), "{status}");
 
+    // What status says to type for a dead team starts it again, and no other (RAL-312).
+    let tmux = |args: &[&str]| {
+        let out = Command::new("tmux")
+            .arg("-S")
+            .arg(trial.path("h/sessions/tmux.sock"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", said(&out));
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    let pid = tmux(&["list-panes", "-t", "=team-1:", "-F", "#{pane_pid}"]);
+    assert!(
+        Command::new("kill")
+            .args(["-9", &pid])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let until = Instant::now() + Duration::from_secs(20);
+    let line = loop {
+        let status = said(&trial.rally(&["status"]));
+        if let Some(line) = status.lines().find(|l| l.contains("stopped with an error")) {
+            break line.to_owned();
+        }
+        assert!(Instant::now() < until, "{status}");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(line.contains("team-1"), "{line}");
+    let typed = line.split('`').nth(1).unwrap();
+    assert_eq!(typed, "rally begin --teams-only --teams 2");
+    let words: Vec<&str> = typed.split(' ').skip(1).collect();
+    assert!(trial.rally(&words).status.success());
+    let status = said(&trial.rally(&["status"]));
+    assert!(!status.contains("stopped with an error"), "{status}");
+    assert!(!status.contains("team-3"), "{status}");
+    assert_eq!(trial.starts(5).pop().unwrap()[0], "team-1");
+
     // One closed by hand is the only one brought back, in its own conversation.
     let killed = Command::new("tmux")
         .arg("-S")
@@ -313,7 +351,7 @@ fn rally_starts_reattaches_begins_and_stops() {
     assert!(killed.unwrap().success());
     trial.type_rally("three", "app");
     trial.wait_for(&["lamplighter 0", "team-1 0", "team-2 0", "watchman 2"]);
-    let back = trial.starts(5).pop().unwrap();
+    let back = trial.starts(6).pop().unwrap();
     assert_eq!(back[0], "lamplighter");
     assert!(back[2].contains("--resume"), "{back:?}");
 

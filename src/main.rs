@@ -4433,6 +4433,39 @@ fn past_reader(location: Option<Location>, config: PathBuf) -> PastReader {
     Box::new(move |seq| read(seq).map_err(|error| error.to_string()))
 }
 
+/// Reads one story for the viewer, as `rally show <ID>` does (RAL-312).
+fn story_reader(location: Option<Location>, config: PathBuf) -> web::StoryReader {
+    let read =
+        move |id: &str, before: Option<u64>| -> Result<Option<Value>, Box<dyn std::error::Error>> {
+            let backend = Backend::choose(location.as_ref(), &config, false)?;
+            let page = Page {
+                before,
+                ..Page::default()
+            };
+            match &backend {
+                Backend::File(store) => store.with_ledger(None, |ledger| {
+                    ledger
+                        .story(id)
+                        .map(|_| views::stories(ledger, Some(id), &page))
+                        .transpose()
+                        .map_err(Into::into)
+                })?,
+                Backend::Service(pairing) => {
+                    let mut path = format!("/v1/stories/{}", encode(id));
+                    if let Some(seq) = before {
+                        path += &format!("?before={seq}");
+                    }
+                    let reply = client::request(pairing, "GET", &path, None, &[])?;
+                    match reply.status {
+                        404 => Ok(None),
+                        _ => Ok(Some(reply_value(&reply)?)),
+                    }
+                }
+            }
+        };
+    std::sync::Arc::new(move |id, before| read(id, before).map_err(|error| error.to_string()))
+}
+
 /// The past moment [`past_reader`] and `rally past` show.
 fn read_past(backend: &Backend, seq: u64) -> Result<Value, Box<dyn std::error::Error>> {
     if seq == 0 {
@@ -5088,6 +5121,7 @@ fn run_viewer(
         // On the host without --credential, the viewer reads only.
         (Some(_), None) => (None, false),
     };
+    let story = story_reader(location.clone(), config.clone());
     let past = past_reader(location, config);
     tokio::runtime::Runtime::new()?.block_on(web::serve(
         listener,
@@ -5099,6 +5133,7 @@ fn run_viewer(
             tick_as_viewer,
             answers,
             mark: Some(mark),
+            story,
         },
         past,
         backup,

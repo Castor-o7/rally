@@ -31,7 +31,7 @@ com.google.Chrome"` opens it in a browser other than the desktop's default.
 rally view --window                     # the same viewer, in a plain window instead of a browser
 rally view --window --at inbox/5846     # opened at an inbox item, marked and scrolled to
 rally view --window --at team/deft-pelican
-rally view --window --at story/YGG-43   # its project's page, at the story
+rally view --window --at story/YGG-43   # the story's own page
 ```
 
 It starts the viewer as `rally view` does, asks it for a one-time code, and opens a window holding the system's
@@ -115,7 +115,8 @@ The viewer opens on the open rally drawn as a ring, one piece for each story, gr
 project. A solid piece was checked by someone other than its team, normally the Watchman; a striped one is only what its team says, and an outline isn't
 started; each kind of stripe leans its own way, so nothing rests on colour alone. Each team stands beside the story
 it's on. Pointing at a piece, or moving along the ring with the arrow keys, shows its story in the middle; Enter opens
-it. Everything below in this document is the **Details** page, `/details`. Addresses such as `/#/story/RAL-1` go there.
+it: a page of its own with its title, state, team, evidence, what was sent back and its history, whether or not its
+project is listed or has a roadmap (RAL-312). Everything below in this document is the **Details** page, `/details`. Addresses such as `/#/story/RAL-1` go there.
 
 **Board**, `/board`, is the same page drawing every story by name (RAL-283), in columns from not started to checked. What
 has waited longest is first, and in Checked what was checked last; stories not started keep their own order. Long lists
