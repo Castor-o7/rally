@@ -204,7 +204,9 @@ fn a_rally_running_with_another_folder_is_never_left_behind() {
     std::fs::create_dir_all(data.join("parts")).unwrap();
     // A stand-in for a background part: a program of Rally's own that runs until it's stopped.
     let part = home.path().join(".local/share/rally/app/bin/sleep");
-    std::fs::copy("/bin/sleep", &part).unwrap();
+    // Copied by another program: a file this one wrote can't be run while a test beside it is starting something.
+    let copied = Command::new("cp").arg("/bin/sleep").arg(&part).status();
+    assert!(copied.unwrap().success());
     let mut running = Command::new(&part)
         .arg("600")
         .env("RALLY_HOME", &data)
