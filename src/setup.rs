@@ -1,6 +1,6 @@
 //! The first-run questions (RAL-275): where the Lamplighter runs, how many teams, and whether agents
-//! may run `rally` commands without asking. Enter takes each default. It writes the settings file and
-//! starts nothing.
+//! may run the everyday `rally` commands without asking. Enter takes each default. It writes the
+//! settings file and starts nothing.
 
 use std::io::{BufRead, Write};
 use std::process::{Command, Stdio};
@@ -171,9 +171,10 @@ fn ask(
     let Some(allow) = answer(
         input,
         out,
-        "Agents record their progress by running `rally` commands, and Claude Code asks you\n\
-         before each one. May they run any `rally` command without asking?\n\
-         Yes covers `rally` commands only. Claude Code still asks about everything else as usual.",
+        "Agents record their work with `rally` commands, and Claude Code asks you before each one.\n\
+         May they run the everyday ones without asking? Those read and record progress, open the\n\
+         teams' sessions, and restart a part of Rally that stopped. Everything else still asks,\n\
+         such as stopping Rally, changing its setup or answering for you.",
         shown,
         "Please type yes or no.",
         |typed| match typed {
