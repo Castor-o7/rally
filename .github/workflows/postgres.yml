@@ -19,7 +19,7 @@ jobs:
         include:
           # The oldest Ubuntu runner: what's built here needs glibc 2.35 or later.
           - { target: linux-x86_64, os: ubuntu-22.04 }
-          - { target: macos-arm64, os: macos-14 }
+          - { target: macos-arm64, os: macos-15 }
           - { target: macos-x86_64, os: macos-15-intel }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30

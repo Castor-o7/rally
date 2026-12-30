@@ -28,7 +28,7 @@ prefix=/opt/rally-postgres
 mac=; [ "$(uname)" = Darwin ] && mac=1
 flags=()
 [ -n "$mac" ] || flags+=("LDFLAGS_EX=-Wl,-rpath,'\$\$ORIGIN/../lib'")
-./configure --prefix="$prefix" --disable-rpath --without-icu --without-readline --without-zlib "${flags[@]}" >"$work/configure.log" 2>&1 \
+./configure --prefix="$prefix" --disable-rpath --without-icu --without-readline --without-zlib ${flags[@]+"${flags[@]}"} >"$work/configure.log" 2>&1 \
   || { tail -20 "$work/configure.log" >&2; exit 1; }
 jobs=$( (nproc 2>/dev/null || sysctl -n hw.ncpu))
 make -j"$jobs" -s >"$work/make.log" 2>&1 || { tail -40 "$work/make.log" >&2; exit 1; }
