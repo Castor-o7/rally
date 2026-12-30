@@ -123,6 +123,9 @@ pub fn start(home: &Home) -> Result<(), String> {
             false => running(home)?.unwrap_or_else(|| here.clone()),
         };
         println!("Starting Rally in {} …", project.display());
+        if tmux.sessions()?.is_empty() {
+            write(&begun_file(home)?, &now_ms().to_string())?;
+        }
         if tmux.sessions()?.iter().all(|s| s.name != WATCHMAN) {
             // Before the viewer, whose first look comes before any session is there.
             write(&start_file(home)?, &now_ms().to_string())?;
@@ -210,6 +213,23 @@ const STARTING_MS: i64 = 30_000;
 /// When the Watchman's start last began, in milliseconds since the Unix epoch. `rally stop` removes it.
 fn start_file(home: &Home) -> Result<PathBuf, String> {
     Ok(home.sessions()?.join("started-at"))
+}
+
+/// When Rally last started with no session running, in milliseconds since the Unix epoch. Unlike
+/// [`start_file`], the Watchman's coming back alone doesn't move it. `rally stop` removes it.
+fn begun_file(home: &Home) -> Result<PathBuf, String> {
+    Ok(home.sessions()?.join("begun-at"))
+}
+
+/// Whether the team `who`, which has no session, ran before Rally last started and not since, so
+/// that it waits for the Watchman to start it (RAL-311). One started since has stopped.
+fn waits_for_the_watchman(home: &Home, who: &str) -> bool {
+    let begun = || {
+        let text = std::fs::read_to_string(begun_file(home).ok()?).ok()?;
+        text.trim().parse::<i64>().ok()
+    };
+    let at_ms = started_as(home, who).at_ms;
+    at_ms > 0 && begun().is_some_and(|begun| at_ms < begun)
 }
 
 /// Why `who`, which has no session, isn't one that stopped (RAL-296): `starting`, or `waiting` when
@@ -341,6 +361,11 @@ pub fn status(home: &Home) -> Result<Value, String> {
             not_started.insert(who.to_owned(), json!(why));
         }
     }
+    for who in (1..=MAX_TEAMS).map(team) {
+        if sessions.iter().all(|s| s.name != who) && waits_for_the_watchman(home, &who) {
+            not_started.insert(who, json!("waiting"));
+        }
+    }
     Ok(json!({
         "running": !sessions.is_empty(),
         "not_started": not_started,
@@ -427,6 +452,7 @@ pub fn stop(home: &Home, only_teams: bool) -> Result<String, String> {
     }
     if !only_teams {
         let _ = std::fs::remove_file(start_file(home)?);
+        let _ = std::fs::remove_file(begun_file(home)?);
         parts::stop(home)?;
     }
     Ok(match (ended.is_empty(), only_teams) {
@@ -1083,6 +1109,30 @@ mod tests {
         started(1_000);
         assert_eq!(lamp(&watchman, 1_001), None);
         assert_eq!(lamp(&watchman, later), None);
+    }
+
+    #[test]
+    fn a_team_from_before_the_start_waits_and_one_started_since_has_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().join("home"));
+        let project = Path::new("/work/one");
+        let ours = home.sessions().unwrap().join(slug(project));
+        std::fs::create_dir_all(&ours).unwrap();
+        save_running(&home, project).unwrap();
+        let started = |at_ms: i64| {
+            let text = json!({"hears": true, "to_paste": null, "at_ms": at_ms}).to_string();
+            std::fs::write(ours.join("team-1.json"), text).unwrap();
+        };
+        let waits = |who| waits_for_the_watchman(&home, who);
+        started(999);
+        assert!(!waits("team-1"), "no start is known");
+        std::fs::write(begun_file(&home).unwrap(), "1000").unwrap();
+        assert!(waits("team-1"));
+        assert!(!waits("team-2"), "it never ran");
+        // The Watchman alone came back later, which says nothing about the teams.
+        started(1_500);
+        std::fs::write(start_file(&home).unwrap(), "2000").unwrap();
+        assert!(!waits("team-1"));
     }
 
     /// An answer for one is recorded, and never tried again (RAL-290).
