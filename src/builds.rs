@@ -119,6 +119,7 @@ pub const CLIENT_MODULES: &[&str] = &[
     "answers",
     "backup",
     "builds",
+    "checks",
     "client",
     "digest",
     "digest_loop",

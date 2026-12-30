@@ -29,6 +29,7 @@ pub mod answers;
 pub mod backup;
 pub mod brief;
 pub mod builds;
+pub mod checks;
 pub mod client;
 pub mod designation;
 pub mod digest;

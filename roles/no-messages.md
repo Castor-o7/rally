@@ -1,6 +1,6 @@
 
 ## No messages here
-Your agent program can't be sent messages in Rally, and nothing wakes you. This replaces whatever is said above about `send_message`, a recurring check and other sessions waking.
+Your agent program can't be sent messages in Rally, and nothing wakes you. This replaces whatever is said above about `send_message`, being told when a check is due, and other sessions waking.
 - Read the record instead, before you start something and after you finish it: `rally brief`, `rally waiting` and, for a team, `rally next`.
 - To tell a team something, put it in the note of `rally assign`.
 - To tell the Watchman something: `rally block --team <your own name> --note "<what>"`, with `--story <STORY>` if it's about one.

@@ -91,6 +91,22 @@ fn pids(root: &Path) -> serde_json::Value {
     serde_json::from_str::<serde_json::Value>(&text).unwrap()["processes"].clone()
 }
 
+/// Where each part listens, by name.
+fn ports(root: &Path) -> serde_json::Value {
+    let text = std::fs::read_to_string(root.join("parts/parts.json")).unwrap();
+    let written: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let at = |(name, port): (&String, &serde_json::Value)| {
+        (name.clone(), format!("127.0.0.1:{port}").into())
+    };
+    written["ports"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .map(at)
+        .collect::<serde_json::Map<_, _>>()
+        .into()
+}
+
 fn all_ok(set: &Set) -> bool {
     set.health().iter().all(|part| part.ok)
 }
@@ -658,27 +674,63 @@ fn the_watchman_hears_what_a_team_records() {
         .as_str()
         .unwrap()
         .to_owned();
-    let mut wait = Command::new("timeout");
-    wait.args(["90", "sh", "-c", &hook]);
-    for name in unset {
-        wait.env_remove(name);
-    }
-    let mut wait = wait
-        .envs(env)
-        .env("CLAUDE_CODE_SESSION_ID", id)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    let input = serde_json::json!({"session_id": id, "hook_event_name": "Stop", "cwd": project});
-    write!(wait.stdin.take().unwrap(), "{input}").unwrap();
+    let listen = || {
+        let mut wait = Command::new("timeout");
+        wait.args(["90", "sh", "-c", &hook]);
+        for name in &unset {
+            wait.env_remove(name);
+        }
+        let mut wait = wait
+            .envs(env.clone())
+            .env("CLAUDE_CODE_SESSION_ID", id)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let input =
+            serde_json::json!({"session_id": id, "hook_event_name": "Stop", "cwd": project});
+        write!(wait.stdin.take().unwrap(), "{input}").unwrap();
+        wait
+    };
+    let heard = |wait: std::process::Child| {
+        let out = wait.wait_with_output().unwrap();
+        String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into_owned()
+    };
+    let wait = listen();
     let (ok, why) = rally(&set.0, "team-1", &["ready", "DEMO-1"]);
     assert!(ok, "{why}");
-    let out = wait.wait_with_output().unwrap();
-    let all = String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into_owned();
+    let all = heard(wait);
+
+    // Its check (RAL-294), as the `checks` part sends it, with the clock put forward.
+    let home = Home::at(&root);
+    let marshal = format!("ws://{}", ports(&root)["messages"].as_str().unwrap());
+    let look = |minutes: i64| {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        rally::checks::look(&home, &marshal, now + minutes * 60_000).unwrap()
+    };
+    assert_eq!(look(60).last.len(), 0, "no rally is open");
+    let open = [
+        "open-rally",
+        "--name=one",
+        "--project=DEMO",
+        "--team=team-1",
+    ];
+    let (ok, why) = rally(&set.0, "watchman", &open);
+    assert!(ok, "{why}");
+    assert_eq!(look(5).last.len(), 0, "it isn't due yet");
+    let first = look(11);
+    assert!(first.last.contains_key("watchman"), "{first:?}");
+    assert_eq!(look(60).last, first.last, "the first is still unread");
+    let check = heard(listen());
+    let second = look(60);
     let _ = shim.kill();
     let _ = shim.wait();
+    assert_eq!(check.matches("Your check is due").count(), 1, "{check}");
+    assert_ne!(second.last, first.last, "it was read: {second:?}");
     let log = std::fs::read_to_string(root.join("logs/digest.log")).unwrap_or_default();
     assert!(
         all.contains("Rally ledger, records 1–1"),
