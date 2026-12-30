@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 /// Writes down who it is, where it runs, and its arguments, then waits as a session would.
 const CLAUDE: &str = r#"#!/bin/sh
 [ "$1" = auth ] && { echo '{"loggedIn": true}'; exit; }
-echo "$RALLY_AGENT|$PWD|$*|${CLAUDE_CODE_SESSION_ID:-}${RALLY_DB:-}" >> "$STAND_IN_LOG"
+echo "$RALLY_AGENT|$PWD|$*|${CLAUDE_CODE_SESSION_ID:-}${RALLY_DB:-}|${MY_AGENT_KEY:-}" >> "$STAND_IN_LOG"
 last=
 for word in "$@"; do
   [ "$last" = --session-id ] && [ ! -e "$CLAUDE_CONFIG_DIR/untrusted" ] && : > "$CLAUDE_CONFIG_DIR/projects/p/$word.jsonl"
@@ -378,7 +378,15 @@ fn another_agent_runs_every_role_from_its_own_command() {
     std::fs::rename(trial.path("bin/claude"), &program).unwrap();
     std::fs::write(
         trial.path("h/settings.json"),
-        r#"{"teams": 1, "terminal": "none", "agent": "other", "agent_command": ["my-agent", "--say", "{start}"]}"#,
+        r#"{"teams": 1, "terminal": "none", "agent": "other", "agent_command": ["my-agent", "--say", "{start}"], "agent_key_variable": "MY_AGENT_KEY"}"#,
+    )
+    .unwrap();
+    let key = "sk-made-up-0123456789";
+    std::fs::create_dir_all(trial.path("h/keys")).unwrap();
+    std::fs::write(trial.path("h/keys/other"), key).unwrap();
+    std::fs::set_permissions(
+        trial.path("h/keys/other"),
+        std::fs::Permissions::from_mode(0o600),
     )
     .unwrap();
     trial.type_rally("one", "app");
@@ -394,7 +402,22 @@ fn another_agent_runs_every_role_from_its_own_command() {
         assert!(role.ends_with(&format!("/{}.md", start[0])), "{start:?}");
         let role = std::fs::read_to_string(role).unwrap();
         assert!(role.contains("## No messages here"), "{role}");
-        assert_eq!(start[3], "", "{start:?}");
+        assert_eq!((start[3].as_str(), start[4].as_str()), ("", key));
+    }
+    // It has its key, and tmux, whose command lines others can read, doesn't.
+    for what in [
+        &["list-panes", "-a", "-F", "#{pane_start_command}"][..],
+        &["show-environment", "-t", "=team-1"],
+        &["show-environment", "-g"],
+    ] {
+        let out = Command::new("tmux")
+            .arg("-S")
+            .arg(trial.path("h/sessions/tmux.sock"))
+            .args(what)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", said(&out));
+        assert!(!said(&out).contains(key), "{what:?}");
     }
     // No address to write to, and a stop and start begins afresh with the same words.
     let status = said(&trial.rally(&["status", "--json"]));
@@ -405,7 +428,42 @@ fn another_agent_runs_every_role_from_its_own_command() {
     trial.type_rally("two", "app");
     trial.wait_for(&["lamplighter 0", "watchman 1"]);
     let starts = trial.starts(5);
-    assert_eq!(starts[0][2], starts[3][2]);
+    let told = |starts: &[Vec<String>]| {
+        let mut told: Vec<String> = starts.iter().map(|start| start[2].clone()).collect();
+        told.sort();
+        told
+    };
+    assert_eq!(told(&starts[..2]), told(&starts[3..]));
+    assert!(!said(&trial.rally(&["status"])).contains("paste"));
+
+    // Another choice reaches only the sessions started after it. With no place in the command for
+    // the first message, the person is told what to paste.
+    std::fs::write(
+        trial.path("h/settings.json"),
+        r#"{"teams": 1, "terminal": "none", "agent": "other", "agent_command": ["my-agent"]}"#,
+    )
+    .unwrap();
+    assert!(trial.rally(&["begin", "--teams-only"]).status.success());
+    trial.wait_for(&["lamplighter 0", "team-1 0", "watchman 1"]);
+    let status = said(&trial.rally(&["status"]));
+    let lines: Vec<&str> = status
+        .lines()
+        .filter(|l| l.contains("paste this"))
+        .collect();
+    assert!(
+        lines.len() == 1 && lines[0].ends_with("/team-1.md and do what it says."),
+        "{status}"
+    );
+    std::fs::write(
+        trial.path("h/settings.json"),
+        r#"{"teams": 1, "terminal": "none"}"#,
+    )
+    .unwrap();
+    let status = said(&trial.rally(&["status", "--json"]));
+    let status: serde_json::Value = serde_json::from_str(&status).unwrap();
+    for agent in status["agents"].as_array().unwrap() {
+        assert!(agent["address"].is_null(), "{status}");
+    }
 }
 
 /// Claude Code would ask about a folder that isn't a worktree of the project, and leave it out.

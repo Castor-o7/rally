@@ -338,6 +338,111 @@ fn an_agent_gets_this_marshal_and_only_the_permission_it_was_given() {
     }
 }
 
+/// An agent's session with the real Marshal, as `rally` and Claude Code start one, idle until a message comes.
+struct Listening {
+    shim: std::process::Child,
+    wait: std::process::Child,
+}
+
+impl Listening {
+    /// `who`, working in `<root>/../project` with the session `id`, which the launcher wrote down.
+    fn start(scratch: &Scratch, set: &Set, root: &Path, who: &str, id: &str) -> Self {
+        use std::io::Write;
+        // As `rally begin` leaves it.
+        let project = scratch.root("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let hash = <sha2::Sha256 as sha2::Digest>::digest(project.as_os_str().as_encoded_bytes());
+        let sessions = Home::at(root).sessions().unwrap();
+        let ours = sessions.join(format!("project-{}", hex::encode(&hash[..4])));
+        std::fs::create_dir_all(&ours).unwrap();
+        std::fs::write(
+            sessions.join("project.json"),
+            serde_json::json!({"project": project}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(ours.join(format!("{who}.id")), id).unwrap();
+        assert_eq!(
+            rally::launch::address(&Home::at(root), who).as_deref(),
+            Some(id)
+        );
+
+        // A session's own shim, as Claude Code starts it from the files `wiring` wrote.
+        let wiring = set
+            .wiring(&rally::agent::Agent::Claude, who, false)
+            .unwrap();
+        let mcp: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(wiring.files.mcp_config.unwrap()).unwrap())
+                .unwrap();
+        let server = &mcp["mcpServers"]["marshal"];
+        let mut command = Command::new(server["command"].as_str().unwrap());
+        let (env, unset) = (wiring.env, wiring.unset);
+        for name in &unset {
+            command.env_remove(name);
+        }
+        command.envs(env.clone());
+        for (name, value) in server["env"].as_object().unwrap() {
+            command.env(name, value.as_str().unwrap());
+        }
+        let mut shim = command
+            .env("CLAUDE_CODE_SESSION_ID", id)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let to = shim.stdin.as_mut().unwrap();
+        for line in [
+            serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+                "protocolVersion": "2025-06-18", "capabilities": {},
+                "clientInfo": {"name": "rally-e2e", "version": "0"}}}),
+            serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        ] {
+            writeln!(to, "{line}").unwrap();
+        }
+        // Claude Code hears through the `Stop` hook in the settings `wiring` wrote: it waits, and says what came.
+        let settings: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(wiring.files.settings.unwrap()).unwrap())
+                .unwrap();
+        let hook = settings["hooks"]["Stop"][0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let mut wait = Command::new("timeout");
+        wait.args(["90", "sh", "-c", &hook]);
+        for name in unset {
+            wait.env_remove(name);
+        }
+        let mut wait = wait
+            .envs(env)
+            .env("CLAUDE_CODE_SESSION_ID", id)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let input =
+            serde_json::json!({"session_id": id, "hook_event_name": "Stop", "cwd": project});
+        write!(wait.stdin.take().unwrap(), "{input}").unwrap();
+        Self { shim, wait }
+    }
+
+    /// What came, once something did.
+    fn heard(mut self) -> String {
+        let out = self.wait.wait_with_output().unwrap();
+        let _ = self.shim.kill();
+        let _ = self.shim.wait();
+        String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into_owned()
+    }
+}
+
+fn no_real_marshal() -> bool {
+    let missing = std::env::var_os("RALLY_TEST_MARSHAL_BIN").is_none();
+    if missing {
+        eprintln!("skipped: RALLY_TEST_MARSHAL_BIN isn't set");
+    }
+    missing
+}
+
 /// The files under `dir` that hold `text`.
 fn holding(dir: &Path, text: &str) -> Vec<PathBuf> {
     let mut found = Vec::new();
@@ -429,6 +534,8 @@ fn stopping_setup_says_so_and_keeps_the_answers_and_a_key_can_be_changed() {
     for (turns, args) in [
         (
             &[
+                "1 > ",
+                "\\n",
                 "no key > ",
                 "\\n",
                 "window > ",
@@ -438,8 +545,11 @@ fn stopping_setup_says_so_and_keeps_the_answers_and_a_key_can_be_changed() {
             ][..],
             &[][..],
         ),
-        (&["no key > ", "\\n", "background > ", "q\\n"], &[]),
-        (&["no key > ", "\\x03"], &[]),
+        (
+            &["1 > ", "\\n", "no key > ", "\\n", "background > ", "q\\n"],
+            &[],
+        ),
+        (&["1 > ", "\\n", "no key > ", "\\x03"], &[]),
     ] {
         let shown = typed(&scratch, &root, turns, args);
         assert!(
@@ -450,6 +560,8 @@ fn stopping_setup_says_so_and_keeps_the_answers_and_a_key_can_be_changed() {
     }
     // Finished, but with no way in for the agent, nothing starts.
     let all = [
+        "1 > ",
+        "\\n",
         "no key > ",
         "\\n",
         "background > ",
@@ -509,6 +621,8 @@ fn an_agents_key_is_found_in_its_own_file_only() {
     let set = Stop(scratch.set("one"));
     let key = format!("{MADE_UP}\\n");
     let turns = [
+        "1 > ",
+        "\\n",
         "no key > ",
         &key,
         "window > ",
@@ -590,100 +704,136 @@ fn an_agents_key_is_found_in_its_own_file_only() {
 /// Needs the real Marshal: the digest goes to the session the launcher wrote down for the Watchman.
 #[test]
 fn the_watchman_hears_what_a_team_records() {
-    if std::env::var_os("RALLY_TEST_MARSHAL_BIN").is_none() {
-        eprintln!("skipped: RALLY_TEST_MARSHAL_BIN isn't set");
+    if no_real_marshal() {
         return;
     }
-    use std::io::Write;
     let scratch = Scratch::new();
     let root = scratch.root("one");
     let set = Stop(scratch.set("one"));
     set.0.start().unwrap();
     let id = "e2e00274-0000-4000-8000-000000000274";
-    // As `rally begin` leaves it.
-    let project = scratch.root("project");
-    std::fs::create_dir_all(&project).unwrap();
-    let hash = <sha2::Sha256 as sha2::Digest>::digest(project.as_os_str().as_encoded_bytes());
-    let sessions = Home::at(&root).sessions().unwrap();
-    let ours = sessions.join(format!("project-{}", hex::encode(&hash[..4])));
-    std::fs::create_dir_all(&ours).unwrap();
-    std::fs::write(
-        sessions.join("project.json"),
-        serde_json::json!({"project": project}).to_string(),
-    )
-    .unwrap();
-    std::fs::write(ours.join("watchman.id"), id).unwrap();
-    assert_eq!(
-        rally::launch::address(&Home::at(&root), "watchman").as_deref(),
-        Some(id)
-    );
-
-    // A session's own shim, as Claude Code starts it from the files `wiring` wrote.
-    let wiring = set
-        .0
-        .wiring(&rally::agent::Agent::Claude, "watchman", false)
-        .unwrap();
-    let mcp: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(wiring.files.mcp_config.unwrap()).unwrap()).unwrap();
-    let server = &mcp["mcpServers"]["marshal"];
-    let mut command = Command::new(server["command"].as_str().unwrap());
-    let (env, unset) = (wiring.env, wiring.unset);
-    for name in &unset {
-        command.env_remove(name);
-    }
-    command.envs(env.clone());
-    for (name, value) in server["env"].as_object().unwrap() {
-        command.env(name, value.as_str().unwrap());
-    }
-    let mut shim = command
-        .env("CLAUDE_CODE_SESSION_ID", id)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .unwrap();
-    let mut to = shim.stdin.take().unwrap();
-    for line in [
-        serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
-            "protocolVersion": "2025-06-18", "capabilities": {},
-            "clientInfo": {"name": "rally-e2e", "version": "0"}}}),
-        serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
-    ] {
-        writeln!(to, "{line}").unwrap();
-    }
-    // Claude Code hears through the `Stop` hook in the settings `wiring` wrote: it waits, and says what came.
-    let settings: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(wiring.files.settings.unwrap()).unwrap()).unwrap();
-    let hook = settings["hooks"]["Stop"][0]["hooks"][0]["command"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let mut wait = Command::new("timeout");
-    wait.args(["90", "sh", "-c", &hook]);
-    for name in unset {
-        wait.env_remove(name);
-    }
-    let mut wait = wait
-        .envs(env)
-        .env("CLAUDE_CODE_SESSION_ID", id)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    let input = serde_json::json!({"session_id": id, "hook_event_name": "Stop", "cwd": project});
-    write!(wait.stdin.take().unwrap(), "{input}").unwrap();
+    let watchman = Listening::start(&scratch, &set.0, &root, "watchman", id);
     let (ok, why) = rally(&set.0, "team-1", &["ready", "DEMO-1"]);
     assert!(ok, "{why}");
-    let out = wait.wait_with_output().unwrap();
-    let all = String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into_owned();
-    let _ = shim.kill();
-    let _ = shim.wait();
+    let all = watchman.heard();
     let log = std::fs::read_to_string(root.join("logs/digest.log")).unwrap_or_default();
     assert!(
         all.contains("Rally ledger, records 1–1"),
         "never heard. The hook said: {all}\nThe digest: {log}"
     );
+}
+
+/// Sends one request to the viewer at `at`, and gives its status and all it answered.
+fn ask_viewer(at: &str, method: &str, path: &str, headers: &str, body: &str) -> (u16, String) {
+    use std::io::{Read, Write};
+    let mut stream = std::net::TcpStream::connect(at).unwrap();
+    write!(
+        stream,
+        "{method} {path} HTTP/1.1\r\nHost: {at}\r\nOrigin: http://{at}\r\nConnection: close\r\n\
+         Content-Length: {}\r\n{headers}\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    let mut text = String::new();
+    stream.read_to_string(&mut text).unwrap();
+    let status = text.split_whitespace().nth(1).unwrap().parse().unwrap();
+    (status, text)
+}
+
+/// RAL-289, with the real Marshal: a question from a team `rally` started is answered on its dashboard, and the
+/// answer reaches that team's idle session within seconds.
+#[test]
+fn a_team_hears_the_answer_given_on_the_dashboard() {
+    if no_real_marshal() {
+        return;
+    }
+    let scratch = Scratch::new();
+    let root = scratch.root("one");
+    let set = Stop(scratch.set("one"));
+    set.0.start().unwrap();
+    let id = "e2e00289-0000-4000-8000-000000000289";
+    let team = Listening::start(&scratch, &set.0, &root, "team-1", id);
+    let ask = [
+        "block",
+        "--team",
+        "team-1",
+        "--on-team",
+        "operator",
+        "--note",
+        "which colour?",
+    ];
+    let (ok, why) = rally(&set.0, "team-1", &ask);
+    assert!(ok, "{why}");
+
+    // Signed in as a browser is.
+    let run: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(root.join("parts/pairing/view-run.json")).unwrap())
+            .unwrap();
+    let at = run["settings"]["bind"].as_str().unwrap();
+    let login = Command::new(env!("CARGO_BIN_EXE_rally"))
+        .arg("--config")
+        .arg(root.join("parts/pairing/viewer.json"))
+        .args(["web", "--bind", at, "--login"])
+        .output()
+        .unwrap();
+    let said: serde_json::Value = serde_json::from_slice(&login.stdout)
+        .unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&login.stderr)));
+    let code = said["open"]
+        .as_str()
+        .unwrap()
+        .split_once("code=")
+        .unwrap()
+        .1;
+    let (status, text) = ask_viewer(
+        at,
+        "POST",
+        "/",
+        "Content-Type: application/x-www-form-urlencoded\r\n",
+        &format!("code={code}"),
+    );
+    assert_eq!(status, 303, "{text}");
+    let cookie = text.split_once("rally_view=").unwrap().1;
+    let cookie = format!(
+        "Cookie: rally_view={}\r\n",
+        cookie.split(';').next().unwrap()
+    );
+    let mut status = serde_json::Value::Null;
+    for _ in 0..100 {
+        let (_, text) = ask_viewer(at, "GET", "/api/status", &cookie, "");
+        let body = text.split_once("\r\n\r\n").unwrap().1;
+        let body = &body[body.find('{').unwrap()..=body.rfind('}').unwrap()];
+        status = serde_json::from_str(body).unwrap_or_default();
+        if status["ledger"]["inbox"]["open"] == 1 && status["answers"]["available"] == true {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let token = status["tick"]["token"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{status}"));
+    let item = &status["ledger"]["inbox"]["items"][0]["seq"];
+    let since = std::time::Instant::now();
+    let (code, text) = ask_viewer(
+        at,
+        "POST",
+        "/api/answer",
+        &format!("{cookie}x-rally-tick: {token}\r\n"),
+        &serde_json::json!({"item": item, "answer": "the blue one"}).to_string(),
+    );
+    assert_eq!(code, 200, "{text}");
+    assert!(text.contains(r#""delivery":"sent""#), "{text}");
+    let all = team.heard();
+    let took = since.elapsed();
+    let log = std::fs::read_to_string(root.join("logs/viewer.log")).unwrap_or_default();
+    assert!(
+        all.contains("The answer: the blue one") && all.contains("no permission"),
+        "never heard. The hook said: {all}\nThe viewer: {log}"
+    );
+    assert!(
+        took < std::time::Duration::from_secs(10),
+        "it took {took:?}"
+    );
+    println!("heard after {took:?}: {all}");
 }
 
 #[test]

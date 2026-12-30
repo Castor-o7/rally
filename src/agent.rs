@@ -104,6 +104,16 @@ impl Agent {
         }
     }
 
+    /// The first message for the person to give it by hand, when its command has no place for one.
+    pub fn to_paste(&self, role: &Path) -> Option<String> {
+        match self {
+            Self::Other(command) if !command.iter().any(|word| word.contains(START)) => {
+                Some(first_message(role))
+            }
+            _ => None,
+        }
+    }
+
     /// Whether it asks, once for each project, if it may work there. The first session is then
     /// let ask before another is started out of sight.
     pub fn asks_to_trust(&self) -> bool {
@@ -187,7 +197,7 @@ impl Agent {
             }
             // The role is a file, so the first message names it: no other way suits every agent.
             Self::Other(command) => {
-                let line = format!("Read {} and do what it says.", start.role.display());
+                let line = first_message(start.role);
                 command
                     .iter()
                     .skip(1)
@@ -264,6 +274,52 @@ impl Agent {
             Self::Other(_) => Ok(Files::default()),
         }
     }
+}
+
+/// A typed command as its words. Quotes and backslashes keep a word together, as in a shell; nothing
+/// else means anything, so a `$`, `|` or `~` is only itself.
+pub fn words(typed: &str) -> Result<Vec<String>, String> {
+    let mut words = Vec::new();
+    let mut word: Option<String> = None;
+    let mut quote = None;
+    let mut chars = typed.chars();
+    while let Some(c) = chars.next() {
+        match (quote, c) {
+            (Some(open), c) if c == open => quote = None,
+            (None, '"' | '\'') => {
+                quote = Some(c);
+                word.get_or_insert_default();
+            }
+            (None | Some('"'), '\\') => {
+                let next = chars.next().ok_or("it ends with a backslash")?;
+                word.get_or_insert_default().push(next);
+            }
+            (None, c) if c.is_whitespace() => words.extend(word.take()),
+            (_, c) => word.get_or_insert_default().push(c),
+        }
+    }
+    if quote.is_some() {
+        return Err("a quote in it is never closed".to_owned());
+    }
+    words.extend(word);
+    Ok(words)
+}
+
+/// The words as they could be typed, for [`words`] to read back.
+pub fn as_typed(words: &[String]) -> String {
+    let plain = |c: char| !c.is_whitespace() && !matches!(c, '"' | '\'' | '\\');
+    let typed = words.iter().map(|word| {
+        if !word.is_empty() && word.chars().all(plain) {
+            word.clone()
+        } else {
+            format!("\"{}\"", word.replace('\\', r"\\").replace('"', "\\\""))
+        }
+    });
+    typed.collect::<Vec<_>>().join(" ")
+}
+
+fn first_message(role: &Path) -> String {
+    format!("Read {} and do what it says.", role.display())
 }
 
 /// Whether a variable ties a program to the agent session it was started from, whichever agent that
@@ -386,5 +442,31 @@ mod tests {
             agent.arguments(&start),
             ["--prompt", told, &format!("--note={told}"), "a b"]
         );
+    }
+
+    #[test]
+    fn a_typed_command_is_split_and_nothing_in_it_is_run() {
+        for (typed, wanted) in [
+            (
+                "my-agent --prompt {start}",
+                &["my-agent", "--prompt", "{start}"][..],
+            ),
+            (
+                r#"  "/opt/my agent/run"  -m 'it is $HOME' "#,
+                &["/opt/my agent/run", "-m", "it is $HOME"],
+            ),
+            (
+                r#"a b\ c "d\"e" f"" '' $(x)|y"#,
+                &["a", "b c", "d\"e", "f", "", "$(x)|y"],
+            ),
+            ("  ", &[]),
+        ] {
+            let got = words(typed).unwrap();
+            assert_eq!(got, wanted, "{typed}");
+            assert_eq!(words(&as_typed(&got)).unwrap(), wanted, "{typed}");
+        }
+        for bad in ["a 'b", "a \"b", "a \\"] {
+            assert!(words(bad).is_err(), "{bad}");
+        }
     }
 }

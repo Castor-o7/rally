@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
-use crate::agent::{self, Start};
+use crate::agent::{self, Agent, Start};
 use crate::home::{HOME_ENV, Home};
 use crate::settings::{Lamplighter, MAX_TEAMS, Settings};
 use crate::terminal::{self, Desktop};
@@ -65,7 +65,14 @@ set -g window-status-current-format ""
 #[derive(Serialize, Deserialize)]
 struct Running {
     project: PathBuf,
+    /// The projects before it, oldest first, and when each stopped being the one, in milliseconds since the
+    /// Unix epoch (RAL-289).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    before: Vec<(PathBuf, i64)>,
 }
+
+/// How many projects before the present one are remembered.
+const BEFORE_KEPT: usize = 50;
 
 /// One session tmux has.
 #[derive(Debug, PartialEq, Eq)]
@@ -280,6 +287,7 @@ pub fn status(home: &Home) -> Result<Value, String> {
         .map(|s| {
             json!({"name": s.name, "ok": !s.dead, "on_a_screen": s.shown,
                    "last_active_ms": s.active,
+                   "to_paste": started_as(home, &s.name).to_paste,
                    "address": address(home, &s.name)})
         })
         .collect();
@@ -323,6 +331,12 @@ pub fn status_words(status: &Value) -> String {
             _ => how.to_owned(),
         };
         out += &format!("  {:<14}{how}\n", text(&agent["name"]));
+        if let Some(line) = agent["to_paste"].as_str() {
+            out += &format!(
+                "  {:<14}if it hasn't begun, paste this into it: {line}\n",
+                ""
+            );
+        }
     }
     let parts = rows("parts");
     // With Rally stopped, a list of parts that aren't running says nothing more.
@@ -437,6 +451,14 @@ fn ensure(home: &Home, tmux: &Tmux, project: &Path, who: &str) -> Result<bool, S
         text += NO_MESSAGES;
     }
     write(&role, &text)?;
+    let started = Started {
+        hears: agent.hears(),
+        to_paste: agent.to_paste(&role),
+    };
+    write(
+        &ours.join(format!("{who}.json")),
+        &serde_json::to_string(&started).map_err(|why| why.to_string())?,
+    )?;
 
     let mut run = tmux.command();
     run.args([
@@ -466,6 +488,12 @@ fn ensure(home: &Home, tmux: &Tmux, project: &Path, who: &str) -> Result<bool, S
         if env.iter().all(|(set, _)| set != name) {
             run.args(["-u", name]);
         }
+    }
+    if let (Agent::Other(_), Some(variable)) = (&agent, &settings.agent_key_variable) {
+        // This reads the key and becomes the agent: on tmux's own command line others could see it.
+        let rally = std::env::current_exe().map_err(|why| why.to_string())?;
+        run.arg(rally)
+            .args(["with-key", agent.key_name(), variable, "--"]);
     }
     run.arg(program).args(agent.arguments(&Start {
         who,
@@ -563,8 +591,7 @@ fn role_text(
 /// Where Marshal delivers to `who`: the id its session was started with. `None`: it
 /// has never been started in the project now being worked on, or its agent can't be sent messages.
 pub fn address(home: &Home, who: &str) -> Option<String> {
-    let settings = Settings::load(home).ok()?.unwrap_or_default();
-    if !settings.agent().is_ok_and(|agent| agent.hears()) {
+    if !started_as(home, who).hears {
         return None;
     }
     let project = running(home).ok()??;
@@ -575,6 +602,42 @@ pub fn address(home: &Home, who: &str) -> Option<String> {
         .join(format!("{who}.id"));
     let id = std::fs::read_to_string(file).ok()?.trim().to_owned();
     (!id.is_empty()).then_some(id)
+}
+
+/// [`address`], for something `who` did at `at_ms` (RAL-289). Every project's first team is `team-1`, so it's
+/// `None` when another project was being worked on then: today's `team-1` isn't the one that did it.
+pub fn address_of_then(home: &Home, who: &str, at_ms: i64) -> Option<String> {
+    let ours = who == WATCHMAN || who == LAMPLIGHTER || team_number(who).is_some();
+    let now = read_running(home).ok()??;
+    let then = now.before.iter().find(|(_, until)| at_ms < *until);
+    if !ours || then.is_some_and(|(project, _)| *project != now.project) {
+        return None;
+    }
+    address(home, who)
+}
+
+/// How a session was started, in `<agent>.json` beside its role. The settings may have changed since.
+#[derive(Serialize, Deserialize)]
+struct Started {
+    /// Whether it can be sent messages.
+    hears: bool,
+    /// The first message, when the person has to give it by hand.
+    to_paste: Option<String>,
+}
+
+fn started_as(home: &Home, who: &str) -> Started {
+    let read = || {
+        let file = home
+            .sessions()
+            .ok()?
+            .join(slug(&running(home).ok()??))
+            .join(format!("{who}.json"));
+        serde_json::from_str(&std::fs::read_to_string(file).ok()?).ok()
+    };
+    read().unwrap_or(Started {
+        hears: true,
+        to_paste: None,
+    })
 }
 
 // ---- The project ----
@@ -635,6 +698,10 @@ fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
 }
 
 fn running(home: &Home) -> Result<Option<PathBuf>, String> {
+    Ok(read_running(home)?.map(|running| running.project))
+}
+
+fn read_running(home: &Home) -> Result<Option<Running>, String> {
     let path = home.sessions()?.join("project.json");
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
@@ -642,13 +709,27 @@ fn running(home: &Home) -> Result<Option<PathBuf>, String> {
         Err(why) => return Err(format!("can't read {}: {why}", path.display())),
     };
     serde_json::from_str::<Running>(&text)
-        .map(|running| Some(running.project))
+        .map(Some)
         .map_err(|why| format!("{} can't be read: {why}", path.display()))
 }
 
 fn save_running(home: &Home, project: &Path) -> Result<(), String> {
+    // One that can't be read is replaced, as before.
+    let mut before = Vec::new();
+    if let Ok(Some(earlier)) = read_running(home) {
+        before = earlier.before;
+        if earlier.project != project {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |since| since.as_millis() as i64);
+            before.push((earlier.project, now));
+            let extra = before.len().saturating_sub(BEFORE_KEPT);
+            before.drain(..extra);
+        }
+    }
     let running = Running {
         project: project.to_owned(),
+        before,
     };
     let text = serde_json::to_string(&running).map_err(|why| why.to_string())?;
     write(&home.sessions()?.join("project.json"), &text)
@@ -882,6 +963,36 @@ pub fn at_a_terminal() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// RAL-289: `team-1` of the project worked on now never gets what another project's `team-1` asked for.
+    #[test]
+    fn an_agent_is_found_only_for_what_its_own_project_did() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().join("home"));
+        let (one, two) = (Path::new("/work/one"), Path::new("/work/two"));
+        for (project, id) in [(one, "id-one"), (two, "id-two")] {
+            let ours = home.sessions().unwrap().join(slug(project));
+            std::fs::create_dir_all(&ours).unwrap();
+            std::fs::write(ours.join("team-1.id"), id).unwrap();
+        }
+        let found = |at_ms: i64| address_of_then(&home, "team-1", at_ms);
+        assert_eq!(found(5), None, "nothing was ever started");
+        save_running(&home, one).unwrap();
+        save_running(&home, one).unwrap();
+        assert_eq!(found(5).as_deref(), Some("id-one"));
+        for who in ["team-0", "team-99", "../one/team-1", "calm-otter", "team-2"] {
+            assert_eq!(address_of_then(&home, who, 5), None, "{who}");
+        }
+
+        save_running(&home, two).unwrap();
+        let until = read_running(&home).unwrap().unwrap().before[0].1;
+        assert_eq!(found(until - 1), None, "the other project's team asked");
+        assert_eq!(found(until).as_deref(), Some("id-two"));
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        save_running(&home, one).unwrap();
+        assert_eq!(found(until - 1).as_deref(), Some("id-one"), "back to it");
+        assert_eq!(found(until), None);
+    }
 
     #[test]
     fn every_role_s_slots_are_filled() {
