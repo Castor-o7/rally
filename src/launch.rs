@@ -823,7 +823,10 @@ fn is_another_session_s(name: &str) -> bool {
 fn tmux_program() -> Result<PathBuf, String> {
     std::env::current_exe()
         .ok()
-        .and_then(|rally| Some(rally.canonicalize().ok()?.parent()?.join("libexec/tmux")))
+        .and_then(|rally| {
+            let bin = rally.canonicalize().ok()?.parent()?.to_owned();
+            Some(bin.parent()?.join("lib/rally/tmux/bin/tmux"))
+        })
         .filter(|path| terminal::is_program(path))
         .or_else(|| terminal::find("tmux"))
         .ok_or_else(|| "Rally needs tmux, and it isn't installed".to_owned())
