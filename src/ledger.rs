@@ -4197,7 +4197,7 @@ fn require_amended_part_read(
     if !amended {
         return Ok(());
     }
-    let (Some(read), Ok((_, evidence))) = (commit, crate::evidence::parse(&part.evidence)) else {
+    let (Some(read), Some(evidence)) = (commit, crate::evidence::commit_of(&part.evidence)) else {
         return Ok(());
     };
     if read.eq_ignore_ascii_case(&evidence) {
@@ -4230,7 +4230,7 @@ fn require_amended_read(story: &Story, id: &str, commit: Option<&str>) -> Result
     else {
         return Ok(());
     };
-    let (Some(read), Ok((_, amended))) = (commit, crate::evidence::parse(evidence)) else {
+    let (Some(read), Some(amended)) = (commit, crate::evidence::commit_of(evidence)) else {
         return Ok(());
     };
     if read.eq_ignore_ascii_case(&amended) {
