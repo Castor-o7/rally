@@ -11,9 +11,13 @@ ci-local-watchdog.timer, it checks:
   - the runner's heartbeat (CI_LOCAL_HEARTBEAT, which ci_local.py writes by rename at the end of
     every poll, with when the next poll is due) is there, and that poll isn't more than STALE_AFTER
     seconds overdue;
-  - no job has waited, not started, longer than QUEUE_LIMIT seconds since its head was found. Per
-    job, not per head: on 12-21 marshal main's one-second dependency-audit ran while its check
-    starved from 10:53 to past 11:16.
+  - no line has stopped moving: jobs wait in it, none in it is running, and none in it has started
+    or ended for STALL_LIMIT seconds. A line is one repository's one job, since those run one at a
+    time: on 12-21 marshal main's one-second dependency-audit ran while its check starved from 10:53
+    to past 11:16. A long line that moves is no problem, however long one job in it has waited: on
+    12-30 this raised an urgent item for a check 47 minutes in line, two minutes before it started
+    (RAL-300);
+  - no running job is more than OVER_LIMIT seconds past its own time limit, which should have ended it.
 
 Any of those is a problem. While there is one it keeps ONE urgent action in the operator's Rally
 inbox, raised under the team ci-local-watchdog and closed by this check, and only by it, when the
@@ -34,8 +38,9 @@ Settings (environment), each with its default on Murph:
   CI_LOCAL_HEARTBEAT  ~/.cache/ci/heartbeat.json
   WATCHDOG_STATE      ~/.local/state/ci-local-watchdog
   STALE_AFTER         300: seconds a due poll may be late
-  QUEUE_LIMIT         2700: seconds a job may wait, not started (a check takes about 5 minutes,
-                      and a full queue on 12-21 about 25)
+  STALL_LIMIT         2700: seconds a line may go with jobs waiting and nothing running, started
+                      or ended (a check takes about 6 minutes)
+  OVER_LIMIT          600: seconds a job may still run after its own time limit
   SYSTEMCTL           "systemctl --user"
   RALLY               rally
   TELL                "marshal-shim tell"
@@ -93,15 +98,24 @@ def check(now):
 		problems.append("the runner has stopped polling: its last poll was at %s and the next was due at %s"
 			% (clock(float(beat.get("at", 0))), clock(due)))
 		return problems, beat   # a stuck poller's queue says nothing new
-	oldest = beat.get("oldest_queued")
-	if oldest:
-		waited = now - float(oldest["since"])
-		if waited > float(setting("QUEUE_LIMIT", "2700")):
-			job = oldest.get("job")
-			what = ("job %s of %s" % (job, oldest["head"]) if job
-				else "%s, its jobs not listed yet," % oldest["head"])
-			problems.append("%s (%s) has waited %d min, not started; %d job(s) queued"
-				% (what, oldest["ref"], waited // 60, int(beat.get("queued", 0))))
+	if "stalled" not in beat or "running" not in beat:
+		problems.append("the heartbeat doesn't say which lines move: the runner is older than this check (RAL-300)")
+		return problems, beat
+	line = beat["stalled"]
+	if line and now - float(line["since"]) > float(setting("STALL_LIMIT", "2700")):
+		still = (now - float(line["since"])) // 60
+		if line.get("job"):
+			problems.append("nothing in %s's %s line has started or ended for %d min, and none is running; "
+				"%d waiting, first %s (%s)" % (line["head"].split("@")[0], line["job"], still,
+					line["waiting"], line["head"], line["ref"]))
+		else:
+			problems.append("%s (%s) was found %d min ago and its jobs aren't listed yet"
+				% (line["head"], line["ref"], still))
+	for job in beat["running"]:
+		over = now - float(job["since"]) - float(job["limit"])
+		if over > float(setting("OVER_LIMIT", "600")):
+			problems.append("job %s of %s (%s) is still running %d min past its %d min limit"
+				% (job["job"], job["head"], job["ref"], over // 60, float(job["limit"]) // 60))
 	return problems, beat
 
 
