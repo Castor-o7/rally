@@ -225,7 +225,7 @@ fn keep_unfinished(home: &Home, settings: &Settings) -> Result<(), String> {
     let path = unfinished_file(home);
     let text = serde_json::to_vec_pretty(settings).map_err(|why| why.to_string())?;
     std::fs::create_dir_all(home.root())
-        .and_then(|()| std::fs::write(&path, text))
+        .and_then(|()| crate::access::write_keeping(&path, &text))
         .map_err(|why| format!("can't write {}: {why}", path.display()))
 }
 

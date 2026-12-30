@@ -359,21 +359,44 @@ fn random_token() -> Result<String, AccessError> {
 /// rename would take over; a folder that takes no new files; or a file mounted on its own. What isn't
 /// a plain file is never replaced.
 pub fn write_private(path: &Path, contents: &[u8]) -> Result<(), AccessError> {
-    let io = |e| AccessError::Io(path.to_owned(), e);
-    let target = link_target(path).map_err(io)?;
+    replace(path, contents, Mode::Private).map_err(|e| AccessError::Io(path.to_owned(), e))
+}
+
+/// [`write_private`] for a file that needn't be private, such as a person's own (RAL-321): it keeps the
+/// permissions it has, and one that may not be written is refused. A new one gets the usual ones. A file
+/// of another group's, or with another name (a hard link), is written in place too.
+pub fn write_keeping(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    replace(path, contents, Mode::Kept)
+}
+
+/// Whose permissions a file that's written gets.
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    /// 0600.
+    Private,
+    /// Its own.
+    Kept,
+}
+
+fn replace(path: &Path, contents: &[u8], mode: Mode) -> std::io::Result<()> {
+    let target = link_target(path)?;
     let existing = match std::fs::metadata(&target) {
         Ok(found) => Some(found),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => return Err(io(e)),
+        Err(e) => return Err(e),
     };
+    if mode == Mode::Kept && existing.is_some() {
+        // A rename asks nothing of the file itself, so ask here whether it may be written.
+        std::fs::OpenOptions::new().write(true).open(&target)?;
+    }
     if existing.as_ref().is_none_or(std::fs::Metadata::is_file)
-        && replace_private(&target, existing.as_ref(), contents).map_err(io)?
+        && by_rename(&target, existing.as_ref(), contents, mode)?
     {
         return Ok(());
     }
     let mut options = std::fs::OpenOptions::new();
     options.create(true).truncate(true);
-    write_whole(options, &target, contents).map_err(io)
+    write_whole(options, &target, contents, mode == Mode::Private, None)
 }
 
 /// Where `path` leads through symbolic links, whether or not anything is there yet.
@@ -393,10 +416,11 @@ fn link_target(path: &Path) -> std::io::Result<PathBuf> {
 }
 
 /// Replaces `target` by a rename. False, with nothing changed, when that can't be done here.
-fn replace_private(
+fn by_rename(
     target: &Path,
     existing: Option<&std::fs::Metadata>,
     contents: &[u8],
+    mode: Mode,
 ) -> std::io::Result<bool> {
     use std::io::ErrorKind::{PermissionDenied, ReadOnlyFilesystem, ResourceBusy};
     static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -416,8 +440,12 @@ fn replace_private(
     let _ = std::fs::remove_file(&beside);
     let mut options = std::fs::OpenOptions::new();
     options.create_new(true);
-    let done = write_whole(options, &beside, contents).and_then(|()| {
-        if !same_owner(&beside, existing)? {
+    // Private while it's written, unless it's new and needn't be.
+    let kept = existing.filter(|_| mode == Mode::Kept);
+    let private = mode == Mode::Private || kept.is_some();
+    let kept = kept.map(std::fs::Metadata::permissions);
+    let done = write_whole(options, &beside, contents, private, kept).and_then(|()| {
+        if !same_owner(&beside, existing, mode)? {
             return Ok(false);
         }
         std::fs::rename(&beside, target).map(|()| true)
@@ -438,37 +466,55 @@ fn replace_private(
     }
 }
 
+/// Whether a rename changes nothing about whose file it is.
 #[cfg(unix)]
-fn same_owner(new: &Path, existing: Option<&std::fs::Metadata>) -> std::io::Result<bool> {
+fn same_owner(
+    new: &Path,
+    existing: Option<&std::fs::Metadata>,
+    mode: Mode,
+) -> std::io::Result<bool> {
     use std::os::unix::fs::MetadataExt;
     let new = std::fs::metadata(new)?;
-    Ok(existing.is_none_or(|existing| existing.uid() == new.uid()))
+    Ok(existing.is_none_or(|existing| {
+        existing.uid() == new.uid()
+            && (mode == Mode::Private || (existing.gid() == new.gid() && existing.nlink() == 1))
+    }))
 }
 
 #[cfg(not(unix))]
-fn same_owner(_new: &Path, _existing: Option<&std::fs::Metadata>) -> std::io::Result<bool> {
+fn same_owner(
+    _new: &Path,
+    _existing: Option<&std::fs::Metadata>,
+    _mode: Mode,
+) -> std::io::Result<bool> {
     Ok(true)
 }
 
-/// Opens `path` as `options` say, private before anything is in it, and writes all of `contents`.
+/// Opens `path` as `options` say, `private` before anything is in it, writes all of `contents`, and
+/// then gives it the permissions it's to keep, if any.
 fn write_whole(
     mut options: std::fs::OpenOptions,
     path: &Path,
     contents: &[u8],
+    private: bool,
+    kept: Option<std::fs::Permissions>,
 ) -> std::io::Result<()> {
     options.write(true);
     #[cfg(unix)]
-    {
+    if private {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
     let mut file = options.open(path)?;
     #[cfg(unix)]
-    {
+    if private {
         use std::os::unix::fs::PermissionsExt;
         file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
     }
     file.write_all(contents)?;
+    if let Some(kept) = kept {
+        file.set_permissions(kept)?;
+    }
     file.sync_all()
 }
 
