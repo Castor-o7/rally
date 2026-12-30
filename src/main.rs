@@ -31,7 +31,8 @@ use rally::window;
 struct Cli {
     #[command(flatten)]
     ledger: rally::store::LedgerFlags,
-    /// The pairing file. Defaults to ~/.config/rally/client.json.
+    /// The pairing file. Defaults to ~/.config/rally/client.json, or without one, to the Rally that
+    /// `rally` started. With RALLY_HOME set, it's that Rally's.
     #[arg(long, env = "RALLY_CONFIG")]
     config: Option<PathBuf>,
     /// The credential to record when writing directly with --db. The service sets its own.
@@ -153,6 +154,9 @@ enum Command {
     },
     /// Restart one of Rally's background parts, named as `rally status` names it.
     Restart { part: String },
+    /// The background part that backs the ledger up each day (RAL-274). `rally` starts it.
+    #[command(hide = true)]
+    KeepBackups,
     /// Begin a rally, as the Watchman: open it in the ledger, then a terminal for each team. Run
     /// again, it opens only what's missing.
     Begin {
@@ -1116,11 +1120,14 @@ enum Command {
         #[arg(long, default_value_t = 24.0)]
         max_age_hours: f64,
     },
-    /// With --db and --head-file naming a new, empty ledger: restore it from a backup directory,
-    /// then check it. Refuses a ledger that already exists. See docs/service.md.
+    /// Put Rally's ledger back as it was in a backup, keeping what it holds now. Without --from, list
+    /// the backups. With --db and --head-file naming a new, empty ledger instead: restore a backup
+    /// directory into that, then check it, refusing a ledger that already exists. See
+    /// docs/background-parts.md and docs/service.md.
     Restore {
+        /// A backup's name, such as 2026-12-30, or its folder
         #[arg(long)]
-        from: PathBuf,
+        from: Option<PathBuf>,
     },
     /// On the service's host, with --db: accept the current head after a lost or damaged head file.
     /// Refuses a broken chain. This also accepts any removal `check` was reporting, so compare with a
@@ -1328,7 +1335,7 @@ fn escape_for_terminal(text: &str) -> String {
 }
 
 /// The commands about Rally on this computer (RAL-273), or `None` when it's another one.
-fn launcher(command: Option<&Command>) -> Option<Result<(), String>> {
+fn launcher(command: Option<&Command>, with_db: bool) -> Option<Result<(), String>> {
     use rally::{home::Home, launch, parts, settings::Settings, setup};
     let run =
         |act: &dyn Fn(&Home) -> Result<(), String>| Some(Home::from_env().and_then(|h| act(&h)));
@@ -1357,6 +1364,12 @@ fn launcher(command: Option<&Command>) -> Option<Result<(), String>> {
             Ok(())
         }),
         Some(Command::Restart { part }) => run(&|home| parts::restart(home, part)),
+        Some(Command::Restore { from }) if !with_db => run(&|home| {
+            let from = from.as_deref().map(|from| from.to_string_lossy());
+            println!("{}", parts::restore(home, from.as_deref())?);
+            Ok(())
+        }),
+        Some(Command::KeepBackups) => run(&parts::keep_backups),
         Some(Command::Begin {
             name,
             projects,
@@ -1378,7 +1391,7 @@ fn main() -> ExitCode {
         eprintln!("{}", Cli::command().render_help());
         return ExitCode::from(2);
     }
-    if let Some(done) = launcher(cli.command.as_ref()) {
+    if let Some(done) = launcher(cli.command.as_ref(), cli.ledger.db.is_some()) {
         return match done {
             Ok(()) => ExitCode::SUCCESS,
             Err(why) => {
@@ -3418,9 +3431,22 @@ fn digest_pass(
     // Through Marshal's daemon, a designated name is followed through the open rally's session
     // records to a live session (RAL-199). Both are read once, when a digest is first due.
     let through_marshal = shims.iter().any(|source| source == rally::marshal::SOURCE);
+    let launched = (named == Some(rally::launch::WATCHMAN)
+        && std::env::var_os(rally::home::HOME_ENV).is_some())
+    .then(rally::home::Home::from_env)
+    .transpose()?;
     let routing: std::cell::OnceCell<(Value, Vec<String>)> = std::cell::OnceCell::new();
     // The name a digest for `name` goes to, or `None` with the reason in `row`.
     let route_to = |name: &str, row: &mut Value| -> Option<String> {
+        // Started by `rally` (RAL-274): the launcher wrote down the Watchman's session.
+        if let Some(home) = &launched {
+            let to = rally::launch::address(home, name);
+            if to.is_none() {
+                row["decision"] = json!("due, and kept until the Watchman is started");
+                row["not_started"] = json!(true);
+            }
+            return to;
+        }
         if through_marshal {
             let (open, live) = routing.get_or_init(|| {
                 let open = get("/v1/rallies")
@@ -3676,6 +3702,8 @@ fn digest_pass(
                     .to_owned();
                 let delivery = match (due, row["decision"] == "sent") {
                     (_, true) => Delivery::Sent,
+                    // No one has started a Watchman yet, which is nothing to alarm the operator about.
+                    _ if row["not_started"] == true => Delivery::NotDue,
                     (true, false) => Delivery::Undelivered(&why),
                     (false, false) => Delivery::NotDue,
                 };
@@ -4065,9 +4093,24 @@ fn create_new_private(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
 fn config_path(config: Option<PathBuf>) -> Result<PathBuf, Box<dyn std::error::Error>> {
     match config {
         Some(path) => Ok(path),
+        // The default is a hand-made setup's pairing, never the one of the Rally that started them.
+        None if std::env::var_os(rally::launch::AGENT_ENV).is_some() => {
+            Err("this session was started by Rally, and has no pairing with its ledger: \
+                 RALLY_CONFIG isn't set. Tell the person, who can type `rally stop` and then `rally`."
+                .into())
+        }
         None => {
             let home = std::env::var_os("HOME").ok_or("HOME isn't set; use --config")?;
-            Ok(PathBuf::from(home).join(".config/rally/client.json"))
+            let by_hand = PathBuf::from(home).join(".config/rally/client.json");
+            // A hand-made setup keeps its own ledger, unless RALLY_HOME names a Rally. Anyone else
+            // has only the one that `rally` started.
+            let named = std::env::var_os(rally::home::HOME_ENV).is_some_and(|home| !home.is_empty());
+            let started = rally::parts::person_pairing(&rally::home::Home::from_env()?);
+            if named || (!by_hand.exists() && started.exists()) {
+                Ok(started)
+            } else {
+                Ok(by_hand)
+            }
         }
     }
 }
@@ -4757,6 +4800,7 @@ fn run(cli: Cli, command: Command) -> Result<String, Box<dyn std::error::Error>>
         | Command::Status { .. }
         | Command::Stop { .. }
         | Command::Restart { .. }
+        | Command::KeepBackups
         | Command::Begin { .. } => return Err("handled before the ledger is read".into()),
         Command::Serve(args) => return rally::serve::run(location, args),
         Command::AddMachine {
@@ -5000,6 +5044,7 @@ fn run(cli: Cli, command: Command) -> Result<String, Box<dyn std::error::Error>>
         Command::Restore { from } => {
             let location =
                 location.ok_or("restore needs --db and --head-file for the new ledger")?;
+            let from = from.ok_or("restore with --db needs --from and a backup directory")?;
             let (records, head) = rally::backup::read(&from)?;
             let saved = rally::backup::saved(&from)?;
             let restored = Store::restore(&location, &records)?;

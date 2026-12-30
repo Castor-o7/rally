@@ -8,10 +8,12 @@ use crate::home::Home;
 pub const MAX_TEAMS: u8 = 12;
 
 /// The `rally` commands every agent may run without asking, once the person says yes. `inbox done`
-/// isn't among them: ticking an item off is the person's.
+/// isn't among them: ticking an item off is the person's. Nor is `unblock`, whose `--direct` records
+/// the person's answer.
 const EVERY_AGENT: &[&str] = &[
     "amend",
     "assign",
+    "block",
     "brief",
     "check",
     "claim",
@@ -172,6 +174,7 @@ mod tests {
                 "designate",
                 "adopt-head",
                 "inbox done",
+                "unblock",
             ] {
                 assert!(!may(who, asks), "{who} may {asks}");
             }
@@ -182,6 +185,64 @@ mod tests {
                 !rules.iter().any(|rule| rule.starts_with("Bash(rally *")),
                 "{rules:?}"
             );
+        }
+    }
+
+    /// Whether a rule in `rules` lets `command` run, as Claude Code reads the two forms used here.
+    fn allowed(rules: &[String], command: &str) -> bool {
+        rules.iter().any(|rule| {
+            let rule = rule
+                .strip_prefix("Bash(")
+                .unwrap()
+                .strip_suffix(')')
+                .unwrap();
+            match rule.strip_suffix('*') {
+                Some(start) => command.starts_with(start),
+                None => command == rule,
+            }
+        })
+    }
+
+    #[test]
+    fn a_command_line_off_the_list_still_asks() {
+        let [watchman, lamplighter, team] =
+            ["watchman", "lamplighter", "team-1"].map(allowed_rules);
+        for rules in [&watchman, &lamplighter, &team] {
+            for command in [
+                "rally claim APP-1 --team team-1",
+                "rally block --team team-1 --note x",
+                "rally inbox",
+                "rally inbox add x",
+            ] {
+                assert!(allowed(rules, command), "{command}");
+            }
+            for command in [
+                "rally",
+                "rally stop",
+                "rally setup --yes",
+                "rally serve",
+                "rally pair",
+                "rally revoke x",
+                "rally restore x",
+                "rally designate x",
+                "rally adopt-head",
+                "rally grant x",
+                "rally inbox done 3",
+                "rally unblock 3 --direct",
+                "rally --db x show",
+                "rally show-me",
+                "git push",
+            ] {
+                assert!(!allowed(rules, command), "{command}");
+            }
+        }
+        for (command, who) in [
+            ("rally begin --name x", [true, false, false]),
+            ("rally close-rally --note x", [true, false, false]),
+            ("rally restart viewer", [false, true, false]),
+        ] {
+            let got = [&watchman, &lamplighter, &team].map(|rules| allowed(rules, command));
+            assert_eq!(got, who, "{command}");
         }
     }
 

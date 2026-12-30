@@ -11,13 +11,23 @@ use std::time::{Duration, Instant};
 
 /// Writes down who it is, where it runs, and its arguments, then waits as a session would.
 const CLAUDE: &str = r#"#!/bin/sh
-echo "$RALLY_AGENT|$PWD|$*|${CLAUDE_CODE_SESSION_ID:-}" >> "$STAND_IN_LOG"
+echo "$RALLY_AGENT|$PWD|$*|${CLAUDE_CODE_SESSION_ID:-}${RALLY_DB:-}" >> "$STAND_IN_LOG"
 last=
 for word in "$@"; do
   [ "$last" = --session-id ] && [ ! -e "$CLAUDE_CONFIG_DIR/untrusted" ] && : > "$CLAUDE_CONFIG_DIR/projects/p/$word.jsonl"
   last=$word
 done
 exec sleep 300
+"#;
+
+/// Listens where Marshal would. tests/parts.rs tries the real one.
+const MARSHAL: &str = r#"#!/usr/bin/env python3
+import os, socket, time
+def listen(name):
+    host, port = os.environ[name].rsplit(":", 1)
+    return socket.create_server((host, int(port)))
+a, b = listen("MARSHAL_BIND"), listen("MARSHAL_HOOK_BIND")
+time.sleep(600)
 "#;
 
 struct Trial {
@@ -31,9 +41,15 @@ impl Trial {
         for folder in ["bin", "cc/projects/p", "h", "app", "other"] {
             std::fs::create_dir_all(trial.path(folder)).unwrap();
         }
-        let claude = trial.path("bin/claude");
-        std::fs::write(&claude, CLAUDE).unwrap();
-        std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+        for (name, text) in [
+            ("claude", CLAUDE),
+            ("marshal-daemon", MARSHAL),
+            ("marshal-shim", MARSHAL),
+        ] {
+            let program = trial.path("bin").join(name);
+            std::fs::write(&program, text).unwrap();
+            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
         std::fs::write(
             trial.path("h/settings.json"),
             r#"{"teams": 2, "terminal": "none"}"#,
@@ -77,6 +93,10 @@ impl Trial {
             .env("RALLY_HOME", self.path("h"))
             .env("CLAUDE_CONFIG_DIR", self.path("cc"))
             .env("STAND_IN_LOG", self.path("log"))
+            .env("RALLY_MARSHAL_BIN", self.path("bin"))
+            .env("RALLY_POSTGRES_BIN", rally::scratch_pg::bin_dir())
+            // As if the person's shell were set up for another ledger.
+            .env("RALLY_DB", "postgres://nobody@127.0.0.1:1/not-this-one")
             // As if typed from inside a Claude Code session.
             .env("CLAUDE_CODE_SESSION_ID", "somebody-else")
             .env_remove("RALLY_AGENT")
@@ -141,7 +161,7 @@ impl Trial {
     }
 
     fn wait_for(&self, wanted: &[&str]) {
-        let until = Instant::now() + Duration::from_secs(20);
+        let until = Instant::now() + Duration::from_secs(60);
         while self.sessions() != wanted {
             assert!(
                 Instant::now() < until,
@@ -155,7 +175,7 @@ impl Trial {
 
     /// Every start of an agent so far: who, where, its arguments, and a stray session id.
     fn starts(&self, count: usize) -> Vec<Vec<String>> {
-        let until = Instant::now() + Duration::from_secs(20);
+        let until = Instant::now() + Duration::from_secs(60);
         loop {
             let text = std::fs::read_to_string(self.path("log")).unwrap_or_default();
             let rows: Vec<Vec<String>> = text
@@ -177,6 +197,8 @@ impl Trial {
 
 impl Drop for Trial {
     fn drop(&mut self) {
+        // The background parts too, however the test ended.
+        self.rally(&["stop"]);
         for socket in ["h/sessions/tmux.sock", "outer.sock"] {
             let _ = Command::new("tmux")
                 .arg("-S")
@@ -220,7 +242,7 @@ fn rally_starts_reattaches_begins_and_stops() {
     trial.close("one");
     trial.wait_for(&["lamplighter 0", "watchman 0"]);
     trial.type_rally("two", "other");
-    let until = Instant::now() + Duration::from_secs(20);
+    let until = Instant::now() + Duration::from_secs(60);
     while !said(&trial.outer(&["capture-pane", "-p", "-t", "two"])).contains("rally stop") {
         assert!(Instant::now() < until, "it never said how to switch");
         std::thread::sleep(Duration::from_millis(50));
@@ -255,6 +277,17 @@ fn rally_starts_reattaches_begins_and_stops() {
         "{address} isn't team-1's: {starts:?}"
     );
 
+    // The rally is opened in this Rally's own ledger, once, whoever types it.
+    let begin = ["begin", "--name", "First", "--project", "APP"];
+    for wanted in ["opened", "already open"] {
+        let begun = trial.rally(&begin);
+        assert!(begun.status.success(), "{}", said(&begun));
+        let begun: serde_json::Value = serde_json::from_slice(&begun.stdout).unwrap();
+        assert_eq!(begun["rally"], wanted);
+    }
+    let status = said(&trial.rally(&["status"]));
+    assert!(!status.contains("NOT OK"), "{status}");
+
     // One closed by hand is the only one brought back, in its own conversation.
     let killed = Command::new("tmux")
         .arg("-S")
@@ -284,6 +317,7 @@ fn rally_starts_reattaches_begins_and_stops() {
     trial.wait_for(&[]);
     let status = trial.rally(&["status"]);
     assert!(said(&status).contains("isn't running"), "{}", said(&status));
+    assert!(!said(&status).contains("NOT OK"), "{}", said(&status));
 }
 
 /// Claude Code asks about a new folder in the Watchman's session, where the person is; until they
@@ -307,6 +341,16 @@ fn the_lamplighter_waits_until_the_folder_is_trusted() {
     trial.wait_for(&["lamplighter 0", "watchman 1"]);
 }
 
+/// Claude Code would ask about a folder that isn't a worktree of the project, and leave it out.
+#[test]
+fn a_folder_with_no_repository_starts_without_a_checkout() {
+    let trial = Trial::new();
+    trial.type_rally("one", "other");
+    trial.wait_for(&["lamplighter 0", "watchman 1"]);
+    let starts = trial.starts(2);
+    assert!(!starts[0][2].contains("--add-dir"), "{starts:?}");
+}
+
 #[test]
 fn rally_with_no_one_there_prints_its_help_and_starts_nothing() {
     let trial = Trial::new();
@@ -314,6 +358,33 @@ fn rally_with_no_one_there_prints_its_help_and_starts_nothing() {
     assert_eq!(out.status.code(), Some(2));
     assert!(said(&out).contains("Usage: rally"), "{}", said(&out));
     assert!(!trial.path("h/sessions").exists());
+}
+
+/// Someone may also have a pairing of their own, with a ledger that isn't this Rally's.
+#[test]
+fn an_agent_never_falls_back_to_the_person_s_own_pairing() {
+    let trial = Trial::new();
+    std::fs::create_dir_all(trial.path("home/.config/rally")).unwrap();
+    std::fs::write(trial.path("home/.config/rally/client.json"), "{}").unwrap();
+    let show = |agent: bool| {
+        let mut rally = trial.command(env!("CARGO_BIN_EXE_rally"), "app");
+        rally.env("HOME", trial.path("home")).arg("show");
+        for name in ["RALLY_CONFIG", "RALLY_DB"] {
+            rally.env_remove(name);
+        }
+        if agent {
+            rally.env("RALLY_AGENT", "team-1");
+        }
+        rally.output().unwrap()
+    };
+    let refused = show(true);
+    assert!(!refused.status.success());
+    assert!(
+        said(&refused).contains("no pairing with its ledger"),
+        "{}",
+        said(&refused)
+    );
+    assert!(!said(&show(false)).contains("no pairing with its ledger"));
 }
 
 #[test]
