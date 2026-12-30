@@ -2552,6 +2552,78 @@ fn a_repository_not_on_github_submits_and_verifies_its_own_commits() {
     assert_eq!(shown["detail"]["state"], "verified");
 }
 
+/// RAL-277: in a project with no roadmap file, `rally next` picks from the ledger's own stories,
+/// and a roadmap named by hand must still be there.
+#[test]
+fn next_picks_from_the_ledger_when_the_project_has_no_roadmap() {
+    let service = start();
+    let pairing = service.add("a1", false);
+    let config = service.dir.path().join("client/config.json");
+    assert!(pair(&config, &pairing.code()).status.success());
+    let project = service.dir.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let run = |args: &[&str]| {
+        rally()
+            .current_dir(&project)
+            .arg("--config")
+            .arg(&config)
+            .args(["--as", "team-1"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let ok = |args: &[&str]| -> Value {
+        let out = run(args);
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    ok(&["new-story", "WEB", "--title", "Another project's"]);
+    ok(&["new-story", "APP", "--title", "The first"]);
+    ok(&["new-story", "APP", "--title", "The second"]);
+    let next = || ok(&["next", "--team", "team-1"]);
+
+    // No rally open: every story, by prefix and number.
+    let first = next();
+    assert_eq!(first["next"]["story"], "APP-1", "{first}");
+    assert_eq!(first["next"]["title"], "The first");
+    assert!(first["roadmap"].is_null());
+    assert_eq!(
+        first["roadmap_from"],
+        "the ledger's own stories: there's no docs/roadmap.md here"
+    );
+    assert!(first["roadmap_first"].is_null(), "{first}");
+    assert_eq!(
+        ok(&["next", "--team", "team-1", "--prefix", "WEB"])["next"]["story"],
+        "WEB-1"
+    );
+
+    // A rally open: its projects only. An assigned story comes first.
+    ok(&["open-rally", "--name", "r", "--project", "WEB"]);
+    assert_eq!(next()["next"]["story"], "WEB-1");
+    ok(&["assign", "APP-2", "--team", "team-1", "--note", "yours"]);
+    let assigned = next();
+    assert_eq!(assigned["next"]["story"], "APP-2");
+    assert_eq!(assigned["next"]["title"], "The second");
+
+    // The project's own prose, with no stories in it, is no roadmap either.
+    std::fs::create_dir_all(project.join("docs")).unwrap();
+    std::fs::write(
+        project.join("docs/roadmap.md"),
+        "# Plans\n\n- [ ] Dark mode\n",
+    )
+    .unwrap();
+    assert_eq!(next()["next"]["story"], "APP-2");
+
+    let out = run(&["next", "--team", "team-1", "--roadmap", "nowhere.md"]);
+    assert!(!out.status.success());
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(error.contains("can't read nowhere.md"), "{error}");
+}
+
 /// RAL-56 end to end: a question to the operator holds the pick until the service's window
 /// passes, the service measures the shelve by its own clock and window, and the answer, which
 /// says where it came from, brings the story back first.

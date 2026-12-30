@@ -760,6 +760,8 @@ enum Command {
         team: String,
         /// The roadmap to pick from. Without it, the projects list's path for --prefix, or for the
         /// project whose repo is this checkout's origin, and otherwise docs/roadmap.md (RAL-145).
+        /// With no such file, or no stories in it, the ledger's own stories are picked from
+        /// (RAL-277).
         #[arg(long)]
         roadmap: Option<PathBuf>,
         /// The story ID prefix, such as RAL. Without it, the one most of the roadmap's stories use.
@@ -3898,6 +3900,59 @@ fn wake_pass(
     Ok(serde_json::to_string_pretty(&report)?)
 }
 
+/// The roadmap's prefix and stories for `rally next`, or, as the inner error, why there are none
+/// to pick from: no such file, or one with no story IDs in it, such as a project's own prose. A
+/// roadmap named with `--roadmap`, or one that's there and can't be read, is an outer error.
+#[allow(clippy::type_complexity)]
+fn roadmap_stories(
+    roadmap: &Path,
+    from: &str,
+    prefix: Option<String>,
+) -> Result<Result<(String, Vec<rally::next::Item>), String>, Box<dyn std::error::Error>> {
+    let named = from == "--roadmap";
+    // The file and its story files (RAL-251).
+    let text = match rally::roadmap_d::read_local(roadmap) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !named => {
+            return Ok(Err(format!("there's no {} here", roadmap.display())));
+        }
+        Err(e) => {
+            return Err(format!("can't read {} (from {from}): {e}", roadmap.display()).into());
+        }
+    };
+    match prefix.or_else(|| rally::next::prefix_of(&text)) {
+        Some(prefix) => {
+            let items = rally::next::items(&text, &prefix);
+            if items.is_empty() && !named {
+                return Ok(Err(format!(
+                    "{} has no {prefix} stories",
+                    roadmap.display()
+                )));
+            }
+            Ok(Ok((prefix, items)))
+        }
+        None if named => Err(format!(
+            "{} has no stories with IDs: pass --prefix",
+            roadmap.display()
+        )
+        .into()),
+        None => Ok(Err(format!(
+            "{} has no stories with IDs",
+            roadmap.display()
+        ))),
+    }
+}
+
+/// The title a story was made with (RAL-55), from its detail, or null if it was made without one.
+fn story_title(shown: &Value) -> Value {
+    shown["detail"]["history"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find_map(|entry| entry["change"]["title"].as_str())
+        .map_or(Value::Null, |title| json!(title))
+}
+
 fn next(
     team: &str,
     (roadmap, roadmap_from): &(PathBuf, String),
@@ -3905,26 +3960,50 @@ fn next(
     location: Option<&Location>,
     config: &Path,
 ) -> Result<String, Box<dyn std::error::Error>> {
-    // The file and its story files (RAL-251).
-    let text = rally::roadmap_d::read_local(roadmap).map_err(|e| {
-        format!(
-            "can't read {} (from {roadmap_from}): {e}; give --roadmap or --prefix",
-            roadmap.display()
-        )
-    })?;
-    let prefix = match prefix {
-        Some(prefix) => prefix,
-        None => rally::next::prefix_of(&text).ok_or_else(|| {
-            format!(
-                "{} has no stories with IDs: pass --prefix",
-                roadmap.display()
-            )
-        })?,
-    };
-    let items = rally::next::items(&text, &prefix);
     let backend = Backend::choose(location, config, false)?;
     let read = PickRead::read(&backend)?;
-    let mut result = read.pick(team, &items);
+    let (mut result, prefix) = match roadmap_stories(roadmap, roadmap_from, prefix.clone())? {
+        Ok((prefix, items)) => {
+            let mut result = read.pick(team, &items);
+            result["roadmap"] = json!(roadmap);
+            result["roadmap_from"] = json!(roadmap_from);
+            (result, Some(prefix))
+        }
+        // No roadmap to pick from (RAL-277): the ledger's stories are, those of `--prefix`, else of
+        // the open rally's projects, else all of them.
+        Err(why) => {
+            let prefixes = match prefix {
+                Some(prefix) => Some(vec![prefix]),
+                None => open_rally_projects(&backend.read_value(
+                    "/v1/rallies",
+                    None,
+                    &Page::default(),
+                    views::rallies,
+                )?),
+            };
+            let empty = serde_json::Map::new();
+            let stories = read.stories["stories"].as_object().unwrap_or(&empty);
+            let items = rally::next::ledger_items(stories, prefixes.as_deref());
+            let mut result = read.pick(team, &items);
+            rally::next::say_ledger_order(&mut result);
+            result["roadmap"] = Value::Null;
+            result["roadmap_from"] = json!(format!("the ledger's own stories: {why}"));
+            let only = prefixes.filter(|list| list.len() == 1);
+            (result, only.and_then(|mut list| list.pop()))
+        }
+    };
+    // A story the roadmap doesn't title has the title it was made with (RAL-55).
+    if let Some(story) = result["next"]["story"].as_str().map(str::to_owned)
+        && result["next"]["title"].is_null()
+    {
+        let shown = backend.read_value(
+            &format!("/v1/stories/{}", encode(&story)),
+            None,
+            &Page::default(),
+            |ledger, page| views::stories(ledger, Some(&story), page),
+        )?;
+        result["next"]["title"] = story_title(&shown);
+    }
     // A team's own declared state, such as resting (RAL-54).
     let teams = backend.read_value("/v1/teams", None, &Page::default(), |ledger, page| {
         views::teams(ledger, None, page)
@@ -3934,14 +4013,15 @@ fn next(
     }
     // Where the project's roadmap stands (RAL-131): until it's cleared, its stories are offered
     // as the roadmap orders them, but the roadmap comes first.
-    if let Some(summary) = read_roadmaps(&backend, std::slice::from_ref(&prefix)).pop() {
+    if !result["roadmap"].is_null()
+        && let Some(prefix) = &prefix
+        && let Some(summary) = read_roadmaps(&backend, std::slice::from_ref(prefix)).pop()
+    {
         if let Some(note) = rally::roadmaps::first_note(&summary) {
             result["roadmap_first"] = json!(note);
         }
         result["project_roadmap"] = summary;
     }
-    result["roadmap"] = json!(roadmap);
-    result["roadmap_from"] = json!(roadmap_from);
     result["prefix"] = json!(prefix);
     result["untrusted_text"] = json!(views::UNTRUSTED_TEXT);
     Ok(serde_json::to_string_pretty(&result)?)
