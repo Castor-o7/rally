@@ -98,6 +98,8 @@ fn team_number(name: &str) -> Option<u8> {
 /// Bare `rally`, typed in a terminal.
 pub fn start(home: &Home) -> Result<(), String> {
     not_from_an_agent("`rally`")?;
+    // Before the questions, not after them.
+    parts::not_as_root()?;
     let here = project_here()?;
     // Before the lock: the person may take their time over the questions.
     let settings = match Settings::load(home)? {
