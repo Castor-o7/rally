@@ -234,7 +234,8 @@ pub fn stories(ledger: &Ledger, story: Option<&str>, page: &Page) -> Result<Valu
         .map(|(id, story)| {
             let last = story.history.last().map(|entry| entry.seq);
             let last_at_ms = story.history.last().map(|entry| entry.at_ms);
-            let mut row = json!({"state": story.state, "team": story.team, "last": last,
+            let first = story.history.first().map(|entry| entry.seq);
+            let mut row = json!({"state": story.state, "team": story.team, "first": first, "last": last,
                                  "last_at_ms": last_at_ms});
             // For the main screen (RAL-281): its title, and when it came to the state it's in.
             if let Some(title) = story_title(story) {

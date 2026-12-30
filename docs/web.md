@@ -262,7 +262,9 @@ rally close-rally --note "stood down"  # it becomes a past rally, kept whole
 
 While a rally is open, the overview is its board: only its projects, only its teams, and only what was recorded
 since it opened, plus each of its projects' stories still held (claimed, in review or sent back) whenever that
-was, so work in flight when the rally opens stays on it. The rally's teams are shown whatever the age of their last
+was, so work in flight when the rally opens stays on it. Stories planned before it opened are on it too (RAL-299):
+those not started and first recorded after their project's previous rally closed, or at any time if it never had one.
+An older one that nobody started joins when it's assigned. The rally's teams are shown whatever the age of their last
 declared state. That covers the ledger's figures and evidence, the declared team states, the roster's sessions,
 and the watchman's writeup if it was written before the rally opened (RAL-104). A listed session brings in the ledger team of its Muster
 project, so `--team plush-tortoise` brings `rally` too. Track records stay all-time, and say so.
