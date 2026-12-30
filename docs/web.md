@@ -25,6 +25,19 @@ running is in `view-run.json`, both in the same folder. The viewer reads with th
 `--restart` replaces it. With `--no-open`, it prints the one-time address instead of opening a browser, and `--browser "flatpak run
 com.google.Chrome"` opens it in a browser other than the desktop's default.
 
+**With the Rally that `rally` starts** (RAL-306), there's one viewer, Rally's own, and `rally view` opens that one:
+
+- While Rally is starting or stopping, it waits. When Rally isn't running, it says to type `rally`, and starts nothing.
+- If the viewer has stopped, or needs other settings or a newer build, it's started again as a part of Rally. So
+  `rally status` knows it and `rally stop` ends it. Settings it can't start with aren't kept. Remembered
+  ones that stop working are set aside in a file beside them, and `rally` says so (RAL-309).
+- `--stop` is refused while Rally runs: `rally restart viewer` starts it again, and `rally stop` stops all of Rally.
+  With Rally stopped, it ends a viewer that an earlier version left running, as `rally stop` does.
+- `--bind` is refused, since Rally chooses the address.
+
+It's that Rally when the pairing in use is in its `parts/pairing` folder. A pairing made by hand, such as
+`~/.config/rally/client.json`, has a viewer of its own, as above.
+
 ## In a window of its own: `rally view --window` (RAL-208)
 
 ```bash
