@@ -351,25 +351,125 @@ fn random_token() -> Result<String, AccessError> {
     Ok(hex::encode(bytes))
 }
 
-/// Writes a file readable and writable only by this account, replacing any contents.
+/// Writes a file readable and writable only by this account, replacing any contents. It's written
+/// beside the file and renamed into place, so a reader sees the old words or the new ones, never
+/// half (RAL-318). A symbolic link stays, and the file it leads to is the one replaced.
+///
+/// Where a rename can't do it, it's written in place as before: a file of another account's, which a
+/// rename would take over; a folder that takes no new files; or a file mounted on its own. What isn't
+/// a plain file is never replaced.
 pub fn write_private(path: &Path, contents: &[u8]) -> Result<(), AccessError> {
     let io = |e| AccessError::Io(path.to_owned(), e);
+    let target = link_target(path).map_err(io)?;
+    let existing = match std::fs::metadata(&target) {
+        Ok(found) => Some(found),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(io(e)),
+    };
+    if existing.as_ref().is_none_or(std::fs::Metadata::is_file)
+        && replace_private(&target, existing.as_ref(), contents).map_err(io)?
+    {
+        return Ok(());
+    }
     let mut options = std::fs::OpenOptions::new();
-    options.create(true).write(true).truncate(true);
+    options.create(true).truncate(true);
+    write_whole(options, &target, contents).map_err(io)
+}
+
+/// Where `path` leads through symbolic links, whether or not anything is there yet.
+fn link_target(path: &Path) -> std::io::Result<PathBuf> {
+    let mut at = path.to_owned();
+    // As many as Linux follows; a loop is left for the open to refuse.
+    for _ in 0..40 {
+        match std::fs::symlink_metadata(&at) {
+            Ok(found) if found.file_type().is_symlink() => {
+                let to = std::fs::read_link(&at)?;
+                at = at.parent().unwrap_or(Path::new("")).join(to);
+            }
+            _ => break,
+        }
+    }
+    Ok(at)
+}
+
+/// Replaces `target` by a rename. False, with nothing changed, when that can't be done here.
+fn replace_private(
+    target: &Path,
+    existing: Option<&std::fs::Metadata>,
+    contents: &[u8],
+) -> std::io::Result<bool> {
+    use std::io::ErrorKind::{PermissionDenied, ReadOnlyFilesystem, ResourceBusy};
+    static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let Some(name) = target.file_name() else {
+        return Ok(false);
+    };
+    // Two writers at once, in this program or another, each have their own.
+    let mut beside = std::ffi::OsString::from(".");
+    beside.push(name);
+    beside.push(format!(
+        ".{}-{}.new",
+        std::process::id(),
+        COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let beside = target.with_file_name(beside);
+    // One left by a crash of an earlier process with this number.
+    let _ = std::fs::remove_file(&beside);
+    let mut options = std::fs::OpenOptions::new();
+    options.create_new(true);
+    let done = write_whole(options, &beside, contents).and_then(|()| {
+        if !same_owner(&beside, existing)? {
+            return Ok(false);
+        }
+        std::fs::rename(&beside, target).map(|()| true)
+    });
+    if !matches!(done, Ok(true)) {
+        let _ = std::fs::remove_file(&beside);
+    }
+    match done {
+        Err(e)
+            if matches!(
+                e.kind(),
+                PermissionDenied | ReadOnlyFilesystem | ResourceBusy
+            ) =>
+        {
+            Ok(false)
+        }
+        done => done,
+    }
+}
+
+#[cfg(unix)]
+fn same_owner(new: &Path, existing: Option<&std::fs::Metadata>) -> std::io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let new = std::fs::metadata(new)?;
+    Ok(existing.is_none_or(|existing| existing.uid() == new.uid()))
+}
+
+#[cfg(not(unix))]
+fn same_owner(_new: &Path, _existing: Option<&std::fs::Metadata>) -> std::io::Result<bool> {
+    Ok(true)
+}
+
+/// Opens `path` as `options` say, private before anything is in it, and writes all of `contents`.
+fn write_whole(
+    mut options: std::fs::OpenOptions,
+    path: &Path,
+    contents: &[u8],
+) -> std::io::Result<()> {
+    options.write(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let mut file = options.open(path).map_err(io)?;
+    let mut file = options.open(path)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))
-            .map_err(io)?;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
     }
-    file.write_all(contents).map_err(io)?;
-    file.sync_all().map_err(io)
+    file.write_all(contents)?;
+    file.sync_all()
 }
 
 #[cfg(unix)]
@@ -391,6 +491,112 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let state = StateDir::open(&dir.path().join("state")).unwrap();
         (dir, state)
+    }
+
+    /// The names in a folder, so that a file left behind shows.
+    #[cfg(unix)]
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn a_file_being_rewritten_is_never_seen_empty_or_half_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("digest.json");
+        let words = ["a".repeat(200_000), "b".repeat(100_000)];
+        write_private(&path, words[0].as_bytes()).unwrap();
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            let writers: Vec<_> = words
+                .iter()
+                .map(|text| {
+                    s.spawn(|| (0..100).try_for_each(|_| write_private(&path, text.as_bytes())))
+                })
+                .collect();
+            let reader = s.spawn(|| {
+                let mut torn = Vec::new();
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    let seen = std::fs::read_to_string(&path).unwrap();
+                    if !words.contains(&seen) {
+                        torn.push(seen.len());
+                    }
+                }
+                torn
+            });
+            let wrote: Vec<_> = writers.into_iter().map(|w| w.join().unwrap()).collect();
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(reader.join().unwrap(), Vec::<usize>::new());
+            assert!(wrote.iter().all(Result::is_ok), "{wrote:?}");
+        });
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_rewritten_file_is_private_and_a_link_to_it_stays_a_link() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let (real, links) = (dir.path().join("real"), dir.path().join("links"));
+        std::fs::create_dir(&real).unwrap();
+        std::fs::create_dir(&links).unwrap();
+        let file = real.join("key");
+        std::fs::write(&file, "old").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        symlink("../real/key", links.join("one")).unwrap();
+        symlink("one", links.join("two")).unwrap();
+        symlink("../real/later", links.join("later")).unwrap();
+
+        write_private(&links.join("two"), b"new").unwrap();
+        write_private(&links.join("later"), b"first").unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "new");
+        assert_eq!(
+            std::fs::read_to_string(real.join("later")).unwrap(),
+            "first"
+        );
+        for name in ["key", "later"] {
+            let mode = std::fs::metadata(real.join(name)).unwrap().permissions();
+            assert_eq!(mode.mode() & 0o777, 0o600, "{name}");
+        }
+        for name in ["one", "two", "later"] {
+            let found = links.join(name).symlink_metadata().unwrap();
+            assert!(found.file_type().is_symlink(), "{name}");
+        }
+        assert_eq!(names(&real), ["key", "later"]);
+        assert_eq!(names(&links), ["later", "one", "two"]);
+
+        // A loop is refused, not followed for ever.
+        symlink("round", links.join("round")).unwrap();
+        assert!(write_private(&links.join("round"), b"x").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_a_rename_cant_replace_is_still_written() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        // What isn't a plain file is refused, not replaced.
+        std::fs::create_dir(dir.path().join("folder")).unwrap();
+        assert!(write_private(&dir.path().join("folder"), b"x").is_err());
+        assert_eq!(names(dir.path()), ["folder"]);
+
+        // A folder that takes no new files. (Root may write there anyway, by the rename.)
+        let shut = dir.path().join("shut");
+        std::fs::create_dir(&shut).unwrap();
+        std::fs::write(shut.join("state"), "old and longer").unwrap();
+        let mode = |mode| {
+            std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        mode(0o500);
+        let wrote = write_private(&shut.join("state"), b"new");
+        mode(0o700);
+        wrote.unwrap();
+        assert_eq!(std::fs::read_to_string(shut.join("state")).unwrap(), "new");
+        assert_eq!(names(&shut), ["state"]);
     }
 
     #[test]
