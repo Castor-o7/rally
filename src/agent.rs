@@ -243,6 +243,35 @@ impl Agent {
     }
 }
 
+/// A typed command as its words. Quotes and backslashes keep a word together, as in a shell; nothing
+/// else means anything, so a `$`, `|` or `~` is only itself.
+pub fn words(typed: &str) -> Result<Vec<String>, String> {
+    let mut words = Vec::new();
+    let mut word: Option<String> = None;
+    let mut quote = None;
+    let mut chars = typed.chars();
+    while let Some(c) = chars.next() {
+        match (quote, c) {
+            (Some(open), c) if c == open => quote = None,
+            (None, '"' | '\'') => {
+                quote = Some(c);
+                word.get_or_insert_default();
+            }
+            (None | Some('"'), '\\') => {
+                let next = chars.next().ok_or("it ends with a backslash")?;
+                word.get_or_insert_default().push(next);
+            }
+            (None, c) if c.is_whitespace() => words.extend(word.take()),
+            (_, c) => word.get_or_insert_default().push(c),
+        }
+    }
+    if quote.is_some() {
+        return Err("a quote in it is never closed".to_owned());
+    }
+    words.extend(word);
+    Ok(words)
+}
+
 fn first_message(role: &Path) -> String {
     format!("Read {} and do what it says.", role.display())
 }
@@ -367,5 +396,29 @@ mod tests {
             agent.arguments(&start),
             ["--prompt", told, &format!("--note={told}"), "a b"]
         );
+    }
+
+    #[test]
+    fn a_typed_command_is_split_and_nothing_in_it_is_run() {
+        for (typed, wanted) in [
+            (
+                "my-agent --prompt {start}",
+                &["my-agent", "--prompt", "{start}"][..],
+            ),
+            (
+                r#"  "/opt/my agent/run"  -m 'it is $HOME' "#,
+                &["/opt/my agent/run", "-m", "it is $HOME"],
+            ),
+            (
+                r#"a b\ c "d\"e" f"" '' $(x)|y"#,
+                &["a", "b c", "d\"e", "f", "", "$(x)|y"],
+            ),
+            ("  ", &[]),
+        ] {
+            assert_eq!(words(typed).unwrap(), wanted, "{typed}");
+        }
+        for bad in ["a 'b", "a \"b", "a \\"] {
+            assert!(words(bad).is_err(), "{bad}");
+        }
     }
 }
