@@ -98,8 +98,12 @@ function middle(data, story) {
     return;
   }
   if (data.phase === "none") {
-    box.replaceChildren(eye(data.watchman), h("p", "dim", "Watchman"), h("p", "title", "No rally yet"),
-      h("p", "dim", "Tell the Watchman, in its terminal, what you want built."));
+    const { running, not_started: starting } = data.watchman;
+    const off = !starting && running === false;
+    box.replaceChildren(eye(data.watchman), h("p", "dim", starting ? "Watchman is starting" : off ? "Watchman isn't running" : "Watchman"),
+      h("p", "title", "No rally yet"),
+      h("p", "dim", off ? "Type rally in a terminal to start it. Then tell the Watchman what you want built."
+        : starting ? "Once it's up, tell it what you want built." : "Tell the Watchman, in its terminal, what you want built."));
     return;
   }
   if (!data.total) {

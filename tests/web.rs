@@ -1755,6 +1755,52 @@ fn the_main_screen_draws_the_open_rally() {
     );
 }
 
+/// With no rally yet, it doesn't send anyone to a Watchman's terminal that isn't there.
+#[test]
+fn before_a_rally_the_main_screen_says_where_the_watchman_is() {
+    let Some(chrome) = browser() else { return };
+    let viewer = start();
+    let probe = r##"(async () => {
+        const until = Date.now() + 20000;
+        while (!document.querySelector("#middle .title") && Date.now() < until) await new Promise((r) => setTimeout(r, 50));
+        return [{ running: true }, { running: null, not_started: "starting" }, { running: false }].map((watchman) => {
+            status.lantern = { ...status.lantern, watchman: { waiting: 0, ...watchman } };
+            draw(true);
+            return [...document.querySelectorAll("#middle p")].map((line) => line.textContent);
+        });
+    })()"##;
+    let (ok, seen, stderr) = run_browser_env(
+        &viewer,
+        &chrome,
+        Some(probe),
+        None,
+        None,
+        &[("RALLY_BROWSER_PAGE", "/")],
+    );
+    assert!(ok, "{seen}\n{stderr}");
+    assert_eq!(
+        seen["probe"],
+        json!([
+            [
+                "Watchman",
+                "No rally yet",
+                "Tell the Watchman, in its terminal, what you want built."
+            ],
+            [
+                "Watchman is starting",
+                "No rally yet",
+                "Once it's up, tell it what you want built."
+            ],
+            [
+                "Watchman isn't running",
+                "No rally yet",
+                "Type rally in a terminal to start it. Then tell the Watchman what you want built."
+            ],
+        ]),
+        "{seen}"
+    );
+}
+
 /// RAL-90, in the browser: ages tick between polls, the live indicator shows, Verified is green
 /// and In review amber, a commit in evidence is shortened with the whole of it in its title, and
 /// IDs and ages don't wrap.
