@@ -115,7 +115,9 @@ it. A viewer whose pairing or service can't take answers says so in `/api/status
 reading the ledger with `--db` can't answer.
 
 **Reaching the team.** The viewer sends the answer through Marshal to the session that asked, or the one recorded as
-succeeding it, or else to one named as its team. `/api/status` says how that went: `sent` means Marshal took it, not
+succeeding it, or else to one named as its team. In a Rally started by `rally`, agents are named `team-1` and
+so on, which Marshal doesn't know, so the viewer finds the session the launcher wrote down (`--home`, RAL-289). Every
+project has a `team-1`: a question from a project that isn't the one being worked on now isn't sent to today's. `/api/status` says how that went: `sent` means Marshal took it, not
 that it was read; `waiting` is tried again every 30 seconds for a day; `unavailable` isn't tried again, as when it may
 already have arrived. That's the viewer's own note, in a private file beside its key, and not a record. Whatever comes
 of it, the team finds the answer at `rally session-start` and `rally next` for a day, and in `rally inbox --all`.
