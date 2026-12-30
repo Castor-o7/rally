@@ -556,7 +556,9 @@ enum Command {
         #[arg(long)]
         of: Option<u32>,
     },
-    /// Confirm someone else's submitted story, naming the commit you read.
+    /// Confirm someone else's submitted story, naming the commit you read. On one you already
+    /// verified that isn't merged, it adds the commit to what you read, as when its branch moved
+    /// (RAL-287).
     Verify {
         story: String,
         #[arg(long)]
@@ -571,7 +573,8 @@ enum Command {
         #[arg(long)]
         part: Option<u32>,
     },
-    /// Return someone else's submitted story, saying what's missing.
+    /// Return someone else's submitted story, saying what's missing. A verified story can be
+    /// returned too, until it's merged (RAL-287).
     SendBack {
         story: String,
         #[arg(long)]
@@ -4934,6 +4937,8 @@ fn run(cli: Cli) -> Result<String, Box<dyn std::error::Error>> {
         _ => Duration::ZERO,
     };
     let mut merge_found: Option<rally::merge_check::Reach> = None;
+    // What a write on a verified story did, said beside its record's number (RAL-287).
+    let mut also_said: Option<String> = None;
     // A submission's diff against the default branch, read here (RAL-226).
     let mut submit_diff: Option<Result<rally::ledger::SubmitDiff, String>> = None;
     let (kind, body) = match cli.command {
@@ -5794,15 +5799,29 @@ fn run(cli: Cli) -> Result<String, Box<dyn std::error::Error>> {
             {
                 return Err(problem.into());
             }
-            let mut body =
-                json!({"change": "verify", "story": story, "note": note, "commit": commit});
-            if let Some(team) = team {
-                body["team"] = json!(team);
+            // A verified story takes no second verdict, so its verifier adds to the first one,
+            // unless this is history being entered (RAL-287).
+            let settled = if cli.entered_at_ms.is_none() {
+                settled(&backend, &story, part)?
+            } else {
+                None
+            };
+            if let Some(settled) = settled {
+                let reader = team.or_else(|| cli.name.clone());
+                let (body, said) = also_read(&settled, &story, part, &commit, &note, reader)?;
+                also_said = Some(said);
+                (Kind::Declared, body)
+            } else {
+                let mut body =
+                    json!({"change": "verify", "story": story, "note": note, "commit": commit});
+                if let Some(team) = team {
+                    body["team"] = json!(team);
+                }
+                if let Some(part) = part {
+                    body["part"] = json!(part);
+                }
+                (Kind::Verified, body)
             }
-            if let Some(part) = part {
-                body["part"] = json!(part);
-            }
-            (Kind::Verified, body)
         }
         Command::SendBack {
             story,
@@ -5811,17 +5830,31 @@ fn run(cli: Cli) -> Result<String, Box<dyn std::error::Error>> {
             team,
             part,
         } => {
-            let mut body = json!({"change": "send_back", "story": story, "note": note});
-            if let Some(commit) = commit {
-                body["commit"] = json!(commit);
+            let backend = config_path(cli.config.clone())
+                .and_then(|config| Backend::choose(location.as_ref(), &config, false));
+            let settled = if cli.entered_at_ms.is_none() {
+                settled(&backend, &story, part)?
+            } else {
+                None
+            };
+            if let Some(settled) = settled {
+                let (body, said) =
+                    return_verified(&settled, &story, part, commit.as_deref(), &note)?;
+                also_said = Some(said);
+                (Kind::Verified, body)
+            } else {
+                let mut body = json!({"change": "send_back", "story": story, "note": note});
+                if let Some(commit) = commit {
+                    body["commit"] = json!(commit);
+                }
+                if let Some(team) = team {
+                    body["team"] = json!(team);
+                }
+                if let Some(part) = part {
+                    body["part"] = json!(part);
+                }
+                (Kind::Verified, body)
             }
-            if let Some(team) = team {
-                body["team"] = json!(team);
-            }
-            if let Some(part) = part {
-                body["part"] = json!(part);
-            }
-            (Kind::Verified, body)
         }
         Command::RequestRead {
             story,
@@ -6585,6 +6618,9 @@ fn run(cli: Cli) -> Result<String, Box<dyn std::error::Error>> {
             out
         }
     };
+    if let Some(said) = also_said {
+        out["did"] = json!(said);
+    }
     if let Some(diff) = &submit_diff {
         out["diff"] = submit_diff_note(diff);
     }
@@ -6824,6 +6860,155 @@ fn merge_notes(
             std::thread::sleep,
         )
     }));
+}
+
+/// The verification in force on a story, or on its part (RAL-287).
+struct Settled {
+    /// The record it was made in.
+    seq: u64,
+    /// Every commit it covers.
+    commits: Vec<String>,
+    /// How many of the story's parts were submitted.
+    parts: usize,
+}
+
+/// The verification in force on `story`, or on its part `part`; `None` when it isn't verified or
+/// can't be read, which leaves the answer to the ledger. `Err` once the story is merged.
+fn settled(
+    backend: &Result<Backend, Box<dyn std::error::Error>>,
+    story: &str,
+    part: Option<u32>,
+) -> Result<Option<Settled>, String> {
+    let Ok(backend) = backend else {
+        return Ok(None);
+    };
+    let id = story.to_owned();
+    let Ok(shown) = backend.read_value(
+        &format!("/v1/stories/{}", encode(story)),
+        None,
+        &Page::default(),
+        move |ledger, page| views::stories(ledger, Some(&id), page),
+    ) else {
+        return Ok(None);
+    };
+    let detail = &shown["detail"];
+    let history = detail["history"].as_array().cloned().unwrap_or_default();
+    let of_part = |entry: &Value| entry["change"]["part"].as_u64() == part.map(u64::from);
+    let is = |entry: &Value, change: &str| entry["change"]["change"] == change;
+    let found = if part.is_some() {
+        // The part's newest record says where it stands.
+        let newest = history.iter().rev().find(|entry| {
+            of_part(entry)
+                && ["submit", "verify", "send_back"]
+                    .iter()
+                    .any(|c| is(entry, c))
+        });
+        newest.filter(|entry| is(entry, "verify"))
+    } else if detail["state"] == "verified" {
+        history.iter().rev().find(|entry| {
+            (is(entry, "verify") && of_part(entry))
+                || (is(entry, "correct") && entry["change"]["state"] == "verified")
+        })
+    } else {
+        None
+    };
+    let Some((entry, seq)) = found.and_then(|entry| Some((entry, entry["seq"].as_u64()?))) else {
+        return Ok(None);
+    };
+    if let Some(merged) = detail["merged_commit"].as_str() {
+        return Err(format!(
+            "{story} is already merged, at {merged}: file a new story for what's wrong"
+        ));
+    }
+    let also = match part {
+        Some(part) => &detail["part_list"][part.to_string()]["also_read"],
+        None => &detail["also_read"],
+    };
+    let commits = std::iter::once(&entry["change"]["commit"])
+        .chain(also.as_array().into_iter().flatten())
+        .filter_map(|commit| commit.as_str().map(str::to_owned))
+        .collect();
+    let parts: std::collections::BTreeSet<u64> = history
+        .iter()
+        .filter_map(|entry| entry["change"]["part"].as_u64())
+        .collect();
+    Ok(Some(Settled {
+        seq,
+        commits,
+        parts: parts.len(),
+    }))
+}
+
+/// The record that adds `commit` to a verification (RAL-287): the annotation RAL-67 made for it,
+/// which the ledger takes only from the verification's own credential and name.
+fn also_read(
+    settled: &Settled,
+    story: &str,
+    part: Option<u32>,
+    commit: &str,
+    note: &str,
+    reader: Option<String>,
+) -> Result<(Value, String), String> {
+    let seq = settled.seq;
+    let reader = reader.ok_or("--as or RALLY_NAME is needed to write")?;
+    if part.is_none() && settled.parts > 0 {
+        return Err(format!(
+            "{story} is in parts, so say which one you read again with --part <number>. For its \
+             close, use rally annotate --corrects {seq} --team {reader} --also-read {commit} \
+             --note \"...\""
+        ));
+    }
+    if settled
+        .commits
+        .iter()
+        .any(|had| had.eq_ignore_ascii_case(commit))
+    {
+        return Err(format!(
+            "record {seq} already covers {commit}, so there's nothing to add"
+        ));
+    }
+    let what = part.map_or_else(|| story.to_owned(), |part| format!("{story} part {part}"));
+    Ok((
+        json!({"change": "annotate", "corrects": seq, "team": reader, "note": note,
+               "also_read": [commit]}),
+        format!("{what} stays verified, and record {seq}'s verification now covers {commit} too"),
+    ))
+}
+
+/// The record that returns a verified story (RAL-287): the correction a verifier could already
+/// make, which the ledger refuses from anyone who claimed or submitted the story.
+fn return_verified(
+    settled: &Settled,
+    story: &str,
+    part: Option<u32>,
+    commit: Option<&str>,
+    note: &str,
+) -> Result<(Value, String), String> {
+    if let Some(part) = part {
+        return Err(format!(
+            "{story} part {part} is verified, and a verified part can't be returned alone. Tell \
+             the team what's wrong: its fix goes in another part or in the story's close. Once \
+             the whole story is verified, rally send-back {story} without --part returns it"
+        ));
+    }
+    // A correction's commit is only for one that verifies, so the note says what was read.
+    let note = commit.map_or_else(
+        || note.to_owned(),
+        |commit| format!("{note} (read at {commit})"),
+    );
+    let whole = if settled.parts > 0 {
+        ", as a whole and not one part of it"
+    } else {
+        ""
+    };
+    Ok((
+        json!({"change": "correct", "story": story, "corrects": settled.seq,
+               "state": "sent_back", "note": note}),
+        format!(
+            "{story} was verified and is now sent back{whole}: its team claims it again, then \
+             submits"
+        ),
+    ))
 }
 
 /// A story's newest submission's evidence, or its part `part`'s; empty if there's none.

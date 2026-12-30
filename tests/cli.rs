@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::process::{Command, Output};
 
 use rally::scratch_pg::{self, Database};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
 const OTHER_COMMIT: &str = "fedcba9876543210fedcba9876543210fedcba98";
@@ -2657,4 +2657,238 @@ fn a_reader_that_has_gone_is_not_a_fault() {
         let error = String::from_utf8_lossy(&out.stderr);
         assert!(error.contains("can't write the output"), "{error}");
     }
+}
+
+/// RAL-287: a verified story whose change moved is read again or returned with the commands a
+/// reader already knows, by nobody the ledger wouldn't already let, and never once it's merged.
+#[test]
+fn a_verified_story_is_read_again_or_returned_until_its_merged() {
+    let db = Ledger::new();
+    let (a, b, c) = ("a".repeat(40), "b".repeat(40), "c".repeat(40));
+    let evidence = |commit: &str| format!("me/app@{commit}");
+    ok(&db, "t", &["ready", "APP-1"]);
+    ok(&db, "t", &["claim", "APP-1", "--team", "t"]);
+    ok(
+        &db,
+        "t",
+        &[
+            "submit",
+            "APP-1",
+            "--team",
+            "t",
+            "--evidence",
+            &evidence(&a),
+        ],
+    );
+    ok(
+        &db,
+        "w",
+        &["verify", "APP-1", "--commit", &a, "--note", "read"],
+    );
+
+    // Another reader can't add to w's verification, nor can the team touch either.
+    for name in ["x", "t"] {
+        let args = ["verify", "APP-1", "--commit", &b, "--note", "read"];
+        let why = refused(&db, name, &args);
+        assert!(why.contains("verifier"), "{name}: {why}");
+    }
+    let own = refused(&db, "t", &["send-back", "APP-1", "--note", "no"]);
+    assert!(own.contains("APP-1"), "{own}");
+    assert_eq!(
+        ok(&db, "x", &["show", "APP-1", "--brief"])["state"],
+        "verified"
+    );
+
+    let added = ok(
+        &db,
+        "w",
+        &["verify", "APP-1", "--commit", &b, "--note", "moved"],
+    );
+    assert!(
+        added["did"].as_str().unwrap().contains("stays verified"),
+        "{added}"
+    );
+    let shown = ok(&db, "x", &["show", "APP-1"]);
+    assert_eq!(shown["detail"]["also_read"], json!([b]), "{shown}");
+    let twice = refused(
+        &db,
+        "w",
+        &["verify", "APP-1", "--commit", &b, "--note", "moved"],
+    );
+    assert!(twice.contains("already covers"), "{twice}");
+
+    // Any reader but its authors can return it, as with a story in review.
+    let args = [
+        "send-back",
+        "APP-1",
+        "--commit",
+        &c,
+        "--note",
+        "no longer fits",
+    ];
+    let returned = ok(&db, "x", &args);
+    assert!(
+        returned["did"].as_str().unwrap().contains("sent back"),
+        "{returned}"
+    );
+    let shown = ok(&db, "x", &["show", "APP-1"]);
+    assert_eq!(shown["detail"]["state"], "sent_back", "{shown}");
+    assert!(shown["detail"]["verified_commit"].is_null(), "{shown}");
+    let last = shown["detail"]["history"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap();
+    assert_eq!(
+        last["change"]["note"],
+        format!("no longer fits (read at {c})")
+    );
+
+    ok(&db, "t", &["claim", "APP-1", "--team", "t"]);
+    ok(
+        &db,
+        "t",
+        &[
+            "submit",
+            "APP-1",
+            "--team",
+            "t",
+            "--evidence",
+            &evidence(&c),
+        ],
+    );
+    ok(
+        &db,
+        "w",
+        &["verify", "APP-1", "--commit", &c, "--note", "read"],
+    );
+    ok(
+        &db,
+        "t",
+        &["merge", "APP-1", "--commit", &c, "--unconfirmed"],
+    );
+    for args in [
+        ["send-back", "APP-1", "--commit", &a, "--note", "no"],
+        ["verify", "APP-1", "--commit", &a, "--note", "no"],
+    ] {
+        let why = refused(&db, "w", &args);
+        assert!(why.contains("already merged"), "{why}");
+        assert!(why.contains("file a new story"), "{why}");
+    }
+}
+
+/// RAL-287, for a story in parts: a second read names its part, one part can't be returned alone,
+/// and returning the story says it's the whole of it.
+#[test]
+fn a_verified_story_in_parts_says_which_part_is_meant() {
+    let db = Ledger::new();
+    let commit = |c: &str| c.repeat(40);
+    let evidence = |c: &str| format!("me/app@{}", c.repeat(40));
+    ok(&db, "t", &["ready", "APP-2"]);
+    ok(&db, "t", &["claim", "APP-2", "--team", "t"]);
+    for (part, c) in [("1", "a"), ("2", "b")] {
+        let (evidence, commit) = (evidence(c), commit(c));
+        let submit = [
+            "submit",
+            "APP-2",
+            "--team",
+            "t",
+            "--evidence",
+            &evidence,
+            "--part",
+            part,
+        ];
+        ok(&db, "t", &submit);
+        let read = [
+            "verify", "APP-2", "--commit", &commit, "--note", "r", "--part", part,
+        ];
+        ok(&db, "w", &read);
+    }
+    let moved = commit("d");
+    let again = |part: &'static str| {
+        [
+            "verify", "APP-2", "--commit", &moved, "--note", "r", "--part", part,
+        ]
+    };
+    let other = refused(&db, "x", &again("2"));
+    assert!(other.contains("only the verifier"), "{other}");
+    let added = ok(&db, "w", &again("2"));
+    assert!(
+        added["did"]
+            .as_str()
+            .unwrap()
+            .starts_with("APP-2 part 2 stays"),
+        "{added}"
+    );
+    let shown = ok(&db, "x", &["show", "APP-2"]);
+    assert_eq!(
+        shown["detail"]["part_list"]["2"]["also_read"],
+        json!([moved]),
+        "{shown}"
+    );
+    assert!(
+        shown["detail"]["part_list"]["1"]["also_read"].is_null(),
+        "{shown}"
+    );
+    let twice = refused(&db, "w", &again("2"));
+    assert!(twice.contains("already covers"), "{twice}");
+    let alone = refused(
+        &db,
+        "w",
+        &["send-back", "APP-2", "--note", "no", "--part", "1"],
+    );
+    assert!(alone.contains("can't be returned alone"), "{alone}");
+
+    let close = commit("c");
+    ok(
+        &db,
+        "t",
+        &[
+            "submit",
+            "APP-2",
+            "--team",
+            "t",
+            "--evidence",
+            &evidence("c"),
+        ],
+    );
+    ok(
+        &db,
+        "w",
+        &["verify", "APP-2", "--commit", &close, "--note", "all"],
+    );
+    let which = refused(
+        &db,
+        "w",
+        &["verify", "APP-2", "--commit", &moved, "--note", "r"],
+    );
+    assert!(which.contains("--part <number>"), "{which}");
+    let returned = ok(
+        &db,
+        "w",
+        &["send-back", "APP-2", "--note", "no longer fits"],
+    );
+    assert!(
+        returned["did"].as_str().unwrap().contains("as a whole"),
+        "{returned}"
+    );
+    // Its parts stay read, so the team only closes it again.
+    ok(&db, "t", &["claim", "APP-2", "--team", "t"]);
+    ok(
+        &db,
+        "t",
+        &[
+            "submit",
+            "APP-2",
+            "--team",
+            "t",
+            "--evidence",
+            &evidence("d"),
+        ],
+    );
+    ok(
+        &db,
+        "w",
+        &["verify", "APP-2", "--commit", &moved, "--note", "all"],
+    );
 }
