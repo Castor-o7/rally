@@ -43,7 +43,7 @@ const MIN_FREE_BYTES: u64 = 512 * 1024 * 1024;
 const SOCKET_PATH_LIMIT: usize = 103;
 /// The viewer's credential, and the one for the person's own commands. No agent can take either.
 const VIEWER: &str = "viewer";
-const PERSON: &str = "you";
+pub const PERSON: &str = "you";
 /// The digest looks every 10 seconds, and waits longer after a failure.
 const DIGEST_LATE: Duration = Duration::from_secs(120);
 /// How many days' backups are kept.
@@ -175,6 +175,11 @@ struct Written {
 /// Starts what isn't running, and returns once every part answers. Safe to repeat.
 pub fn start(home: &Home) -> Result<Parts, String> {
     Set::new(home, &Programs::find()?).start()
+}
+
+/// The pairing for the person's own commands. There once [`start`] has run.
+pub fn person_pairing(home: &Home) -> PathBuf {
+    Set::new(home, &Programs::default()).pairing()
 }
 
 /// How each part is, quickly, starting nothing.

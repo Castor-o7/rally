@@ -31,7 +31,8 @@ use rally::window;
 struct Cli {
     #[command(flatten)]
     ledger: rally::store::LedgerFlags,
-    /// The pairing file. Defaults to ~/.config/rally/client.json.
+    /// The pairing file. Defaults to ~/.config/rally/client.json, or without one, to the Rally that
+    /// `rally` started. With RALLY_HOME set, it's that Rally's.
     #[arg(long, env = "RALLY_CONFIG")]
     config: Option<PathBuf>,
     /// The credential to record when writing directly with --db. The service sets its own.
@@ -4092,7 +4093,16 @@ fn config_path(config: Option<PathBuf>) -> Result<PathBuf, Box<dyn std::error::E
         }
         None => {
             let home = std::env::var_os("HOME").ok_or("HOME isn't set; use --config")?;
-            Ok(PathBuf::from(home).join(".config/rally/client.json"))
+            let by_hand = PathBuf::from(home).join(".config/rally/client.json");
+            // A hand-made setup keeps its own ledger, unless RALLY_HOME names a Rally. Anyone else
+            // has only the one that `rally` started.
+            let named = std::env::var_os(rally::home::HOME_ENV).is_some_and(|home| !home.is_empty());
+            let started = rally::parts::person_pairing(&rally::home::Home::from_env()?);
+            if named || (!by_hand.exists() && started.exists()) {
+                Ok(started)
+            } else {
+                Ok(by_hand)
+            }
         }
     }
 }
