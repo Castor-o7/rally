@@ -992,6 +992,39 @@ impl<'a> Set<'a> {
             ..saved
         };
         write_whole(&pairings.join(view::SETTINGS_FILE), &settings)?;
+        let Err(why) = self.run_viewer(written, &settings) else {
+            return Ok(());
+        };
+        // Settings given to `rally view` are remembered, so one the viewer can't start with would stop every start.
+        let own = view::Settings {
+            bind: settings.bind.clone(),
+            home: settings.home.clone(),
+            ..Default::default()
+        };
+        if own == settings {
+            return Err(why);
+        }
+        self.end(written, "viewer")?;
+        // If it fails without them too, they weren't why, and they stay.
+        self.run_viewer(written, &own)?;
+        let aside = (1..)
+            .map(|n| pairings.join(format!("view-settings.set-aside-{n}.json")))
+            .find(|path| !path.exists())
+            .ok_or("no name is left for the settings set aside")?;
+        write_whole(&aside, &settings)?;
+        write_whole(&pairings.join(view::SETTINGS_FILE), &own)?;
+        let reason = why.lines().last().unwrap_or_default().trim();
+        eprintln!(
+            "The dashboard started without the settings `rally view` was given, which are now in {}, because it \
+             couldn't start with them: {}.",
+            aside.display(),
+            reason.trim_start_matches("rally: ").trim_end_matches('.')
+        );
+        Ok(())
+    }
+
+    fn run_viewer(&self, written: &mut Written, settings: &view::Settings) -> Result<(), String> {
+        let pairings = self.pairings();
         let mut command = Command::new(&self.programs.rally);
         clean(&mut command)
             .arg("--config")
@@ -1007,7 +1040,7 @@ impl<'a> Set<'a> {
         let running = view::Running {
             pid: written.processes["viewer"].pid,
             build: view::build_id(crate::COMMIT, &self.programs.rally)?,
-            settings,
+            settings: settings.clone(),
         };
         write_whole(&pairings.join(view::RUN_FILE), &running)
     }
