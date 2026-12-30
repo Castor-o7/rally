@@ -1,0 +1,106 @@
+#!/usr/bin/env python3
+"""Writes the licences of everything linked into some of a workspace's programs (RAL-274).
+
+usage: licences.py <out-file> --source <url> --agpl <text> [--also <name>=<text>]... <package>...
+
+Run in the workspace. For each crate the programs link to: its name, version, licence and where it came from, then the
+licence files it was published with. A crate published without one is listed by its declared licence, and the standard
+AGPL, Apache and MIT texts are at the end. It fails on a crate that declares no licence.
+"""
+import argparse
+import json
+import pathlib
+import re
+import subprocess
+import sys
+
+MIT = """\
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the Software without restriction, including without limitation the
+rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit
+persons to whom the Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial portions of the
+Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE
+WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
+COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE."""
+
+ap = argparse.ArgumentParser()
+ap.add_argument("out")
+ap.add_argument("--source", required=True)
+ap.add_argument("--agpl", required=True)
+ap.add_argument("--also", action="append", default=[])
+ap.add_argument("package", nargs="+")
+args = ap.parse_args()
+
+
+def cargo(*what):
+    return subprocess.run(["cargo", *what], check=True, capture_output=True, text=True).stdout
+
+
+host = next(l.split()[1] for l in subprocess.run(["rustc", "-vV"], check=True, capture_output=True, text=True).stdout.splitlines() if l.startswith("host:"))
+# What's linked: not what only ran at build time.
+picked = [x for name in args.package for x in ("-p", name)]
+tree = cargo("tree", "--locked", *picked, "-e", "normal", "--target", host, "--prefix", "none", "-f", "{p}")
+linked = set()
+for line in tree.splitlines():
+    if m := re.match(r"(\S+) v(\S+)", line):
+        if "(proc-macro)" not in line:
+            linked.add((m[1], m[2]))
+
+CODE = {".rs", ".c", ".h", ".py", ".go", ".pl", ".js", ".sh"}
+names = re.compile(r"^(licen[cs]e|copying|copyright|notice|unlicense)", re.I)
+packages = json.loads(cargo("metadata", "--locked", "--format-version", "1"))["packages"]
+crates, texts, bare, apache = [], [], [], None
+for p in sorted(packages, key=lambda p: (p["name"], p["version"])):
+    if (p["name"], p["version"]) not in linked:
+        continue
+    where = pathlib.Path(p["manifest_path"]).parent
+    # In its subfolders too: a crate that brings C code keeps that code's licence beside it.
+    files = sorted(f for f in where.rglob("*") if names.match(f.name) and f.is_file() and f.suffix not in CODE)
+    if p["license_file"]:
+        files = sorted({*files, where / p["license_file"]})
+    if not p["license"] and not files:
+        sys.exit(f"licences: {p['name']} {p['version']} declares no licence")
+    source = re.sub(r"^(registry|git)\+", "", p["source"] or args.source)
+    if "crates.io-index" in source:
+        source = f"https://crates.io/crates/{p['name']}/{p['version']}"
+    title = f"{p['name']} {p['version']}: {p['license'] or 'see its text'}"
+    crates.append(f"{title}\n    {source}")
+    for f in files:
+        text = f.read_text(errors="replace").strip()
+        texts.append((f"{p['name']} {p['version']}, {f.relative_to(where)}", text))
+        if apache is None and "Apache License" in text[:300] and "END OF TERMS AND CONDITIONS" in text:
+            apache = text
+    if not files:
+        bare.append(title)
+if len(crates) != len(linked):
+    sys.exit(f"licences: {len(linked)} crates are linked, and cargo described {len(crates)}")
+
+for also in args.also:
+    name, _, path = also.partition("=")
+    texts.append((name, pathlib.Path(path).read_text().strip()))
+texts.append(("GNU Affero General Public License, version 3", pathlib.Path(args.agpl).read_text().strip()))
+texts.append(("MIT License", MIT))
+if apache:
+    texts.append(("Apache License, version 2.0", apache))
+
+# Many crates share a text word for word: give it once, under all their names.
+shared = {}
+for title, text in texts:
+    shared.setdefault(text, []).append(title)
+rule = "=" * 80
+out = [
+    f"{' and '.join(args.package)} are built from {args.source}",
+    "They include crates under the GNU Affero General Public License, so the programs as a whole are distributed under",
+    "it. Their complete source is at that address and those below, and Cargo.lock there names each exact version.",
+    "", rule, f"The {len(crates)} crates in them", rule, "", *crates,
+    "", rule, "Published without a licence file, so under the standard text of what they declare", rule, "", *bare,
+]
+for text, titles in shared.items():
+    out += ["", rule, *titles, rule, "", text]
+pathlib.Path(args.out).write_text("\n".join(out) + "\n")
+print(f"licences: {len(crates)} crates, {len(shared)} texts, {len(bare)} with no licence file of their own")
