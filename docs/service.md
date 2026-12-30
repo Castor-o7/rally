@@ -47,6 +47,8 @@ Records that end the rollback window, because a binary older than the one named 
 | a write's idempotency key (`source.request`), once `--request-keys` is on | not yet deployed | RAL-224 |
 | a submit's `diff`, once `--submit-diffs` is on | not yet deployed | RAL-226 |
 | a `merge` with `on_behalf` (`rally merge --on-behalf`) | not yet deployed | RAL-262 |
+| an `answer` from the dashboard, once `--answers` is on | not yet deployed | RAL-284 |
+| a pairing marked `viewer` in the state folder's `machines.json`: not a record, but an older build refuses the whole file, so nobody can connect until it's revoked with the newer one | not yet deployed | RAL-284 |
 
 Before rolling back to a binary older than the story that added one, check that none has been written.
 
@@ -265,7 +267,9 @@ export RALLY_NAME=<who you are>
 rally show
 ```
 
-`rally add-machine viewer --read-only --address <LAN address>:6300 --out viewer.pair` makes a credential that can read but not write. `rally revoke <name>`
+`rally add-machine viewer --read-only --address <LAN address>:6300 --out viewer.pair` makes a credential that can read but not write. With `--viewer` instead of `--read-only`, it's the dashboard's
+([inbox.md](inbox.md), RAL-284): it reads, and the person can tick inbox items off and answer them there, and it can
+write nothing else. `rally revoke <name>`
 stops a token working straight away. Don't expose the port to the open internet.
 
 ## What's enforced

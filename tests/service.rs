@@ -5261,3 +5261,98 @@ fn only_a_submit_says_whether_its_diff_was_recorded() {
     assert_eq!(submit["diff_recorded"], false, "{submit}");
     assert!(submit["diff"]["unread"].is_string(), "{submit}");
 }
+
+/// RAL-284: the person's answers come only from the dashboard's own pairing, which writes nothing
+/// but an answer and a tick, and only once the service is started with `--answers`.
+#[test]
+fn only_the_dashboards_pairing_answers_and_it_writes_nothing_else() {
+    // The dashboard's pairing, as its file on the host marks it.
+    let dashboard = |service: &Service| {
+        let pairing = service.add("dashboard", false);
+        let path = service.state_dir().join("machines.json");
+        let mut machines: Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(machines["dashboard"].get("viewer").is_none(), "{machines}");
+        machines["dashboard"]["viewer"] = json!(true);
+        std::fs::write(&path, machines.to_string()).unwrap();
+        pairing
+    };
+    let ask = |note: &str| json!({"change": "block", "team": "rally", "on_team": "operator", "note": note});
+    let answer = |item: u64, text: &str| json!({"change": "answer", "item": item, "text": text, "via": "dashboard"});
+
+    let plain = start();
+    let a1 = plain.add("a1", false);
+    let page = dashboard(&plain);
+    assert_eq!(write(&a1, "rally", "declared", ask("may we?")).status, 200);
+    let early = write(&page, "operator", "declared", answer(1, "yes"));
+    assert_eq!(early.status, 400, "{}", early.body);
+    assert!(early.body.contains("--answers"), "{}", early.body);
+
+    let mut limits = GENEROUS.to_vec();
+    limits.push("--answers");
+    let taking = start_with(&limits);
+    let a1 = taking.add("a1", false);
+    let page = dashboard(&taking);
+    let whoami: Value = serde_json::from_str(&call(&page, "GET", "/v1/whoami", None).body).unwrap();
+    assert_eq!(whoami["answers"], true, "{whoami}");
+    assert_eq!(whoami["viewer"], true, "{whoami}");
+    assert_eq!(write(&a1, "rally", "declared", ask("may we?")).status, 200);
+    assert_eq!(
+        write(&a1, "rally", "declared", ask("which one?")).status,
+        200
+    );
+
+    // An agent's pairing can't, under any name, nor by backfilling it.
+    let backfilled = json!({"change": "backfill", "approximate": false, "backing": "x",
+                            "entry": answer(1, "yes")});
+    for body in [answer(1, "yes"), backfilled] {
+        let refused = write(&a1, "operator", "declared", body);
+        assert_eq!(refused.status, 403, "{}", refused.body);
+    }
+
+    let first = write(&page, "operator", "declared", answer(1, "yes"));
+    assert_eq!(first.status, 200, "{}", first.body);
+    let again = write(&page, "operator", "declared", answer(1, "yes"));
+    assert_eq!(again.status, 409, "{}", again.body);
+    assert!(
+        again.body.contains("already given, at record 3"),
+        "{}",
+        again.body
+    );
+    let corrected = write(&page, "operator", "declared", answer(1, "no, wait"));
+    assert_eq!(corrected.status, 200, "{}", corrected.body);
+    let all: Value = serde_json::from_str(&call(&a1, "GET", "/v1/inbox/all", None).body).unwrap();
+    let row = all["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["seq"] == 1)
+        .unwrap();
+    assert_eq!(row["answer"]["text"], "no, wait", "{row}");
+    assert_eq!(row["answer"]["replaced"], 1, "{row}");
+    assert_eq!(row["closed"]["via"], "dashboard", "{row}");
+    assert_eq!(all["open"], 1, "{all}");
+
+    // A tick is its only other write.
+    let tick = json!({"change": "unblock", "blocker": 2, "note": "ticked in the viewer",
+                      "answer": {"from": "direct"}});
+    let mut words = tick.clone();
+    words["note"] = json!("go ahead");
+    for body in [
+        json!({"change": "ready", "story": "RAL-1"}),
+        json!({"change": "open_rally", "name": "x", "projects": ["RAL"], "teams": ["a"]}),
+        json!({"change": "operator_item", "item": "notice", "team": "rally", "note": "x"}),
+        json!({"change": "standing", "standing": "grant", "team": "rally", "note": "x",
+               "scope": "all", "given": {"from": "direct"}}),
+        words,
+    ] {
+        let refused = write(&page, "operator", "declared", body.clone());
+        assert_eq!(refused.status, 403, "{body}: {}", refused.body);
+    }
+    let kind = write(&page, "operator", "verified", answer(2, "yes"));
+    assert_eq!(kind.status, 403, "{}", kind.body);
+    let broadcast = call(&page, "POST", "/v1/rally/broadcast", Some("{}"));
+    assert_eq!(broadcast.status, 403, "{}", broadcast.body);
+    let ticked = write(&page, "operator", "declared", tick);
+    assert_eq!(ticked.status, 200, "{}", ticked.body);
+}
