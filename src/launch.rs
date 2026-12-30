@@ -1,0 +1,858 @@
+//! Bare `rally`, and `begin`, `attach`, `status` and `stop` (RAL-273): the agents' sessions.
+//!
+//! Each agent is Claude Code in a session of Rally's own tmux server, whose socket is in Rally's
+//! home, so the person's own tmux is never touched. Closing a window only hides a session. What is
+//! running is asked of tmux each time, never remembered, so nothing is started twice.
+//!
+//! Agents start with Claude Code's normal permission prompts, and nothing is typed into a session.
+
+use std::io::{IsTerminal as _, Write as _};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
+
+use crate::home::{HOME_ENV, Home};
+use crate::settings::{Lamplighter, MAX_TEAMS, Settings};
+use crate::terminal::{self, Desktop};
+use crate::{parts, setup};
+
+pub const WATCHMAN: &str = "watchman";
+pub const LAMPLIGHTER: &str = "lamplighter";
+
+/// Set for every agent, and so for every command one runs.
+pub const AGENT_ENV: &str = "RALLY_AGENT";
+
+const ROLES: [(&str, &str); 3] = [
+    (WATCHMAN, include_str!("../roles/watchman.md")),
+    (LAMPLIGHTER, include_str!("../roles/lamplighter.md")),
+    ("team", include_str!("../roles/team.md")),
+];
+
+const FIRST_LINE: &str = "Start, as your role says.";
+const RESUMED_LINE: &str =
+    "Rally was stopped and has been started again. Look at where things stand, then carry on.";
+
+/// Rally's own tmux server: one line at the bottom, the mouse scrolls, and a session whose program
+/// failed stays, so its last words can be read.
+const TMUX_CONF: &str = r##"set -g default-terminal "tmux-256color"
+set -as terminal-features ",*:RGB"
+set -g mouse on
+set -g history-limit 50000
+set -g focus-events on
+set -g extended-keys on
+set -s escape-time 10
+set -g window-size latest
+set -g remain-on-exit failed
+set -g set-titles on
+set -g set-titles-string "Rally: #{session_name}"
+set -g status-style "bg=default,fg=default,dim"
+set -g status-left " Rally: #{session_name} "
+set -g status-left-length 40
+set -g status-right " closing this window leaves it running; `rally stop` ends it "
+set -g status-right-length 70
+set -g window-status-format ""
+set -g window-status-current-format ""
+"##;
+
+/// The project now being worked on, in `sessions/project.json`.
+#[derive(Serialize, Deserialize)]
+struct Running {
+    project: PathBuf,
+}
+
+/// One session tmux has.
+#[derive(Debug, PartialEq, Eq)]
+struct Session {
+    name: String,
+    /// Its program ended badly, and it only shows the last words.
+    dead: bool,
+    /// Someone has it on a screen.
+    shown: bool,
+}
+
+fn team(number: u8) -> String {
+    format!("team-{number}")
+}
+
+fn team_number(name: &str) -> Option<u8> {
+    name.strip_prefix("team-")?
+        .parse()
+        .ok()
+        .filter(|number| (1..=MAX_TEAMS).contains(number))
+}
+
+// ---- The commands ----
+
+/// Bare `rally`, typed in a terminal.
+pub fn start(home: &Home) -> Result<(), String> {
+    not_from_an_agent("`rally`")?;
+    let here = project_here()?;
+    // Before the lock: the person may take their time over the questions.
+    let settings = match Settings::load(home)? {
+        Some(settings) => settings,
+        None => match setup::run(home, None)? {
+            Some(settings) => settings,
+            None => return Ok(()),
+        },
+    };
+    let project = {
+        let _lock = Lock::take(home)?;
+        let tmux = Tmux::new(home)?;
+        let project = match tmux.sessions()?.is_empty() {
+            true => here.clone(),
+            false => running(home)?.unwrap_or_else(|| here.clone()),
+        };
+        println!("Starting Rally in {} …", project.display());
+        let found = parts::start(home)?;
+        if let Some(viewer) = found.viewer {
+            println!("The dashboard is at {viewer}");
+        }
+        save_running(home, &project)?;
+        ensure(home, &tmux, &project, WATCHMAN)?;
+        project
+    };
+    if project != here {
+        println!(
+            "\nRally is already working in {}, so that is what opens now.\n\
+             To work in this folder instead: `rally stop`, then `rally` here.",
+            project.display()
+        );
+        print!("Press Enter to go on. ");
+        let _ = std::io::stdout().flush();
+        let _ = std::io::stdin().read_line(&mut String::new());
+    }
+    let app = window_app(&settings)?;
+    if settings.lamplighter == Lamplighter::Background || app.is_none() {
+        println!("The Lamplighter runs out of sight: `rally attach lamplighter` shows it.");
+    }
+    if !light(home, &settings, &project)? {
+        // The first time in a folder, Claude Code asks whether to trust it. One yes, to the
+        // Watchman, covers every session after it; asked in a hidden one, no one would see it.
+        let (home, settings, project) = (home.clone(), settings.clone(), project.clone());
+        std::thread::spawn(move || {
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                match light(&home, &settings, &project) {
+                    Ok(false) => {}
+                    Ok(true) => break,
+                    Err(why) => {
+                        // The Watchman is on this screen, so it goes to a file.
+                        if let Ok(log) = home.log("launch") {
+                            let _ = std::fs::write(log, format!("the Lamplighter: {why}\n"));
+                        }
+                        break;
+                    }
+                }
+            }
+        });
+    }
+    attach(home, WATCHMAN)
+}
+
+/// Starts the Lamplighter, and its window, once the Watchman's conversation has begun. `false`: it
+/// hasn't yet.
+fn light(home: &Home, settings: &Settings, project: &Path) -> Result<bool, String> {
+    let id = home
+        .sessions()?
+        .join(slug(project))
+        .join(format!("{WATCHMAN}.id"));
+    if !std::fs::read_to_string(id).is_ok_and(|id| has_conversation(id.trim())) {
+        return Ok(false);
+    }
+    let _lock = Lock::take(home)?;
+    let tmux = Tmux::new(home)?;
+    if !tmux
+        .sessions()?
+        .iter()
+        .any(|session| session.name == WATCHMAN)
+    {
+        return Ok(true); // Stopped meanwhile.
+    }
+    ensure(home, &tmux, project, LAMPLIGHTER)?;
+    if settings.lamplighter == Lamplighter::Window {
+        show(home, &tmux, settings, &[LAMPLIGHTER.to_owned()])?;
+    }
+    Ok(true)
+}
+
+/// Shows one session in this terminal, until it's detached or ends.
+pub fn attach(home: &Home, who: &str) -> Result<(), String> {
+    let tmux = Tmux::new(home)?;
+    let sessions = tmux.sessions()?;
+    if !sessions.iter().any(|session| session.name == who) {
+        let running: Vec<&str> = sessions.iter().map(|s| s.name.as_str()).collect();
+        return Err(if running.is_empty() {
+            "Rally isn't running. Type `rally` to start it.".to_owned()
+        } else {
+            format!(
+                "{who:?} isn't running. Running now: {}.",
+                running.join(", ")
+            )
+        });
+    }
+    let status = tmux
+        .command()
+        // Typed inside the person's own tmux, this one opens inside it.
+        .env_remove("TMUX")
+        .args(["attach-session", "-t", &format!("={who}")])
+        .status()
+        .map_err(|why| format!("couldn't run tmux: {why}"))?;
+    if !status.success() {
+        return Err(format!("couldn't show {who} here"));
+    }
+    if tmux.sessions()?.iter().any(|session| session.name == who) {
+        println!("{who} is still running. `rally` shows Rally again; `rally stop` stops it.");
+    }
+    Ok(())
+}
+
+/// The Watchman's `rally begin`: the rally in the ledger, then a terminal for each team.
+pub fn begin(
+    home: &Home,
+    open: Option<(&str, &[String])>,
+    teams: Option<u8>,
+) -> Result<Value, String> {
+    let _lock = Lock::take(home)?;
+    let settings = Settings::load(home)?.unwrap_or_default();
+    let tmux = Tmux::new(home)?;
+    let project = match running(home)? {
+        Some(project) if !tmux.sessions()?.is_empty() => project,
+        _ => return Err("Rally isn't running. The person starts it by typing `rally`.".to_owned()),
+    };
+    let count = teams.unwrap_or(settings.teams);
+    if !(1..=MAX_TEAMS).contains(&count) {
+        return Err(format!("the number of teams must be 1 to {MAX_TEAMS}"));
+    }
+    git(&project, &["rev-parse", "--verify", "HEAD^{commit}"]).map_err(|_| {
+        format!(
+            "teams each work in their own copy of a git repository, and {} isn't one with a \
+             commit in it yet. Ask the person whether to make one.",
+            project.display()
+        )
+    })?;
+    let names: Vec<String> = (1..=count).map(team).collect();
+    let opened = match open {
+        Some((name, projects)) => open_rally(name, projects, &names)?,
+        None => json!("not asked for"),
+    };
+    let mut started = Vec::new();
+    for name in &names {
+        if ensure(home, &tmux, &project, name)? {
+            started.push(name.clone());
+        }
+    }
+    let windows = show(home, &tmux, &settings, &names)?;
+    Ok(json!({
+        "rally": opened,
+        "teams": names,
+        "started": started,
+        "windows_opened": windows,
+        "to_see_one": "the person types `rally attach <team>` in a terminal",
+    }))
+}
+
+/// What is running, for `rally status`.
+pub fn status(home: &Home) -> Result<Value, String> {
+    let sessions = Tmux::new(home)?.sessions()?;
+    let agents: Vec<Value> = sessions
+        .iter()
+        .map(|s| json!({"name": s.name, "ok": !s.dead, "on_a_screen": s.shown}))
+        .collect();
+    let parts: Vec<Value> = parts::health(home)
+        .into_iter()
+        .map(|part| json!({"name": part.name, "ok": part.ok, "detail": part.detail}))
+        .collect();
+    Ok(json!({
+        "running": !sessions.is_empty(),
+        "project": if sessions.is_empty() { None } else { running(home)? },
+        "agents": agents,
+        "parts": parts,
+    }))
+}
+
+/// [`status`] for a person.
+pub fn status_words(status: &Value) -> String {
+    let rows = |of: &str| status[of].as_array().cloned().unwrap_or_default();
+    let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
+    let mut out = if status["running"] == json!(true) {
+        format!("Rally is running in {}\n", text(&status["project"]))
+    } else {
+        "Rally isn't running. Type `rally` to start it.\n".to_owned()
+    };
+    for agent in rows("agents") {
+        let how = match (
+            agent["ok"] == json!(true),
+            agent["on_a_screen"] == json!(true),
+        ) {
+            (false, _) => "stopped with an error; `rally` starts it again",
+            (true, true) => "running, on a screen",
+            (true, false) => "running, hidden",
+        };
+        out += &format!("  {:<14}{how}\n", text(&agent["name"]));
+    }
+    for part in rows("parts") {
+        let mark = if part["ok"] == json!(true) {
+            "ok"
+        } else {
+            "NOT OK"
+        };
+        out += &format!(
+            "  {:<14}{mark}: {}\n",
+            text(&part["name"]),
+            text(&part["detail"])
+        );
+    }
+    out
+}
+
+/// Ends the teams' sessions, or everything. Nothing recorded is lost, and each agent's
+/// conversation carries on at the next start.
+pub fn stop(home: &Home, only_teams: bool) -> Result<String, String> {
+    if !only_teams {
+        // Its own session would end halfway through.
+        not_from_an_agent("`rally stop`")?;
+    }
+    let _lock = Lock::take(home)?;
+    let tmux = Tmux::new(home)?;
+    let mut ended = Vec::new();
+    for session in tmux.sessions()? {
+        if !only_teams || team_number(&session.name).is_some() {
+            tmux.run(&["kill-session", "-t", &format!("={}", session.name)])?;
+            ended.push(session.name);
+        }
+    }
+    if !only_teams {
+        parts::stop(home)?;
+    }
+    Ok(match (ended.is_empty(), only_teams) {
+        (true, _) => "Nothing was running.".to_owned(),
+        (false, true) => format!("Closed {}.", ended.join(", ")),
+        (false, false) => {
+            "Rally is stopped. Everything it recorded is kept; `rally` starts it again.".to_owned()
+        }
+    })
+}
+
+fn not_from_an_agent(what: &str) -> Result<(), String> {
+    match std::env::var(AGENT_ENV) {
+        Ok(who) if !who.is_empty() => Err(format!(
+            "{what} is for the person to type in a terminal of their own, and this is {who}'s \
+             session. Ask them."
+        )),
+        _ => Ok(()),
+    }
+}
+
+// ---- One agent ----
+
+/// Starts `who` unless it's running. `true`: it wasn't.
+fn ensure(home: &Home, tmux: &Tmux, project: &Path, who: &str) -> Result<bool, String> {
+    if let Some(session) = tmux.sessions()?.into_iter().find(|s| s.name == who) {
+        if !session.dead {
+            return Ok(false);
+        }
+        tmux.run(&["kill-session", "-t", &format!("={who}")])?;
+    }
+    let claude = terminal::find("claude")
+        .ok_or("Claude Code isn't installed, or `claude` isn't on the PATH. See https://claude.com/claude-code")?;
+    let ours = home.sessions()?.join(slug(project));
+    std::fs::create_dir_all(&ours)
+        .map_err(|why| format!("can't make {}: {why}", ours.display()))?;
+    let folder = match team_number(who) {
+        Some(_) => worktree(home, project, who)?,
+        None => project.to_owned(),
+    };
+    let role = ours.join(format!("{who}.md"));
+    let settings = Settings::load(home)?.unwrap_or_default();
+    write(&role, &role_text(who, project, settings.teams)?)?;
+    let wiring = parts::wiring(home, who)?;
+
+    let id_file = ours.join(format!("{who}.id"));
+    let earlier = std::fs::read_to_string(&id_file)
+        .ok()
+        .map(|id| id.trim().to_owned())
+        .filter(|id| has_conversation(id));
+    let (which, id, line) = match earlier {
+        Some(id) => ("--resume", id, RESUMED_LINE),
+        None => ("--session-id", uuid::Uuid::new_v4().to_string(), FIRST_LINE),
+    };
+    write(&id_file, &id)?;
+
+    let mut run = tmux.command();
+    run.args([
+        "new-session",
+        "-d",
+        "-s",
+        who,
+        "-x",
+        "200",
+        "-y",
+        "50",
+        "-c",
+    ])
+    .arg(&folder);
+    let mut env = vec![
+        (HOME_ENV.to_owned(), home.root().display().to_string()),
+        (AGENT_ENV.to_owned(), who.to_owned()),
+        ("PATH".to_owned(), path_with_rally()?),
+    ];
+    env.extend(wiring.env);
+    for (name, value) in env {
+        run.args(["-e", &format!("{name}={value}")]);
+    }
+    run.arg("--").arg(claude);
+    if let Some(config) = wiring.mcp_config {
+        // First: it takes every word up to the next option.
+        run.arg("--mcp-config").arg(config);
+    }
+    if let Some(settings) = wiring.settings {
+        run.arg("--settings").arg(settings);
+    }
+    run.args(["--name", who, which, &id])
+        .arg("--append-system-prompt-file")
+        .arg(&role)
+        .arg(line);
+    let out = run
+        .output()
+        .map_err(|why| format!("couldn't run tmux: {why}"))?;
+    if out.status.success() {
+        Ok(true)
+    } else {
+        Err(format!(
+            "couldn't start {who}: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ))
+    }
+}
+
+fn window_app(settings: &Settings) -> Result<Option<&'static str>, String> {
+    let has = |program: &str| terminal::find(program).is_some();
+    terminal::choose(&settings.terminal, &Desktop::here(), has)
+}
+
+/// Opens a window for each of `names` that no screen shows, and gives those it opened: none when
+/// there's nowhere to open one.
+fn show(
+    home: &Home,
+    tmux: &Tmux,
+    settings: &Settings,
+    names: &[String],
+) -> Result<Vec<String>, String> {
+    let sessions = tmux.sessions()?;
+    let hidden: Vec<&String> = names
+        .iter()
+        .filter(|name| sessions.iter().any(|s| s.name == **name && !s.shown))
+        .collect();
+    let Some(app) = window_app(settings)? else {
+        return Ok(Vec::new());
+    };
+    let rally = std::env::current_exe().map_err(|why| why.to_string())?;
+    let scratch = home.sessions()?;
+    for name in &hidden {
+        // Through `env`: some apps run the command from a server with an environment of its own.
+        let command = [
+            "env".to_owned(),
+            format!("{HOME_ENV}={}", home.root().display()),
+            rally.display().to_string(),
+            "attach".to_owned(),
+            (*name).clone(),
+        ];
+        terminal::open(app, name, &command, &scratch)?;
+    }
+    Ok(hidden.into_iter().cloned().collect())
+}
+
+/// A role file with its slots filled in. One left over is a mistake in the file.
+fn role_text(who: &str, project: &Path, teams: u8) -> Result<String, String> {
+    let kind = team_number(who).map_or(who, |_| "team");
+    let text = ROLES
+        .iter()
+        .find(|(name, _)| *name == kind)
+        .map(|(_, text)| *text)
+        .ok_or_else(|| format!("there's no agent called {who:?}"))?;
+    let github =
+        git(project, &["remote", "get-url", "origin"]).is_ok_and(|url| url.contains("github.com"));
+    let (head, evidence) = if github {
+        ("`rally head`", "--evidence \"<what `rally head` printed>\"")
+    } else {
+        (
+            "`git rev-parse HEAD`",
+            "--not-checkable --evidence \"commit <full commit>\"",
+        )
+    };
+    Ok(text
+        .replace("{{TEAM}}", who)
+        .replace("{{TEAMS}}", &teams.to_string())
+        .replace("{{PROJECT_DIR}}", &project.display().to_string())
+        .replace("{{HEAD}}", head)
+        .replace("{{EVIDENCE}}", evidence))
+}
+
+/// Whether Claude Code has saved a conversation with this id. Without one, resuming would fail.
+fn has_conversation(id: &str) -> bool {
+    let config = std::env::var_os("CLAUDE_CONFIG_DIR")
+        .map(PathBuf::from)
+        .or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".claude")));
+    let file = format!("{id}.jsonl");
+    config
+        .and_then(|config| std::fs::read_dir(config.join("projects")).ok())
+        .is_some_and(|dirs| dirs.flatten().any(|dir| dir.path().join(&file).is_file()))
+}
+
+/// The `PATH` with this very `rally` first, so an agent never runs another one.
+fn path_with_rally() -> Result<String, String> {
+    let rally = std::env::current_exe().map_err(|why| why.to_string())?;
+    let mut dirs: Vec<PathBuf> = rally.parent().map(Path::to_owned).into_iter().collect();
+    dirs.extend(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    ));
+    std::env::join_paths(dirs)
+        .map_err(|why| why.to_string())?
+        .into_string()
+        .map_err(|_| "the PATH isn't text".to_owned())
+}
+
+// ---- The project ----
+
+/// The folder `rally` was typed in, or the top of the git repository it's in.
+fn project_here() -> Result<PathBuf, String> {
+    let here =
+        std::env::current_dir().map_err(|why| format!("can't tell which folder this is: {why}"))?;
+    Ok(git(&here, &["rev-parse", "--show-toplevel"]).map_or(here, PathBuf::from))
+}
+
+/// A folder name for a project: its own, and enough of its path's hash to be the only one.
+fn slug(project: &Path) -> String {
+    let name: String = project
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .take(40)
+        .collect();
+    format!("{name}-{}", short_hash(project))
+}
+
+fn short_hash(path: &Path) -> String {
+    hex::encode(&Sha256::digest(path.as_os_str().as_encoded_bytes())[..4])
+}
+
+/// The team's own worktree, made at the project's newest commit the first time.
+fn worktree(home: &Home, project: &Path, who: &str) -> Result<PathBuf, String> {
+    let path = home.worktrees()?.join(slug(project)).join(who);
+    if path.join(".git").exists() {
+        return Ok(path);
+    }
+    let text = path.display().to_string();
+    // Forced only past a worktree git still lists here and whose folder is gone.
+    git(
+        project,
+        &["worktree", "add", "--force", "--detach", &text, "HEAD"],
+    )
+    .map(|_| path)
+    .map_err(|why| format!("couldn't make {who}'s copy of the project: {why}"))
+}
+
+fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .map_err(|why| format!("couldn't run git: {why}"))?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_owned())
+    }
+}
+
+fn running(home: &Home) -> Result<Option<PathBuf>, String> {
+    let path = home.sessions()?.join("project.json");
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(why) if why.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(why) => return Err(format!("can't read {}: {why}", path.display())),
+    };
+    serde_json::from_str::<Running>(&text)
+        .map(|running| Some(running.project))
+        .map_err(|why| format!("{} can't be read: {why}", path.display()))
+}
+
+fn save_running(home: &Home, project: &Path) -> Result<(), String> {
+    let running = Running {
+        project: project.to_owned(),
+    };
+    let text = serde_json::to_string(&running).map_err(|why| why.to_string())?;
+    write(&home.sessions()?.join("project.json"), &text)
+}
+
+fn write(path: &Path, text: &str) -> Result<(), String> {
+    crate::access::write_private(path, text.as_bytes()).map_err(|why| why.to_string())
+}
+
+// ---- The ledger ----
+
+/// Opens the rally, through this same program, as whoever ran `begin`. One that is already open
+/// under the same name is left as it is.
+fn open_rally(name: &str, projects: &[String], teams: &[String]) -> Result<Value, String> {
+    let rallies = ledger(&["rallies".to_owned()])?;
+    let open = &rallies["open"];
+    if !open.is_null() {
+        return if open["name"] == json!(name) {
+            Ok(json!("already open"))
+        } else {
+            Err(format!(
+                "the rally {} is still open: close it with `rally close-rally`, or use its name",
+                open["name"]
+            ))
+        };
+    }
+    let mut args = vec!["open-rally".to_owned(), format!("--name={name}")];
+    args.extend(
+        projects
+            .iter()
+            .map(|project| format!("--project={project}")),
+    );
+    args.extend(teams.iter().map(|team| format!("--team={team}")));
+    ledger(&args)?;
+    Ok(json!("opened"))
+}
+
+fn ledger(args: &[String]) -> Result<Value, String> {
+    let rally = std::env::current_exe().map_err(|why| why.to_string())?;
+    let out = Command::new(rally)
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|why| why.to_string())?;
+    if !out.status.success() {
+        let why = String::from_utf8_lossy(&out.stderr);
+        return Err(why.trim().trim_start_matches("rally: ").to_owned());
+    }
+    serde_json::from_slice(&out.stdout).map_err(|why| format!("the ledger's answer: {why}"))
+}
+
+// ---- tmux ----
+
+struct Tmux {
+    program: PathBuf,
+    socket: PathBuf,
+    conf: PathBuf,
+}
+
+impl Tmux {
+    fn new(home: &Home) -> Result<Self, String> {
+        let sessions = home.sessions()?;
+        let conf = sessions.join("tmux.conf");
+        if std::fs::read_to_string(&conf).ok().as_deref() != Some(TMUX_CONF) {
+            write(&conf, TMUX_CONF)?;
+        }
+        Ok(Self {
+            program: tmux_program()?,
+            socket: socket(&sessions)?,
+            conf,
+        })
+    }
+
+    /// tmux with nothing of the session `rally` was typed in: its server hands its own environment
+    /// to every agent.
+    fn command(&self) -> Command {
+        let mut command = Command::new(&self.program);
+        for (name, _) in std::env::vars_os() {
+            if name.to_str().is_some_and(is_another_session_s) {
+                command.env_remove(&name);
+            }
+        }
+        command
+            .arg("-f")
+            .arg(&self.conf)
+            .arg("-S")
+            .arg(&self.socket);
+        command
+    }
+
+    fn run(&self, args: &[&str]) -> Result<String, String> {
+        let out = self
+            .command()
+            .args(args)
+            .output()
+            .map_err(|why| format!("couldn't run tmux: {why}"))?;
+        if out.status.success() {
+            Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        } else {
+            Err(String::from_utf8_lossy(&out.stderr).trim().to_owned())
+        }
+    }
+
+    /// The sessions there are; none when the server isn't running.
+    fn sessions(&self) -> Result<Vec<Session>, String> {
+        const FORMAT: &str = "#{session_name} #{pane_dead} #{session_attached}";
+        match self.run(&["list-panes", "-a", "-F", FORMAT]) {
+            Ok(text) => Ok(text.lines().filter_map(session).collect()),
+            // The last: a server whose last session has just ended, on its way out.
+            Err(why)
+                if [
+                    "no server running",
+                    "error connecting",
+                    "no current target",
+                    "server exited",
+                ]
+                .iter()
+                .any(|none| why.contains(none)) =>
+            {
+                Ok(Vec::new())
+            }
+            Err(why) => Err(format!("tmux can't say what's running: {why}")),
+        }
+    }
+}
+
+fn session(line: &str) -> Option<Session> {
+    let mut words = line.split(' ');
+    Some(Session {
+        name: words.next().filter(|name| !name.is_empty())?.to_owned(),
+        dead: words.next()? == "1",
+        shown: words.next()? != "0",
+    })
+}
+
+/// Variables that tie a program to the Claude Code session, Marshal or Rally it was started from.
+/// The person's own choices, such as `CLAUDE_CONFIG_DIR` or a sign-in token, aren't among them.
+fn is_another_session_s(name: &str) -> bool {
+    const CLAUDE: [&str; 9] = [
+        "CLAUDECODE",
+        "CLAUDE_PID",
+        "CLAUDE_EFFORT",
+        "CLAUDE_CODE_ENTRYPOINT",
+        "CLAUDE_CODE_EXECPATH",
+        "CLAUDE_CODE_SSE_PORT",
+        "CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS",
+        "AI_AGENT",
+        "TMUX_PANE",
+    ];
+    CLAUDE.contains(&name)
+        || [
+            "CLAUDE_CODE_SESSION_",
+            "CLAUDE_CODE_CHILD_",
+            "CLAUDE_CODE_MESSAGING_",
+        ]
+        .iter()
+        .chain(&["MARSHAL_", "MYKO_", "RALLY_"])
+        .any(|start| name.starts_with(start))
+}
+
+/// The tmux shipped beside `rally`, or else the one on the `PATH`.
+fn tmux_program() -> Result<PathBuf, String> {
+    std::env::current_exe()
+        .ok()
+        .and_then(|rally| Some(rally.canonicalize().ok()?.parent()?.join("libexec/tmux")))
+        .filter(|path| terminal::is_program(path))
+        .or_else(|| terminal::find("tmux"))
+        .ok_or_else(|| "Rally needs tmux, and it isn't installed".to_owned())
+}
+
+/// The socket, in Rally's home, or in a short private folder when that path is too long for one:
+/// macOS allows 104 bytes.
+fn socket(sessions: &Path) -> Result<PathBuf, String> {
+    let path = sessions.join("tmux.sock");
+    if path.as_os_str().len() < 100 {
+        return Ok(path);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
+        let me = rustix::process::getuid().as_raw();
+        let dir = PathBuf::from(format!("/tmp/rally-{me}"));
+        match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+            Err(why) if why.kind() != std::io::ErrorKind::AlreadyExists => {
+                return Err(format!("can't make {}: {why}", dir.display()));
+            }
+            _ => {}
+        }
+        // Anyone can make a name in /tmp first.
+        let meta = std::fs::symlink_metadata(&dir).map_err(|why| why.to_string())?;
+        if !meta.is_dir() || meta.uid() != me || meta.mode() & 0o077 != 0 {
+            return Err(format!("{} isn't a private folder of yours", dir.display()));
+        }
+        Ok(dir.join(format!("{}.sock", short_hash(sessions))))
+    }
+    #[cfg(not(unix))]
+    Err("Rally runs on Linux and macOS".to_owned())
+}
+
+/// Held while sessions are started or stopped, so two `rally`s typed at once start one of each.
+struct Lock(#[allow(dead_code)] std::fs::File);
+
+impl Lock {
+    fn take(home: &Home) -> Result<Self, String> {
+        let path = home.sessions()?.join("lock");
+        let bad = |why: std::io::Error| format!("can't lock {}: {why}", path.display());
+        let file = std::fs::File::create(&path).map_err(bad)?;
+        file.lock().map_err(bad)?;
+        Ok(Self(file))
+    }
+}
+
+/// Whether a person is there to see a session: `rally` in a pipe or a script opens nothing.
+pub fn at_a_terminal() -> bool {
+    std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_role_s_slots_are_filled() {
+        for who in [WATCHMAN, LAMPLIGHTER, "team-3"] {
+            let text = role_text(who, Path::new("/nowhere/app"), 4).unwrap();
+            assert!(!text.contains("{{"), "{who}: a slot is left in {text}");
+        }
+        assert!(role_text("team-0", Path::new("/"), 4).is_err());
+        assert!(role_text("cook", Path::new("/"), 4).is_err());
+    }
+
+    #[test]
+    fn two_projects_of_one_name_are_kept_apart() {
+        let (a, b) = (slug(Path::new("/a/my app")), slug(Path::new("/b/my app")));
+        assert!(a.starts_with("myapp-") && b.starts_with("myapp-"));
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn only_the_starting_session_s_variables_are_dropped() {
+        for name in [
+            "CLAUDECODE",
+            "CLAUDE_CODE_SESSION_ID",
+            "MARSHAL_BIND",
+            "RALLY_DB",
+        ] {
+            assert!(is_another_session_s(name), "{name}");
+        }
+        for name in [
+            "CLAUDE_CONFIG_DIR",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "ANTHROPIC_API_KEY",
+            "HOME",
+        ] {
+            assert!(!is_another_session_s(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_tmux_line_is_read_whole_or_not_at_all() {
+        let row = session("team-1 1 0").unwrap();
+        assert_eq!(
+            (row.name.as_str(), row.dead, row.shown),
+            ("team-1", true, false)
+        );
+        assert_eq!(session(""), None);
+        assert_eq!(session("team-1"), None);
+    }
+}

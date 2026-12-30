@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, CommandFactory as _, Parser, Subcommand};
 use serde_json::{Value, json};
 
 use rally::access::{Pairing, StateDir, write_private};
@@ -60,8 +60,9 @@ struct Cli {
     /// write has a new random key.
     #[arg(long, global = true, value_parser = parse_request_key)]
     request_key: Option<String>,
+    /// Without one, `rally` starts Rally and shows the Watchman (RAL-273).
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
 /// Whether each watchman's `rally digest` looks stopped (RAL-87), for `brief` and `stalls`.
@@ -129,6 +130,44 @@ enum InboxAction {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Choose how Rally starts: the Lamplighter's place, the number of teams, and what agents may
+    /// do without asking.
+    Setup {
+        /// Take the usual answers and ask nothing.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Show one agent's session in this terminal: watchman, lamplighter or team-1.
+    Attach { who: String },
+    /// Say what's running.
+    Status {
+        /// As JSON, for a program.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Stop Rally. Everything recorded is kept, and `rally` starts it again.
+    Stop {
+        /// Close only the teams' terminals.
+        #[arg(long)]
+        teams: bool,
+    },
+    /// Restart one of Rally's background parts, named as `rally status` names it.
+    Restart { part: String },
+    /// Begin a rally, as the Watchman: open it in the ledger, then a terminal for each team. Run
+    /// again, it opens only what's missing.
+    Begin {
+        #[arg(long, required_unless_present = "teams_only")]
+        name: Option<String>,
+        /// A story prefix the rally works on, such as APP. Repeat for each.
+        #[arg(long = "project", required_unless_present = "teams_only")]
+        projects: Vec<String>,
+        /// How many teams. Without it, the number chosen in `rally setup`.
+        #[arg(long)]
+        teams: Option<u8>,
+        /// Only open the teams' terminals again; the ledger isn't touched.
+        #[arg(long, conflicts_with_all = ["name", "projects"])]
+        teams_only: bool,
+    },
     /// Run the service on this machine. Needs --db and --head-file. Prints where it's listening.
     Serve(rally::serve::Args),
     /// Run the read-only viewer on this machine's loopback address. See docs/web.md.
@@ -1288,8 +1327,69 @@ fn escape_for_terminal(text: &str) -> String {
     escaped
 }
 
+/// The commands about Rally on this computer (RAL-273), or `None` when it's another one.
+fn launcher(command: Option<&Command>) -> Option<Result<(), String>> {
+    use rally::{home::Home, launch, parts, settings::Settings, setup};
+    let run =
+        |act: &dyn Fn(&Home) -> Result<(), String>| Some(Home::from_env().and_then(|h| act(&h)));
+    match command {
+        None => run(&launch::start),
+        Some(Command::Setup { yes: true }) => run(&|home| setup::defaults(home).map(drop)),
+        Some(Command::Setup { yes: false }) => run(&|home| {
+            if !launch::at_a_terminal() {
+                return Err("`rally setup` asks questions, so type it in a terminal; `rally setup --yes` takes the usual answers".to_owned());
+            }
+            // Settings that can't be read are what `setup` is there to replace.
+            setup::run(home, Settings::load(home).unwrap_or_default()).map(drop)
+        }),
+        Some(Command::Attach { who }) => run(&|home| launch::attach(home, who)),
+        Some(Command::Status { json }) => run(&|home| {
+            let status = launch::status(home)?;
+            if *json {
+                println!("{status:#}");
+            } else {
+                print!("{}", launch::status_words(&status));
+            }
+            Ok(())
+        }),
+        Some(Command::Stop { teams }) => run(&|home| {
+            println!("{}", launch::stop(home, *teams)?);
+            Ok(())
+        }),
+        Some(Command::Restart { part }) => run(&|home| parts::restart(home, part)),
+        Some(Command::Begin {
+            name,
+            projects,
+            teams,
+            ..
+        }) => run(&|home| {
+            let open = name.as_deref().map(|name| (name, projects.as_slice()));
+            println!("{:#}", launch::begin(home, open, *teams)?);
+            Ok(())
+        }),
+        Some(_) => None,
+    }
+}
+
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let mut cli = Cli::parse();
+    // Alone, and typed by a person: anything else without a command gets the help, as it did.
+    if cli.command.is_none() && (std::env::args_os().len() > 1 || !rally::launch::at_a_terminal()) {
+        eprintln!("{}", Cli::command().render_help());
+        return ExitCode::from(2);
+    }
+    if let Some(done) = launcher(cli.command.as_ref()) {
+        return match done {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(why) => {
+                eprintln!("rally: {}", escape_for_terminal(&why));
+                ExitCode::FAILURE
+            }
+        };
+    }
+    let Some(command) = cli.command.take() else {
+        return ExitCode::from(2);
+    };
     if let Command::SessionStart {
         team,
         verbose,
@@ -1297,7 +1397,7 @@ fn main() -> ExitCode {
         hook,
         session_id,
         cwd,
-    } = &cli.command
+    } = &command
     {
         let harness = rally::session::Harness::parse(harness.as_deref());
         // The hook's input: one JSON object with the session's id and folder (RAL-152).
@@ -1327,7 +1427,7 @@ fn main() -> ExitCode {
         session_start(cli.config.clone(), team.as_deref(), *verbose, harness, who);
         return ExitCode::SUCCESS;
     }
-    if let Command::Head { remote } = &cli.command {
+    if let Command::Head { remote } = &command {
         return match rally::head::head(Path::new("."), remote.as_deref()) {
             Ok(out) => {
                 println!("{}", escape_for_terminal(&out));
@@ -1343,7 +1443,7 @@ fn main() -> ExitCode {
         github_token_file,
         repo,
         pull,
-    } = &cli.command
+    } = &command
     {
         return match check_github_token(github_token_file, repo, *pull) {
             Ok(out) => {
@@ -1364,7 +1464,7 @@ fn main() -> ExitCode {
         checks,
         timeout,
         every,
-    } = &cli.command
+    } = &command
     {
         return match wait_green(
             target,
@@ -1386,7 +1486,7 @@ fn main() -> ExitCode {
             }
         };
     }
-    if let Command::ReplayCheck { from, expect } = &cli.command {
+    if let Command::ReplayCheck { from, expect } = &command {
         let expect = match expect.as_deref().map(parse_head).transpose() {
             Ok(expect) => expect,
             Err(error) => {
@@ -1402,7 +1502,7 @@ fn main() -> ExitCode {
         println!("{}", escape_for_terminal(&text));
         return ExitCode::from(check.code);
     }
-    if let Command::Roster = &cli.command {
+    if let Command::Roster = &command {
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |since| since.as_millis() as i64);
@@ -1418,7 +1518,7 @@ fn main() -> ExitCode {
             }
         };
     }
-    if let Command::Levi { repo, levi } = &cli.command {
+    if let Command::Levi { repo, levi } = &command {
         return match rally::levi::read(levi, repo) {
             Ok(out) => {
                 let text = serde_json::to_string_pretty(&out).unwrap_or_default();
@@ -1431,7 +1531,7 @@ fn main() -> ExitCode {
             }
         };
     }
-    match run(cli) {
+    match run(cli, command) {
         // Nothing to say prints nothing, not an empty line (RAL-164, for cron).
         Ok(output) if output.is_empty() => ExitCode::SUCCESS,
         Ok(output) => {
@@ -4629,29 +4729,35 @@ fn init(
     Ok(json!({"init": files}).to_string())
 }
 
-fn run(cli: Cli) -> Result<String, Box<dyn std::error::Error>> {
+fn run(cli: Cli, command: Command) -> Result<String, Box<dyn std::error::Error>> {
     if let Command::Init {
         files,
         dir,
         harness,
-    } = &cli.command
+    } = &command
     {
         return init(files, dir.as_deref(), harness.as_deref());
     }
     // These never touch the database, so a stray password file setting mustn't block them.
     let uses_database = !matches!(
-        cli.command,
+        command,
         Command::AddMachine { .. } | Command::Revoke { .. } | Command::Pair
     );
     let location = cli.ledger.location(uses_database)?;
-    let ci_wait = match &cli.command {
+    let ci_wait = match &command {
         Command::Merge { ci_wait, .. } => Duration::from_secs(*ci_wait),
         _ => Duration::ZERO,
     };
     let mut merge_found: Option<rally::merge_check::Reach> = None;
     // A submission's diff against the default branch, read here (RAL-226).
     let mut submit_diff: Option<Result<rally::ledger::SubmitDiff, String>> = None;
-    let (kind, body) = match cli.command {
+    let (kind, body) = match command {
+        Command::Setup { .. }
+        | Command::Attach { .. }
+        | Command::Status { .. }
+        | Command::Stop { .. }
+        | Command::Restart { .. }
+        | Command::Begin { .. } => return Err("handled before the ledger is read".into()),
         Command::Serve(args) => return rally::serve::run(location, args),
         Command::AddMachine {
             name,
@@ -5540,7 +5646,7 @@ fn run(cli: Cli) -> Result<String, Box<dyn std::error::Error>> {
             if let Some(location) = &location {
                 // On the host, without the service's key: nothing counts as designated.
                 let store = Store::open_read_only(location)?;
-                let report = match cli.command {
+                let report = match command {
                     Command::Verifications => store.verifications_report(None)?,
                     Command::Handover => store.handover_report(None)?,
                     _ => store.designation_report(None)?,
@@ -5548,7 +5654,7 @@ fn run(cli: Cli) -> Result<String, Box<dyn std::error::Error>> {
                 return Ok(report.to_string());
             }
             let pairing = read_pairing(&config_path(cli.config.clone())?)?;
-            let path = match cli.command {
+            let path = match command {
                 Command::Verifications => "/v1/verifications",
                 Command::Handover => "/v1/handover",
                 _ => "/v1/designation",
