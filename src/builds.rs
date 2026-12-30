@@ -126,6 +126,8 @@ pub const CLIENT_MODULES: &[&str] = &[
     "home",
     "in_flight",
     "init",
+    "lantern",
+    "last_check",
     "launch",
     "levi",
     "lock_holder",

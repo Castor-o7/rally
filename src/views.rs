@@ -236,6 +236,13 @@ pub fn stories(ledger: &Ledger, story: Option<&str>, page: &Page) -> Result<Valu
             let last_at_ms = story.history.last().map(|entry| entry.at_ms);
             let mut row = json!({"state": story.state, "team": story.team, "last": last,
                                  "last_at_ms": last_at_ms});
+            // For the main screen (RAL-281): its title, and when it came to the state it's in.
+            if let Some(title) = story_title(story) {
+                row["title"] = json!(title);
+            }
+            if let Some(at_ms) = state_since(story) {
+                row["state_at_ms"] = json!(at_ms);
+            }
             if let Some((verified, merged)) = story.commit_mismatch() {
                 row["commit_differs"] = commit_differs(verified, merged);
             }
@@ -459,6 +466,34 @@ fn latest_part_evidence(story: &crate::ledger::Story) -> Option<(u32, u64, Strin
             } => Some((*k, entry.seq, evidence.clone())),
             _ => None,
         })
+}
+
+/// The title a story was given when its number was taken (RAL-55), or `None` for one recorded
+/// without, which only a roadmap can name.
+fn story_title(story: &crate::ledger::Story) -> Option<&str> {
+    story.history.iter().find_map(|entry| match &entry.change {
+        Change::NewStory { title, .. } => Some(title.as_str()),
+        _ => None,
+    })
+}
+
+/// When the story's state was last set. A later note, assignment or merge doesn't move it, and nor
+/// does a record about one part of a story in parts.
+fn state_since(story: &crate::ledger::Story) -> Option<i64> {
+    let sets_state = |change: &Change| match change {
+        Change::Ready { .. }
+        | Change::NewStory { .. }
+        | Change::Claim { .. }
+        | Change::Release { .. }
+        | Change::Withdraw { .. }
+        | Change::Correct { state: Some(_), .. } => true,
+        Change::Submit { part, .. }
+        | Change::Verify { part, .. }
+        | Change::SendBack { part, .. } => part.is_none(),
+        _ => false,
+    };
+    let last = story.history.iter().rev().find(|e| sets_state(&e.change))?;
+    Some(last.at_ms)
 }
 
 fn latest_evidence(story: &crate::ledger::Story) -> Option<Value> {
