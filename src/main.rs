@@ -1473,6 +1473,20 @@ fn own_repositories(config: Option<PathBuf>) {
     rally::head::set_owners(&list.map(|(projects, _)| projects).unwrap_or_default());
 }
 
+/// Plain `rally` where it can't show a session, such as Claude Code's `!`, a script or a pipe (RAL-316).
+const NO_TERMINAL: &str = "\
+Rally needs a terminal of its own, and there isn't one here. Nothing was started.
+Open a terminal, go to your project's folder and type: rally
+
+These work here too, except those marked *, which ask questions and need a terminal:
+  rally status   what's running
+  rally view     open the dashboard
+  rally stop     stop Rally; everything recorded is kept
+  rally setup *  choose the agent, the number of teams and more
+  rally key *    add, replace or remove an API key
+  rally --help   everything else
+";
+
 /// The commands about Rally on this computer (RAL-273), or `None` when it's another one.
 fn launcher(command: Option<&Command>, with_db: bool) -> Option<Result<(), String>> {
     use rally::{home::Home, launch, parts, settings::Settings, setup};
@@ -1564,7 +1578,11 @@ fn main() -> ExitCode {
     let mut cli =
         Cli::from_arg_matches(&help.clone().get_matches()).unwrap_or_else(|error| error.exit());
     // Alone, and typed by a person: anything else without a command gets the help, as it did.
-    if cli.command.is_none() && (std::env::args_os().len() > 1 || !rally::launch::at_a_terminal()) {
+    if cli.command.is_none() && std::env::args_os().len() == 1 && !rally::launch::at_a_terminal() {
+        eprint!("{NO_TERMINAL}");
+        std::process::exit(2);
+    }
+    if cli.command.is_none() && std::env::args_os().len() > 1 {
         eprintln!("{}", help.render_help());
         return ExitCode::from(2);
     }
