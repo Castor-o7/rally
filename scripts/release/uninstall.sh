@@ -10,6 +10,7 @@ main() {
     '' | --delete-data) ;;
     *) stop "the only option is --delete-data, which also deletes $data." ;;
   esac
+  [ "${1:-}" != --delete-data ] || nothing_unsaved
   if [ -x "$programs/app/bin/rally" ] && [ -d "$data" ]; then
     # First, or its background parts would be left running with nothing to stop them.
     "$programs/app/bin/rally" stop || stop "Rally didn't stop, so nothing was removed. See above for why."
@@ -34,13 +35,28 @@ main() {
 
   [ -d "$data" ] || return 0
   if [ "${1:-}" != --delete-data ]; then
-    echo "Your ledger, settings and backups are still in $data. Delete that folder if you don't want them."
+    echo "Still in $data: your ledger, settings and backups, and the agents' copies of your projects, with any work not merged yet. Delete that folder if you don't want them."
   elif [ -d "$data/parts" ] || [ -f "$data/settings.json" ]; then
     rm -rf "${data:?}"
     echo "Deleted $data."
   else
     stop "$data doesn't look like Rally's folder, so it was left alone."
   fi
+}
+
+# The agents' copies of your projects are in the data too. Refuses while one holds work that is nowhere else.
+nothing_unsaved() {
+  unsaved=
+  for copy in "$data"/worktrees/*/*/; do
+    [ -e "$copy/.git" ] || continue
+    # What git can't read counts as unsaved.
+    changes=$(git -C "$copy" status --porcelain 2>&1 && git -C "$copy" log -1 --format=%h HEAD --not --branches --remotes --tags 2>&1) ||
+      changes="can't be read"
+    [ -z "$changes" ] || unsaved="$unsaved
+  $copy"
+  done
+  [ -z "$unsaved" ] || stop "these copies of your project hold work that isn't on any branch, so nothing was removed:$unsaved
+Commit what you want to keep to a branch, or delete those folders yourself. Then run this again."
 }
 
 stop() {
