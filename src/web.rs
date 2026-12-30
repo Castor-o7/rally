@@ -43,6 +43,7 @@ const LANTERN: &str = include_str!("../web/lantern.html");
 const LANTERN_JS: &str = include_str!("../web/lantern.js");
 const LANTERN_CSS: &str = include_str!("../web/lantern.css");
 const SIGN_IN: &str = include_str!("../web/sign-in.html");
+const SIGN_IN_CSS: &str = include_str!("../web/sign-in.css");
 
 /// A fingerprint of the page code this viewer serves (RAL-112): the first 16 hex digits of the
 /// SHA-256 of its index page, script and stylesheet. The page is stamped with it and every status
@@ -79,9 +80,9 @@ pub const DEFAULT_PROJECTS: &str = include_str!("../web/projects.json");
 
 const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; \
                    base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
-/// The sign-in page's policy: the same, except that its one form may post back here.
-const SIGN_IN_CSP: &str =
-    "default-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
+/// The sign-in page's policy: no script at all, and its one form may post back here.
+const SIGN_IN_CSP: &str = "default-src 'none'; style-src 'self'; base-uri 'none'; \
+                           form-action 'self'; frame-ancestors 'none'";
 const LIVE_EVERY: Duration = Duration::from_secs(30);
 /// How often the viewer looks at the ledger's change mark, between full reads (RAL-234).
 const MARK_EVERY: Duration = Duration::from_secs(3);
@@ -863,8 +864,8 @@ fn opened_rally(open: &Value, roster: &Value) -> Value {
         "projects_changed": open["project_changes"].as_array().cloned().unwrap_or_default(),
         "opened_with": open["opened_with"],
         "rule": "This rally's board: its projects and teams as declared when it opened or since, \
-                 and only what was recorded since it opened. Earlier work is kept in the ledger and \
-                 under past rallies.",
+                 and only what was recorded since it opened, or planned for it since the project's \
+                 previous rally. Earlier work is kept in the ledger and under past rallies.",
     })
 }
 
@@ -930,6 +931,57 @@ pub fn board(rally: &Value, ledger: &Value) -> Value {
         })
         .unwrap_or_default();
     json!({"stories": stories, "teams": teams})
+}
+
+/// The open rally's board: [`board`], and the ready stories planned for it before it opened
+/// (RAL-299), which are those first recorded after their project's previous rally closed, or at any
+/// time if it never had one. An older backlog stays off until it's assigned.
+fn open_board(rally: &Value, ledger: &Value) -> Value {
+    let mut board = board(rally, ledger);
+    let listed: BTreeSet<&str> = board["stories"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    let past = ledger["rallies"]["rallies"].as_array();
+    // The record each project's previous rally closed at: 0 when it never had one.
+    let closed_at: BTreeMap<&str, u64> = rally["prefixes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(|prefix| {
+            let closed = past
+                .into_iter()
+                .flatten()
+                .filter(|rally| {
+                    rally["projects"]
+                        .as_array()
+                        .is_some_and(|list| list.iter().any(|p| p == prefix))
+                })
+                .filter_map(|rally| rally["closed"]["seq"].as_u64())
+                .max();
+            (prefix, closed.unwrap_or(0))
+        })
+        .collect();
+    let stories: Vec<&String> = ledger["stories"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(id, story)| {
+            let prefix = id.split_once('-').map_or("", |(p, _)| p);
+            listed.contains(id.as_str())
+                || story["state"] == "ready"
+                    && closed_at.get(prefix).is_some_and(|closed| {
+                        story["first"].as_u64().is_some_and(|first| first > *closed)
+                    })
+        })
+        .map(|(id, _)| id)
+        .collect();
+    let stories = json!(stories);
+    board["stories"] = stories;
+    board
 }
 
 /// With no rally open, RAL-69's reading of what's in play from Muster's roster.
@@ -2740,7 +2792,7 @@ async fn status(State(app): State<Arc<App>>, headers: axum::http::HeaderMap) -> 
         .unwrap_or_else(|| json!({"available": false, "reason": "still reading it."}));
     let mut rally = current_rally(&app_projects, &ledger, &roster);
     if rally["opened"] == json!(true) {
-        rally["board"] = board(&rally, &ledger);
+        rally["board"] = open_board(&rally, &ledger);
     }
     let projects: Vec<Value> = app_projects
         .iter()
@@ -2970,7 +3022,7 @@ async fn guard(State(app): State<Arc<App>>, request: Request, next: Next) -> Res
         } else {
             refused(
                 StatusCode::UNAUTHORIZED,
-                "sign in: run `rally web --login` and open the address it prints",
+                "sign in: type `rally view` in a terminal",
             )
         }
     } else if !matches!(*request.method(), Method::GET | Method::HEAD) {
@@ -2979,10 +3031,13 @@ async fn guard(State(app): State<Arc<App>>, request: Request, next: Next) -> Res
         && let Some(offered) = query_code(request.uri().query())
     {
         sign_in_page(offered)
+    } else if request.uri().path() == "/sign-in.css" {
+        // The one file served before signing in, since that page needs it. It's the same for everyone.
+        page("text/css", SIGN_IN_CSS)
     } else if !signed_in(&app, request.headers()) {
         refused(
             StatusCode::UNAUTHORIZED,
-            "sign in: run `rally web --login` and open the address it prints",
+            "sign in: type `rally view` in a terminal",
         )
     } else {
         next.run(request).await
@@ -3109,7 +3164,7 @@ fn sign_in_page(offered: &str) -> Response {
     if !is_key(offered) {
         return (
             StatusCode::UNAUTHORIZED,
-            "that code isn't good: it was used, it expired, or it's wrong; run rally web --login",
+            "that code isn't good: it was used, it expired, or it's wrong; type `rally view` in a terminal for a new one",
         )
             .into_response();
     }
@@ -3156,7 +3211,7 @@ fn sign_in(app: &App, offered: &str) -> Response {
     let (Some(_), Some(key)) = (found, current_key(app)) else {
         return refused(
             StatusCode::UNAUTHORIZED,
-            "that code isn't good: it was used, it expired, or it's wrong; run rally web --login",
+            "that code isn't good: it was used, it expired, or it's wrong; type `rally view` in a terminal for a new one",
         );
     };
     let Ok(session) = new_key() else {
@@ -4367,6 +4422,33 @@ mod tests {
         }, "teams": {"rally": {"seq": 3}}});
         let rally = json!({"since_seq": 105, "prefixes": ["RAL"], "active_teams": ["rally"]});
         assert_eq!(board(&rally, &ledger)["stories"], json!(["RAL-79"]));
+    }
+
+    #[test]
+    fn stories_planned_before_a_rally_opens_are_on_its_board() {
+        let mut ledger = json!({"stories": {
+            "APP-1": {"state": "ready", "first": 1, "last": 1},
+            "APP-2": {"state": "ready", "first": 2, "last": 2},
+            "WEB-1": {"state": "ready", "first": 3, "last": 3},
+        }, "teams": {}, "rallies": {"rallies": [{"projects": ["APP"], "seq": 5, "closed": null}]}});
+        let rally = json!({"since_seq": 5, "prefixes": ["APP"], "active_teams": []});
+        let shown = |rally: &Value, ledger: &Value| open_board(rally, ledger)["stories"].clone();
+        assert_eq!(shown(&rally, &ledger), json!(["APP-1", "APP-2"]));
+        // As it stood, a past rally's board is what it always was.
+        assert_eq!(board(&rally, &ledger)["stories"], json!([]));
+
+        // The next rally: a leftover stays out until it's assigned, even one touched since.
+        ledger["rallies"]["rallies"] = json!([
+            {"projects": ["APP"], "seq": 30, "closed": null},
+            {"projects": ["WEB"], "seq": 24, "closed": {"seq": 28}},
+            {"projects": ["APP"], "seq": 5, "closed": {"seq": 20}}]);
+        ledger["stories"]["APP-2"]["last"] = json!(22);
+        ledger["stories"]["APP-3"] = json!({"state": "ready", "first": 25, "last": 25});
+        ledger["stories"]["APP-4"] = json!({"state": "verified", "first": 26, "last": 27});
+        let next = json!({"since_seq": 30, "prefixes": ["APP"], "active_teams": []});
+        assert_eq!(shown(&next, &ledger), json!(["APP-3"]));
+        ledger["stories"]["APP-1"]["last"] = json!(31);
+        assert_eq!(shown(&next, &ledger), json!(["APP-1", "APP-3"]));
     }
 
     #[test]

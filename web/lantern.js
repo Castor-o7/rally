@@ -98,8 +98,12 @@ function middle(data, story) {
     return;
   }
   if (data.phase === "none") {
-    box.replaceChildren(eye(data.watchman), h("p", "dim", "Watchman"), h("p", "title", "No rally yet"),
-      h("p", "dim", "Tell the Watchman, in its terminal, what you want built."));
+    const { running, not_started: starting } = data.watchman;
+    const off = !starting && running === false;
+    box.replaceChildren(eye(data.watchman), h("p", "dim", starting ? "Watchman is starting" : off ? "Watchman isn't running" : "Watchman"),
+      h("p", "title", "No rally yet"),
+      h("p", "dim", off ? "Type rally in a terminal to start it. Then tell the Watchman what you want built."
+        : starting ? "Once it's up, tell it what you want built." : "Tell the Watchman, in its terminal, what you want built."));
     return;
   }
   if (!data.total) {
@@ -110,11 +114,13 @@ function middle(data, story) {
   const watch = data.watchman;
   let watched = h("p", "dim", "Watchman");
   const doing = data.phase === "closed" ? "Tell the Watchman what's next"
+    : watch.not_started ? "Watchman is starting"
     : watch.running === false ? "Watchman isn't running"
       : watch.waiting ? watch.waiting + " to check" : "Nothing to check";
-  if (data.phase === "closed" || watch.running === false) watched = null;
+  if (data.phase === "closed" || watch.not_started || watch.running === false) watched = null;
   box.replaceChildren(h("p", "count", String(data.checked)), h("p", "dim", "of " + data.total + (data.incomplete ? " or more" : "") + " checked"),
-    eye(watch), watched || "", h("p", "", doing));
+    eye(watch), watched || "", h("p", "", doing),
+    watch.running === false && data.phase !== "closed" ? h("p", "dim", "Type rally in a terminal to start it.") : "");
 }
 
 function drawRing(data, width, height, small) {
@@ -168,7 +174,9 @@ function drawRing(data, width, height, small) {
     const span = Math.min(a - from + gap / 2, Math.PI * 0.9);
     const room = Math.floor(span * q / (small ? 6.6 : 7.2)) - count.length;
     const name = String(goal.name || "");
-    if (room >= 4) {
+    // A lone goal nobody named goes by its stories' prefix, and its count is already in the middle.
+    const named = goals.length > 1 || !goal.stories.every((story) => story.id.startsWith(name + "-"));
+    if (named && room >= 4) {
       const [start, end] = [mid - span / 2, mid + span / 2];
       const [one, two] = low ? [P(end, q), P(start, q)] : [P(start, q), P(end, q)];
       defs.append(s("path", { id: "goal-" + index, d: `M${one}A${q} ${q} 0 0 ${low ? 0 : 1} ${two}` }));
@@ -394,16 +402,21 @@ function drawLamplighter(data) {
   if (!parts || !lamp) return box.replaceChildren();
   const wrong = parts.ok === false || lamp.running === false;
   const flame = parts.ok === null && lamp.check === "unknown" ? "unknown"
-    : parts.ok && lamp.check === "fresh" && lamp.running !== false ? "lit" : "low";
+    : parts.ok && lamp.check === "fresh" && lamp.running !== false && !lamp.not_started ? "lit" : "low";
   const words = lamp.running === false ? "Lamplighter isn't running"
     : parts.ok === false ? parts.stopped.join(", ") + " stopped"
+      : lamp.not_started === "starting" ? "Lamplighter is starting"
+      : lamp.not_started ? "Lamplighter: not started yet"
       : parts.ok ? "Everything is running" : "Lamplighter";
-  const check = lamp.check === "unknown" ? timed(parts.ok === null ? "Not known" : "No check yet", null, "")
-    : timed("Last check ", lamp.at_ms, lamp.check === "late" ? " ago, late" : " ago", lamp.check === "late" ? "wrong" : "");
+  // Rally can't see whether that's the trust question, a sign-in or something else.
+  const check = lamp.not_started === "waiting" ? h("small", "", "The Watchman's window may be asking you something first")
+    : lamp.not_started ? null
+    : lamp.check === "unknown" ? timed(parts.ok === null ? "Not known" : lamp.running === false ? "Type rally in a terminal" : "Lamplighter hasn't looked yet", null, "")
+    : timed("Lamplighter looked ", lamp.at_ms, lamp.check === "late" ? " ago, late" : " ago", lamp.check === "late" ? "wrong" : "");
   box.replaceChildren(
     s("svg", { viewBox: "0 0 18 26", role: "img", "aria-label": "Lamplighter" },
       s("path", { class: "flame " + flame, d: "M9 1C14 8 17 12 17 17a8 8 0 0 1-16 0C1 12 6 9 9 1Z" })),
-    h("div", "", h("span", wrong ? "wrong" : "", words), check));
+    h("div", "", h("span", wrong ? "wrong" : "", words), check || ""));
 }
 
 // Why words already written can't be sent now, or null.
@@ -491,7 +504,7 @@ function answerBox(ask, stop) {
 // What the person answered, and only what Rally knows of its delivery.
 function answered(answer) {
   const note = answer.delivery_note ? ": " + answer.delivery_note : "";
-  const went = answer.delivery === "sent" ? "Sent " : answer.delivery === "waiting" ? "Recorded, not sent yet" + note : "Recorded, but it can't be sent" + note;
+  const went = answer.delivery === "sent" ? "Sent " : answer.delivery === "waiting" ? "Recorded, not sent yet" + note : "Recorded" + (note || ", but it can't be sent");
   return [h("p", "mine", String(answer.text || "")),
     answer.delivery === "sent" ? timed(went, answer.at_ms, " ago") : h("small", "wrong", went)];
 }
@@ -585,8 +598,8 @@ function draw(force) {
 
 function drawKey() {
   const means = (state, words) => h("span", "", mark(state), words);
-  byId("key").replaceChildren(means("verified", "Solid: checked, not by its own team"), means("claimed", "Striped: the team says so. Being built"),
-    means("in_review", "Waiting for a check"), means("sent_back", "Sent back"), means("ready", "Not started"));
+  byId("key").replaceChildren(means("verified", "Checked, not by its own team"), means("claimed", "Being built"),
+    means("in_review", "Waiting for a check"), means("sent_back", "Sent back to be fixed"), means("ready", "Not started"));
 }
 
 function tick() {
@@ -628,7 +641,7 @@ async function checkFresh() {
     const { generation } = await reply.json();
     const moved = seen !== null && generation !== seen;
     seen = generation;
-    if (moved) refresh();
+    if (moved) await refresh();
   } catch (error) { /* The 30-second refresh says when the viewer can't be reached. */ }
 }
 
@@ -639,7 +652,8 @@ document.querySelectorAll("nav a").forEach((link) => {
   if (new URL(link.href).pathname === location.pathname) link.setAttribute("aria-current", "page");
 });
 drawKey();
-refresh();
+// Which reading this is comes first: taken after the status, a change between the two would be missed.
+checkFresh().then(refresh);
 setInterval(refresh, 30000);
 setInterval(checkFresh, 3000);
 setInterval(tick, 1000);

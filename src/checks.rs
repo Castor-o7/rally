@@ -30,6 +30,8 @@ const LIMIT: Duration = Duration::from_secs(10);
 #[serde(default)]
 pub struct Kept {
     pub looked_ms: i64,
+    /// It has been started, at `looked_ms`, and hasn't looked since.
+    pub starting: bool,
     /// When the open rally opened; `None` when none is.
     pub open_since_ms: Option<i64>,
     /// Why the ledger couldn't be read at the last look.
@@ -78,6 +80,7 @@ fn look_with(
     send: impl Fn(&str, &str) -> Sent,
 ) -> Kept {
     kept.looked_ms = now_ms;
+    kept.starting = false;
     kept.failed = None;
     match rallies() {
         Ok(rallies) => kept.open_since_ms = rallies["open"]["at_ms"].as_i64(),
@@ -126,13 +129,30 @@ fn look_with(
     kept
 }
 
+/// What's kept. A file that can't be read is started again: at worst, one check comes early.
+fn read(home: &Home) -> Kept {
+    view::read_json(&file(home))
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+}
+
+/// Notes that the part is being started, so that what the last one left isn't taken for its health.
+pub fn starting(home: &Home, now_ms: i64) -> Result<(), String> {
+    let kept = Kept {
+        looked_ms: now_ms,
+        starting: true,
+        failed: None,
+        unreached: BTreeMap::new(),
+        ..read(home)
+    };
+    parts::write_whole(&file(home), &kept)
+}
+
 /// One look, through Rally's Marshal at `marshal`.
 pub fn look(home: &Home, marshal: &str, now_ms: i64) -> Result<Kept, String> {
-    let path = file(home);
-    // One that can't be read is started again: at worst, one check comes early.
-    let kept = view::read_json(&path).ok().flatten().unwrap_or_default();
     let kept = look_with(
-        kept,
+        read(home),
         now_ms,
         || rallies(&parts::person_pairing(home)),
         |who| launch::address(home, who),
@@ -142,7 +162,7 @@ pub fn look(home: &Home, marshal: &str, now_ms: i64) -> Result<Kept, String> {
         },
         |to, body| marshal::send_from(marshal, "checks", to, body),
     );
-    parts::write_whole(&path, &kept)?;
+    parts::write_whole(&file(home), &kept)?;
     Ok(kept)
 }
 
@@ -184,8 +204,17 @@ pub fn keep(home: &Home) -> Result<(), String> {
 pub fn health(home: &Home, now_ms: i64) -> Result<String, String> {
     let kept: Kept = view::read_json(&file(home))?.ok_or("hasn't looked yet")?;
     let ago = now_ms - kept.looked_ms;
+    if ago >= LATE_MS && kept.starting {
+        return Err(format!(
+            "started {} minutes ago and hasn't looked yet",
+            ago / MINUTE_MS
+        ));
+    }
     if ago >= LATE_MS {
         return Err(format!("last looked {} minutes ago", ago / MINUTE_MS));
+    }
+    if kept.starting {
+        return Ok("is starting".into());
     }
     if let Some(why) = kept.failed {
         return Err(format!("can't tell whether a rally is open: {why}"));
@@ -317,6 +346,39 @@ mod tests {
         assert_eq!(sent.len(), 2);
         let (kept, sent) = at(kept, 17, open(), false, delivered);
         assert!(sent.is_empty() && kept.unreached.is_empty(), "{sent:?}");
+    }
+
+    #[test]
+    fn one_just_started_is_well_and_one_that_never_looks_isnt() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().join("r"));
+        std::fs::create_dir_all(home.root().join("parts")).unwrap();
+        assert!(health(&home, OPEN).is_err(), "never started");
+        starting(&home, OPEN).unwrap();
+        assert_eq!(health(&home, OPEN + 1).unwrap(), "is starting");
+        assert!(
+            health(&home, OPEN + LATE_MS)
+                .unwrap_err()
+                .contains("hasn't looked yet")
+        );
+
+        // A long stop later: what the last one left isn't the new one's fault, and the clocks stay.
+        let (kept, _) = at(Kept::default(), 15, open(), false, delivered);
+        let kept = Kept {
+            failed: Some("refused".into()),
+            ..kept
+        };
+        parts::write_whole(&file(&home), &kept).unwrap();
+        let later = OPEN + 900 * MINUTE_MS;
+        assert!(health(&home, later).is_err());
+        starting(&home, later).unwrap();
+        assert!(health(&home, later).is_ok());
+        let now = read(&home);
+        assert_eq!(
+            (&now.last, now.open_since_ms),
+            (&kept.last, kept.open_since_ms)
+        );
+        assert!(!at(now, 901, open(), false, delivered).0.starting);
     }
 
     #[test]

@@ -725,6 +725,21 @@ fn another_site_cant_press_the_button() {
     assert_eq!(press_sign_in(&viewer, &path, "").0, 303);
 }
 
+/// The sign-in page's style is the one file anyone may read, and it's the same for everyone.
+#[test]
+fn only_the_sign_in_pages_style_is_served_before_signing_in() {
+    let viewer = start();
+    let (status, text) = bare(&viewer, "GET", "/sign-in.css", &viewer.address, "");
+    assert_eq!(status, 200, "{text}");
+    for path in ["/app.css", "/lantern.css", "/lantern.js", "/api/status"] {
+        let (status, text) = bare(&viewer, "GET", path, &viewer.address, "");
+        assert_eq!(status, 401, "{path}");
+        assert!(text.contains("rally view"), "{text}");
+    }
+    let elsewhere = bare(&viewer, "GET", "/sign-in.css", "evil.example", "");
+    assert_eq!(elsewhere.0, 403);
+}
+
 #[test]
 fn a_huge_sign_in_body_is_refused() {
     let viewer = start();
@@ -1673,7 +1688,10 @@ fn the_main_screen_draws_the_open_rally() {
         const second = document.activeElement.getAttribute("aria-label");
         const fills = segments.map((segment) => segment.getAttribute("fill"));
         const markup = document.querySelectorAll("#sky img, #sky script").length;
-        return { text, whole, first, second, fills, markup };
+        const asked = performance.getEntriesByType("resource").map((entry) => new URL(entry.name).pathname);
+        const order = asked.filter((path) => path.startsWith("/api/")).slice(0, 2);
+        const goals = document.querySelectorAll(".goal").length;
+        return { text, whole, first, second, fills, markup, order, goals };
     })()"##;
     let (ok, seen, stderr) = run_browser_env(
         &viewer,
@@ -1696,6 +1714,14 @@ fn the_main_screen_draws_the_open_rally() {
     has("first", ATTACK);
     has("second", "Second");
     assert_eq!(probe["fills"], json!(["url(#h-claimed)", "none"]), "{seen}");
+    // A story added while the page loads shows in seconds, not at the next full read.
+    assert_eq!(
+        probe["order"],
+        json!(["/api/fresh", "/api/status"]),
+        "{seen}"
+    );
+    // Its one goal has no name of its own, only the prefix APP.
+    assert_eq!(probe["goals"], 0, "{seen}");
     assert_eq!(probe["markup"], 0, "{seen}");
 
     // RAL-283: the Board names the same stories, each in its column, and opens their details.
@@ -1725,6 +1751,52 @@ fn the_main_screen_draws_the_open_rally() {
             "columns": [["Not started", "Second"], ["Being built", ATTACK], ["Waiting for a check"], ["Checked"]],
             "link": "/details#/story/APP-2", "here": "Board", "markup": 0,
         }),
+        "{seen}"
+    );
+}
+
+/// With no rally yet, it doesn't send anyone to a Watchman's terminal that isn't there.
+#[test]
+fn before_a_rally_the_main_screen_says_where_the_watchman_is() {
+    let Some(chrome) = browser() else { return };
+    let viewer = start();
+    let probe = r##"(async () => {
+        const until = Date.now() + 20000;
+        while (!document.querySelector("#middle .title") && Date.now() < until) await new Promise((r) => setTimeout(r, 50));
+        return [{ running: true }, { running: null, not_started: "starting" }, { running: false }].map((watchman) => {
+            status.lantern = { ...status.lantern, watchman: { waiting: 0, ...watchman } };
+            draw(true);
+            return [...document.querySelectorAll("#middle p")].map((line) => line.textContent);
+        });
+    })()"##;
+    let (ok, seen, stderr) = run_browser_env(
+        &viewer,
+        &chrome,
+        Some(probe),
+        None,
+        None,
+        &[("RALLY_BROWSER_PAGE", "/")],
+    );
+    assert!(ok, "{seen}\n{stderr}");
+    assert_eq!(
+        seen["probe"],
+        json!([
+            [
+                "Watchman",
+                "No rally yet",
+                "Tell the Watchman, in its terminal, what you want built."
+            ],
+            [
+                "Watchman is starting",
+                "No rally yet",
+                "Once it's up, tell it what you want built."
+            ],
+            [
+                "Watchman isn't running",
+                "No rally yet",
+                "Type rally in a terminal to start it. Then tell the Watchman what you want built."
+            ],
+        ]),
         "{seen}"
     );
 }
@@ -3475,17 +3547,26 @@ fn start_ticking() -> Viewer {
 }
 
 /// The status, once the viewer has read the inbox and it shows `open` items.
+///
+/// Only for a change that moves that count. For any other, name what changed, with [`status_when`].
 fn inbox_status(viewer: &Viewer, open: u64) -> Value {
+    status_when(viewer, &format!("{open} open"), |status| {
+        status["ledger"]["inbox"]["open"] == open
+    })
+}
+
+/// The status, once the viewer has read what makes `shows` true. `what` names it if it never does.
+fn status_when(viewer: &Viewer, what: &str, shows: impl Fn(&Value) -> bool) -> Value {
     let mut status = Value::Null;
     for _ in 0..200 {
         let (_, text) = get(viewer, "/api/status");
         status = serde_json::from_str(body_of(&text)).unwrap_or(Value::Null);
-        if status["ledger"]["inbox"]["open"] == open {
+        if shows(&status) {
             return status;
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
-    panic!("the inbox never showed {open} open: {status}");
+    panic!("the status never showed {what}: {status}");
 }
 
 /// A tick as the page sends it, with these extra headers.
@@ -4397,10 +4478,16 @@ fn the_page_answers_a_question_through_the_dashboards_own_pairing() {
     let red = json!({"item": 1, "answer": "red", "replaces": 3});
     assert_eq!(post(&here, &token, &red).1["recorded"], 4);
 
-    let status = inbox_status(&viewer, 1);
-    let items = status["ledger"]["inbox"]["items"].as_array().unwrap();
-    let row = items.iter().find(|row| row["seq"] == 1).unwrap();
-    assert_eq!(row["answer"]["text"], "red", "{row}");
+    // The first answer already left one open, so the count can't say that the second has been read.
+    let answered = |status: &Value| {
+        let items = status["ledger"]["inbox"]["items"].as_array()?;
+        items.iter().find(|row| row["seq"] == 1).cloned()
+    };
+    let status = status_when(&viewer, "the changed answer", |status| {
+        answered(status).is_some_and(|row| row["answer"]["text"] == "red")
+    });
+    assert_eq!(status["ledger"]["inbox"]["open"], 1, "{status}");
+    let row = answered(&status).unwrap();
     assert_eq!(row["answer"]["replaced"], 1, "{row}");
     assert_eq!(row["answer"]["delivery"], "waiting", "{row}");
     let next = as_team(&["next", "--team", "ral"]);

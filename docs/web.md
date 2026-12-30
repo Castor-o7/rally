@@ -262,7 +262,9 @@ rally close-rally --note "stood down"  # it becomes a past rally, kept whole
 
 While a rally is open, the overview is its board: only its projects, only its teams, and only what was recorded
 since it opened, plus each of its projects' stories still held (claimed, in review or sent back) whenever that
-was, so work in flight when the rally opens stays on it. The rally's teams are shown whatever the age of their last
+was, so work in flight when the rally opens stays on it. Stories planned before it opened are on it too (RAL-299):
+those not started and first recorded after their project's previous rally closed, or at any time if it never had one.
+An older one that nobody started joins when it's assigned. The rally's teams are shown whatever the age of their last
 declared state. That covers the ledger's figures and evidence, the declared team states, the roster's sessions,
 and the watchman's writeup if it was written before the rally opened (RAL-104). A listed session brings in the ledger team of its Muster
 project, so `--team plush-tortoise` brings `rally` too. Track records stay all-time, and say so.
@@ -468,10 +470,11 @@ why.
   key, and holds only while the key it was made under is still in the file. No response or printed line
   carries the key, and keys, codes and sessions are compared in constant time.
 - **Only pressing Sign in spends a code.** `GET /?code=…` answers a page with one form, which posts the code
-  back to `/`; the page has its own content security policy, which allows that form and nothing else (no
-  script, no style, no other site). It shows the code only if it's a code's 64 hex digits. The POST is held to
+  back to `/`; the page has its own content security policy, which allows that form, Rally's own style and nothing else (no
+  script, no other site). It shows the code only if it's a code's 64 hex digits. The POST is held to
   the same `Origin` and `Sec-Fetch-Site` rules as every request, so another site's form can't press it, and a
-  POST without a code is still refused as a write. The sign-in page's referrer policy is `same-origin` (header
+  POST without a code is still refused as a write. Its style, `/sign-in.css`, is the one file
+  served to a browser that isn't signed in; it's the same for everyone and holds nothing private. The sign-in page's referrer policy is `same-origin` (header
   and `<meta>`), where every other page's is `no-referrer`: under `no-referrer` a browser sends `Origin: null`
   with a form's POST, and `Origin: null` is refused, so the button never worked in Chrome. `same-origin` sends
   the real origin back to this page and nothing to any other site; the page links nowhere else.

@@ -4,16 +4,17 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="same-origin">
+<meta name="color-scheme" content="dark light">
 <title>Rally: sign in</title>
+<link rel="stylesheet" href="/sign-in.css">
 </head>
 <body>
 <h1>Rally</h1>
-<p>This one-time code signs this browser in to the viewer. It works once, within a minute.</p>
 <form method="post" action="/">
 <input type="hidden" name="code" value="{{CODE}}">
-<button type="submit" autofocus>Sign in</button>
+<button type="submit" autofocus>Open the dashboard</button>
 </form>
-<p>Opening this page doesn't use the code; only the button does, so a browser fetching the address ahead of you
-can't spend it.</p>
+<p>This signs in this browser. The link works once, for one minute: after that, type <code>rally view</code> in a
+terminal for a new one.</p>
 </body>
 </html>
