@@ -32,7 +32,8 @@ use rally::window;
 struct Cli {
     #[command(flatten)]
     ledger: rally::store::LedgerFlags,
-    /// The pairing file. Defaults to ~/.config/rally/client.json.
+    /// The pairing file. Defaults to ~/.config/rally/client.json, or without one, to the Rally that
+    /// `rally` started. With RALLY_HOME set, it's that Rally's.
     #[arg(long, env = "RALLY_CONFIG")]
     config: Option<PathBuf>,
     /// The credential to record when writing directly with --db. The service sets its own.
@@ -154,6 +155,9 @@ enum Command {
     },
     /// Restart one of Rally's background parts, named as `rally status` names it.
     Restart { part: String },
+    /// The background part that backs the ledger up each day (RAL-274). `rally` starts it.
+    #[command(hide = true)]
+    KeepBackups,
     /// Begin a rally, as the Watchman: open it in the ledger, then a terminal for each team. Run
     /// again, it opens only what's missing.
     Begin {
@@ -1373,6 +1377,7 @@ fn launcher(command: Option<&Command>) -> Option<Result<(), String>> {
             Ok(())
         }),
         Some(Command::Restart { part }) => run(&|home| parts::restart(home, part)),
+        Some(Command::KeepBackups) => run(&parts::keep_backups),
         Some(Command::Begin {
             name,
             projects,
@@ -3434,9 +3439,22 @@ fn digest_pass(
     // Through Marshal's daemon, a designated name is followed through the open rally's session
     // records to a live session (RAL-199). Both are read once, when a digest is first due.
     let through_marshal = shims.iter().any(|source| source == rally::marshal::SOURCE);
+    let launched = (named == Some(rally::launch::WATCHMAN)
+        && std::env::var_os(rally::home::HOME_ENV).is_some())
+    .then(rally::home::Home::from_env)
+    .transpose()?;
     let routing: std::cell::OnceCell<(Value, Vec<String>)> = std::cell::OnceCell::new();
     // The name a digest for `name` goes to, or `None` with the reason in `row`.
     let route_to = |name: &str, row: &mut Value| -> Option<String> {
+        // Started by `rally` (RAL-274): the launcher wrote down the Watchman's session.
+        if let Some(home) = &launched {
+            let to = rally::launch::address(home, name);
+            if to.is_none() {
+                row["decision"] = json!("due, and kept until the Watchman is started");
+                row["not_started"] = json!(true);
+            }
+            return to;
+        }
         if through_marshal {
             let (open, live) = routing.get_or_init(|| {
                 let open = get("/v1/rallies")
@@ -3692,6 +3710,8 @@ fn digest_pass(
                     .to_owned();
                 let delivery = match (due, row["decision"] == "sent") {
                     (_, true) => Delivery::Sent,
+                    // No one has started a Watchman yet, which is nothing to alarm the operator about.
+                    _ if row["not_started"] == true => Delivery::NotDue,
                     (true, false) => Delivery::Undelivered(&why),
                     (false, false) => Delivery::NotDue,
                 };
@@ -4081,9 +4101,24 @@ fn create_new_private(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
 fn config_path(config: Option<PathBuf>) -> Result<PathBuf, Box<dyn std::error::Error>> {
     match config {
         Some(path) => Ok(path),
+        // The default is a hand-made setup's pairing, never the one of the Rally that started them.
+        None if std::env::var_os(rally::launch::AGENT_ENV).is_some() => {
+            Err("this session was started by Rally, and has no pairing with its ledger: \
+                 RALLY_CONFIG isn't set. Tell the person, who can type `rally stop` and then `rally`."
+                .into())
+        }
         None => {
             let home = std::env::var_os("HOME").ok_or("HOME isn't set; use --config")?;
-            Ok(PathBuf::from(home).join(".config/rally/client.json"))
+            let by_hand = PathBuf::from(home).join(".config/rally/client.json");
+            // A hand-made setup keeps its own ledger, unless RALLY_HOME names a Rally. Anyone else
+            // has only the one that `rally` started.
+            let named = std::env::var_os(rally::home::HOME_ENV).is_some_and(|home| !home.is_empty());
+            let started = rally::parts::person_pairing(&rally::home::Home::from_env()?);
+            if named || (!by_hand.exists() && started.exists()) {
+                Ok(started)
+            } else {
+                Ok(by_hand)
+            }
         }
     }
 }
@@ -4773,6 +4808,7 @@ fn run(cli: Cli, command: Command) -> Result<String, Box<dyn std::error::Error>>
         | Command::Status { .. }
         | Command::Stop { .. }
         | Command::Restart { .. }
+        | Command::KeepBackups
         | Command::Begin { .. } => return Err("handled before the ledger is read".into()),
         Command::Serve(args) => return rally::serve::run(location, args),
         Command::AddMachine {

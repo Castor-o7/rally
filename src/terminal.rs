@@ -12,7 +12,12 @@ struct App {
 }
 
 const LINUX: &[App] = &[
-    app("konsole", "konsole", &["--separate", "-e"]),
+    // Konsole shows the title tmux sends it, which says whose window it is, only when asked to.
+    app(
+        "konsole",
+        "konsole",
+        &["--separate", "-p", "LocalTabTitleFormat=%w", "-e"],
+    ),
     app("gnome-terminal", "gnome-terminal", &["--"]),
     app("ptyxis", "ptyxis", &["--new-window", "--"]),
     app("kitty", "kitty", &[]),

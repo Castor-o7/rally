@@ -235,7 +235,7 @@ pub fn begin(
     })?;
     let names: Vec<String> = (1..=count).map(team).collect();
     let opened = match open {
-        Some((name, projects)) => open_rally(name, projects, &names)?,
+        Some((name, projects)) => open_rally(home, name, projects, &names)?,
         None => json!("not asked for"),
     };
     worktree(home, &project, WATCHMAN)?;
@@ -300,7 +300,11 @@ pub fn status_words(status: &Value) -> String {
         };
         out += &format!("  {:<14}{how}\n", text(&agent["name"]));
     }
-    for part in rows("parts") {
+    let parts = rows("parts");
+    // With Rally stopped, a list of parts that aren't running says nothing more.
+    let quiet =
+        status["running"] != json!(true) && parts.iter().all(|part| part["ok"] != json!(true));
+    for part in parts.iter().filter(|_| !quiet) {
         let mark = if part["ok"] == json!(true) {
             "ok"
         } else {
@@ -375,11 +379,11 @@ fn ensure(home: &Home, tmux: &Tmux, project: &Path, who: &str) -> Result<bool, S
     let role = ours.join(format!("{who}.md"));
     let settings = Settings::load(home)?.unwrap_or_default();
     let check = home.worktrees()?.join(slug(project)).join(WATCHMAN);
-    if who == WATCHMAN {
-        // Named to Claude Code now, and made a worktree at `begin`: there may be no repository yet.
-        std::fs::create_dir_all(&check)
-            .map_err(|why| format!("can't make {}: {why}", check.display()))?;
-    }
+    // Claude Code takes a worktree of a trusted project without a word, and asks about any other
+    // folder. So it's named only once it is one: with no commit yet, from the next start on.
+    let has_checkout = who == WATCHMAN
+        && git(project, &["rev-parse", "--verify", "--quiet", "HEAD"]).is_ok()
+        && worktree(home, project, WATCHMAN)? == check;
     let wiring = parts::wiring(home, who)?;
 
     let id_file = ours.join(format!("{who}.id"));
@@ -414,13 +418,17 @@ fn ensure(home: &Home, tmux: &Tmux, project: &Path, who: &str) -> Result<bool, S
     let mut env = vec![
         (HOME_ENV.to_owned(), home.root().display().to_string()),
         (AGENT_ENV.to_owned(), who.to_owned()),
-        ("PATH".to_owned(), path_with_rally()?),
     ];
     env.extend(wiring.env);
     for (name, value) in env {
         run.args(["-e", &format!("{name}={value}")]);
     }
-    run.arg("--").arg(claude);
+    // tmux's server can hold these too, so they're taken away in front of Claude Code itself.
+    run.args(["--", "env"]);
+    for name in &wiring.unset {
+        run.args(["-u", name]);
+    }
+    run.arg(claude);
     if let Some(config) = wiring.mcp_config {
         // First: it takes every word up to the next option.
         run.arg("--mcp-config").arg(config);
@@ -428,7 +436,7 @@ fn ensure(home: &Home, tmux: &Tmux, project: &Path, who: &str) -> Result<bool, S
     if let Some(settings) = wiring.settings {
         run.arg("--settings").arg(settings);
     }
-    if who == WATCHMAN {
+    if has_checkout {
         run.arg("--add-dir").arg(&check);
     }
     run.args(["--name", who, which, &id])
@@ -543,19 +551,6 @@ fn has_conversation(id: &str) -> bool {
         .is_some_and(|dirs| dirs.flatten().any(|dir| dir.path().join(&file).is_file()))
 }
 
-/// The `PATH` with this very `rally` first, so an agent never runs another one.
-fn path_with_rally() -> Result<String, String> {
-    let rally = std::env::current_exe().map_err(|why| why.to_string())?;
-    let mut dirs: Vec<PathBuf> = rally.parent().map(Path::to_owned).into_iter().collect();
-    dirs.extend(std::env::split_paths(
-        &std::env::var_os("PATH").unwrap_or_default(),
-    ));
-    std::env::join_paths(dirs)
-        .map_err(|why| why.to_string())?
-        .into_string()
-        .map_err(|_| "the PATH isn't text".to_owned())
-}
-
 // ---- The project ----
 
 /// The folder `rally` was typed in, or the top of the git repository it's in.
@@ -641,8 +636,13 @@ fn write(path: &Path, text: &str) -> Result<(), String> {
 
 /// Opens the rally, through this same program, as whoever ran `begin`. One that is already open
 /// under the same name is left as it is.
-fn open_rally(name: &str, projects: &[String], teams: &[String]) -> Result<Value, String> {
-    let rallies = ledger(&["rallies".to_owned()])?;
+fn open_rally(
+    home: &Home,
+    name: &str,
+    projects: &[String],
+    teams: &[String],
+) -> Result<Value, String> {
+    let rallies = ledger(home, &["rallies".to_owned()])?;
     let open = &rallies["open"];
     if !open.is_null() {
         return if open["name"] == json!(name) {
@@ -661,14 +661,21 @@ fn open_rally(name: &str, projects: &[String], teams: &[String]) -> Result<Value
             .map(|project| format!("--project={project}")),
     );
     args.extend(teams.iter().map(|team| format!("--team={team}")));
-    ledger(&args)?;
+    ledger(home, &args)?;
     Ok(json!("opened"))
 }
 
-fn ledger(args: &[String]) -> Result<Value, String> {
+/// Runs a command on this Rally's ledger: as the agent whose session this is, or as the person,
+/// whose shell may be set up for another ledger.
+fn ledger(home: &Home, args: &[String]) -> Result<Value, String> {
     let rally = std::env::current_exe().map_err(|why| why.to_string())?;
-    let out = Command::new(rally)
-        .args(args)
+    let mut run = Command::new(rally);
+    run.args(args).env_remove("RALLY_DB");
+    if std::env::var_os(AGENT_ENV).is_none() {
+        run.env("RALLY_CONFIG", parts::person_pairing(home))
+            .env("RALLY_NAME", parts::PERSON);
+    }
+    let out = run
         .stdin(Stdio::null())
         .output()
         .map_err(|why| why.to_string())?;
