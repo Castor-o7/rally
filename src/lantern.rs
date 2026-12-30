@@ -42,6 +42,17 @@ pub fn lantern(
         .filter(|(_, row)| row["state"] != json!("dropped"))
         .map(|(id, row)| story(id, row, projects))
         .collect();
+    // Beside the count and never in it (RAL-301). Only a closed rally has any.
+    let planned: Vec<Value> = shown["planned_not_started"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(|id| {
+            let story = story(id, &ledger["stories"][id], projects);
+            json!({"id": id, "title": story["title"]})
+        })
+        .collect();
     let checked = stories.iter().filter(|s| s["state"] == "verified").count();
     let waiting = stories.iter().filter(|s| s["state"] == "in_review").count();
     let asks = asks(&ledger["inbox"]);
@@ -59,6 +70,7 @@ pub fn lantern(
         "read_at_ms": ledger["read_at_ms"],
         "total": stories.len(),
         "checked": checked,
+        "planned_not_started": planned,
         "goals": goals(shown, &stories, projects),
         "teams": teams,
         "watchman": {"waiting": waiting, "running": running(WATCHMAN, local, &Value::Null),
@@ -253,6 +265,7 @@ fn teams(
                     "on": blocker["on_team"].as_str().or(blocker["on_story"].as_str()),
                 })),
                 "running": running(&folded, local, roster),
+                "not_started": local["not_started"][&folded],
             })
         })
         .collect()
@@ -458,6 +471,31 @@ mod tests {
     }
 
     #[test]
+    fn what_a_closed_rally_never_started_is_beside_its_count() {
+        let mut ledger = ledger();
+        assert_eq!(
+            drawn(&ledger, &Value::Null, 0)["planned_not_started"],
+            json!([])
+        );
+        ledger["rallies"] = json!({"open": null, "rallies": [
+            {"name": "R", "seq": 20, "projects": ["APP"], "closed": {"seq": 21, "at_ms": 9}}]});
+        let before = drawn(&ledger, &Value::Null, 0);
+        ledger["rallies"]["rallies"][0]["planned_not_started"] = json!(["APP-1", "APP-2"]);
+        let got = drawn(&ledger, &Value::Null, 0);
+        assert_eq!(
+            got["planned_not_started"],
+            json!([{"id": "APP-1", "title": "One"}, {"id": "APP-2", "title": "Two"}])
+        );
+        for same in ["phase", "total", "checked", "goals"] {
+            assert_eq!(got[same], before[same], "{same}");
+        }
+        assert_eq!(
+            (&got["phase"], &got["total"]),
+            (&json!("closed"), &json!(0))
+        );
+    }
+
+    #[test]
     fn what_is_only_starting_isn_t_shown_as_stopped() {
         let local = |not_started: Value| json!({"agents": [], "parts": [{"name": "backups", "ok": false}], "not_started": not_started});
         let starting = local(json!({"watchman": "starting", "lamplighter": "starting"}));
@@ -500,6 +538,22 @@ mod tests {
         assert_eq!(
             drawn(&ledger(), &local, 20 * MINUTE)["lamplighter"]["check"],
             "fresh"
+        );
+    }
+
+    #[test]
+    fn a_team_the_watchman_hasn_t_started_yet_hasn_t_stopped() {
+        let local = json!({"agents": [{"name": "watchman", "ok": true}], "not_started": {"team-1": "waiting"}});
+        let got = drawn(&ledger(), &local, 0);
+        let one = team(&got, "team-1");
+        assert_eq!(
+            (&one["running"], &one["not_started"]),
+            (&Value::Null, &json!("waiting"))
+        );
+        let two = team(&got, "team-2");
+        assert_eq!(
+            (&two["running"], &two["not_started"]),
+            (&json!(false), &Value::Null)
         );
     }
 

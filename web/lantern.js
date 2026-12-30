@@ -109,6 +109,7 @@ function middle(data, story) {
   if (!data.total) {
     box.replaceChildren(eye(data.watchman), h("p", "dim", "Watchman"), h("p", "title", "No stories yet"),
       h("p", "dim", data.phase === "open" ? "They appear here as the Watchman adds them." : "This rally closed without any."));
+    if (left(data).length) box.replaceChildren(eye(data.watchman), h("p", "dim", "Watchman"), h("p", "title", "Nothing was started"), planned(data, 3));
     return;
   }
   const watch = data.watchman;
@@ -120,7 +121,19 @@ function middle(data, story) {
   if (data.phase === "closed" || watch.not_started || watch.running === false) watched = null;
   box.replaceChildren(h("p", "count", String(data.checked)), h("p", "dim", "of " + data.total + (data.incomplete ? " or more" : "") + " checked"),
     eye(watch), watched || "", h("p", "", doing),
-    watch.running === false && data.phase !== "closed" ? h("p", "dim", "Type rally in a terminal to start it.") : "");
+    watch.running === false && data.phase !== "closed" ? h("p", "dim", "Type rally in a terminal to start it.") : "",
+    left(data).length ? h("p", "dim", plannedLine(data)) : "");
+}
+
+// What a closed rally had planned that nobody started. It's beside the count, never in it.
+const left = (data) => data.planned_not_started || [];
+const plannedLine = (data) => left(data).length + " planned, not started";
+function planned(data, most) {
+  const names = left(data).slice(0, most).map((story) => h("li", "", String(story.title || story.id)));
+  const more = left(data).length - names.length;
+  const box = h("div", "", h("p", "dim", plannedLine(data)), h("ul", "", ...names, more ? h("li", "dim", "and " + more + " more") : null));
+  box.className = "planned";
+  return box;
 }
 
 function drawRing(data, width, height, small) {
@@ -218,6 +231,7 @@ function teamWords(team) {
   if (team.running === false) return timed("Not running", null, "", "wrong");
   const stopped = team.stopped;
   if (stopped && stopped.on_you) return timed("Waiting for you, ", stopped.at_ms, "", "you");
+  if (team.not_started) return timed("Waiting for the Watchman to start it", null, "");
   if (stopped) return timed(stopped.on ? ["Waiting for ", keep(stopped.on + ","), " "] : "Waiting, ", stopped.at_ms, "");
   const before = { claimed: "Building, ", sent_back: "Sent back ", in_review: "Handed in " }[team.state];
   if (!before) return timed("Free", null, "");
@@ -298,7 +312,7 @@ function drawTeams(data, ring, width, height, small) {
       if (angle !== undefined) {
         ring.picture.append(s("path", { class: "thread", stroke: colour, d: thread(ring, angle, x, y, lane++) }));
       }
-      if (team.story && !off) ring.picture.append(s("circle", { class: "halo", cx: x, cy: y, r: 19, fill: colour, filter: "url(#blur)" }));
+      if (team.story && !off && !team.not_started) ring.picture.append(s("circle", { class: "halo", cx: x, cy: y, r: 19, fill: colour, filter: "url(#blur)" }));
       const orb = s("circle", { class: "orb", cx: x, cy: y, r: 10, stroke: colour });
       if (off) orb.setAttribute("stroke-dasharray", "4 3");
       ring.picture.append(orb);
@@ -327,7 +341,7 @@ function card(story, goal, team) {
   const facts = [story.title ? story.id : null, story.state === "ready" ? null : story.team].filter(Boolean)
     .flatMap((fact, i) => [i ? " · " : null, keep(String(fact))]);
   const on = team && team.story === story.id ? team : null;
-  const stuck = on && (on.running === false || on.stopped);
+  const stuck = on && (on.running === false || on.not_started || on.stopped);
   const item = h("li", "", mark(story.state), h("div", "", link, h("small", "", ...facts),
     stuck ? teamWords(on) : story.state === "sent_back" ? timed("Sent back ", story.at_ms, " ago", "back")
       : story.state === "ready" ? null : timed("", story.at_ms, story.state === "claimed" ? "" : " ago")));
@@ -387,6 +401,8 @@ function drawBoard(data) {
   board.id = "columns";
   if (data.total > 40) board.className = "many";
   box.append(board);
+  // Below the columns, since it can be long.
+  if (left(data).length) box.append(planned(data, 10));
   return box;
 }
 

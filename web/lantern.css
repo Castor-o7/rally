@@ -130,6 +130,8 @@ button:disabled { opacity: .5; cursor: default; }
 #board > p { margin: 8px 0 20px; color: var(--dim); }
 #board > p b { font-size: 19px; font-weight: 500; color: var(--ink); }
 #board #middle { left: 50%; top: 45%; width: 260px; }
+#board > .planned { margin-top: 30px; }
+#board > .planned p { margin: 0 0 6px; color: var(--dim); }
 #progress { display: flex; gap: 4px; margin-top: 14px; }
 #progress svg:not(.defs) { flex: 1 1 0; min-width: 6px; height: 14px; border-radius: 4px; }
 #columns { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 22px; }

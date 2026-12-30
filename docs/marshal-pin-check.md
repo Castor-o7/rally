@@ -28,7 +28,7 @@ Both sha256 lines are always there: a daemon-only deploy carries the shim's forw
 | problem | the running daemon is the recorded one | sha256 of `/proc/<MainPID of marshal-daemon.service>/exe` |
 | problem | the recorded commit is on the fork's line | `git merge-base --is-ancestor <commit> main` in the check's own bare mirror, `~/.local/state/marshal-pin-check/marshal.git`, after fetching Castor-o7/marshal's `main` into it |
 | problem | the installed shim is the recorded one | sha256 of `~/.cargo/bin/marshal-shim` |
-| behind | every `marshal-shim` process here is the recorded shim | sha256 of each `/proc/<pid>/exe` (MCP shims and waiters) |
+| behind | every `marshal-shim` process started from the installed shim's path is the recorded shim | sha256 of each `/proc/<pid>/exe` (MCP shims and waiters) |
 | behind | every connected session, any machine, declares the recorded shim commit | `marshal-shim roster`'s `declared.shim.commit`; `unknown` (a shim from before MAR-119) is behind; hook-only rows are skipped |
 
 The mirror is the check's own (RAL-243): it's made on first use and only ever fetches the
@@ -37,6 +37,10 @@ in such as `~/src/marshal`. A failed fetch is a note and the last fetch is used.
 mirror hasn't got is a problem only when this run's fetch succeeded; after a failed fetch (a rate
 limit, the network) it's a note, "couldn't judge the fork's line", since a deploy's own run checks
 a commit that is new by definition.
+
+A shim started from any other path isn't this Marshal's, such as one of the Marshal that a Rally
+brings along or a test starts, so it's a note and never behind (RAL-308: on 12-30 a test run's two
+raised the item). If such a shim does join this Marshal, the roster row judges it.
 
 A daemon restarted since the record was written, with the same binary, is fine: the exe's
 sha256 is what's checked. An unreadable roster is a note, not an alarm (the daemon checks

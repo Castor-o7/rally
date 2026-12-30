@@ -170,6 +170,8 @@ struct Written {
     /// The Postgres major version that made the data.
     postgres_major: Option<u32>,
     socket_dir: Option<PathBuf>,
+    /// When the digest was last started, so that a look from before a stop isn't taken for its health.
+    digest_started_ms: Option<i64>,
     /// The loopback port of each listener, kept so that running agents still find it after a restart.
     ports: BTreeMap<String, u16>,
     processes: BTreeMap<String, Process>,
@@ -750,17 +752,9 @@ impl<'a> Set<'a> {
                 let last = kept
                     .iter()
                     .filter_map(|kept| kept[WATCHMAN]["last_pass_ms"].as_i64())
-                    .next()
-                    .ok_or("hasn't looked at the ledger yet")?;
-                let ago = (now_ms() - last) / 1000;
-                if ago < DIGEST_LATE.as_secs() as i64 {
-                    Ok("tells the Watchman what changed".into())
-                } else {
-                    Err(format!(
-                        "last looked at the ledger {ago} seconds ago; see {}",
-                        self.log("digest").display()
-                    ))
-                }
+                    .next();
+                digest_health(last, written.digest_started_ms, now_ms())
+                    .map_err(|why| format!("{why}; see {}", self.log("digest").display()))
             }
             _ => {
                 let at = address(written, "viewer")?;
@@ -1414,6 +1408,7 @@ impl<'a> Set<'a> {
             .args(["digest", "--every", "10s", "--quiet", "15s", "--max", "1m"])
             .args(["--watchman", WATCHMAN]);
         self.with_marshal(written, &mut command)?;
+        written.digest_started_ms = Some(now_ms());
         self.launch(written, "digest", &mut command)
     }
 
@@ -1438,6 +1433,31 @@ impl<'a> Set<'a> {
             .env("MARSHAL_TOKEN", NO_TOKEN)
             .env("XDG_CONFIG_HOME", self.dir.join("marshal/config"));
         Ok(())
+    }
+}
+
+/// How a digest that runs is doing, by its last look at the ledger and its last start (RAL-303). It has as long
+/// for its first look as between any two.
+fn digest_health(last: Option<i64>, started: Option<i64>, now: i64) -> Result<String, String> {
+    let late = |since: i64| now - since >= DIGEST_LATE.as_millis() as i64;
+    let seconds = |since: i64| (now - since) / 1000;
+    match (last, started) {
+        (last, Some(started)) if last.is_none_or(|last| last < started) => {
+            if late(started) {
+                Err(format!(
+                    "started {} seconds ago and hasn't looked at the ledger yet",
+                    seconds(started)
+                ))
+            } else {
+                Ok("is starting".into())
+            }
+        }
+        (None, _) => Err("hasn't looked at the ledger yet".into()),
+        (Some(last), _) if late(last) => Err(format!(
+            "last looked at the ledger {} seconds ago",
+            seconds(last)
+        )),
+        _ => Ok("tells the Watchman what changed".into()),
     }
 }
 
@@ -1785,6 +1805,28 @@ fn started_at(pid: u32) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// RAL-303: what the digest did before a stop says nothing of the one that has just started.
+    #[test]
+    fn a_digest_that_has_just_started_is_starting_until_it_is_late() {
+        let now = 10_000_000;
+        let ago = |seconds: i64| Some(now - seconds * 1000);
+        let said = |last, started| digest_health(last, started, now);
+        let starting = Ok("is starting".to_owned());
+        let well = Ok("tells the Watchman what changed".to_owned());
+        assert_eq!(said(None, ago(5)), starting, "a new Rally");
+        assert_eq!(said(ago(9_000), ago(5)), starting, "after a long stop");
+        assert_eq!(said(ago(9_000), ago(119)), starting);
+        let late = said(ago(9_000), ago(120)).unwrap_err();
+        assert!(late.contains("started 120 seconds ago"), "{late}");
+        assert_eq!(said(ago(3), ago(5)), well);
+        assert_eq!(said(ago(119), ago(9_000)), well);
+        let stuck = said(ago(120), ago(9_000)).unwrap_err();
+        assert!(stuck.contains("last looked at the ledger 120 seconds ago"));
+        // One started by a Rally that didn't write it down.
+        assert_eq!(said(ago(3), None), well);
+        assert!(said(ago(120), None).is_err() && said(None, None).is_err());
+    }
 
     #[test]
     fn a_process_is_known_by_its_start_as_well_as_its_number() {

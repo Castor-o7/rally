@@ -1755,6 +1755,113 @@ fn the_main_screen_draws_the_open_rally() {
     );
 }
 
+/// RAL-301: a closed rally says what was planned and never started, by name, on each page, beside a count
+/// that stays as it was. Names are text, whatever they hold.
+#[test]
+fn a_closed_rally_names_what_was_planned_and_never_started() {
+    const ATTACK: &str = "<img src=x onerror=alert(1)>";
+    let titles = || {
+        let more = (2..=12).map(|n| format!("Story {n}"));
+        std::iter::once(ATTACK.to_owned())
+            .chain(more)
+            .collect::<Vec<_>>()
+    };
+    let Some(chrome) = browser() else { return };
+    let viewer = start_after("[]", None, 60, |db, dir| {
+        let write = |args: &[&str]| {
+            let out = on(db, dir)
+                .args(["--credential", "a1", "--as", "author"])
+                .args(args)
+                .output()
+                .unwrap();
+            let why = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "{args:?}: {why}");
+        };
+        for title in titles() {
+            write(&[
+                "new-story",
+                "APP",
+                "--title",
+                &title,
+                "--roadmap",
+                "/dev/null",
+            ]);
+        }
+        write(&["open-rally", "--name", "First", "--project", "APP"]);
+        write(&["close-rally", "--note", "stood down"]);
+    });
+    let look = |page: &str, wait: &str, probe: &str| {
+        let probe = format!(
+            r##"(async () => {{
+                const until = Date.now() + 20000;
+                while (!document.querySelector("{wait}") && Date.now() < until) await new Promise((r) => setTimeout(r, 50));
+                const texts = (what) => [...document.querySelectorAll(what)].map((n) => n.textContent);
+                return {{ shown: {probe}, markup: document.querySelectorAll("img[src=x]").length }};
+            }})()"##
+        );
+        let env = [("RALLY_BROWSER_PAGE", page)];
+        let (ok, seen, stderr) = run_browser_env(&viewer, &chrome, Some(&probe), None, None, &env);
+        assert!(ok, "{seen}\n{stderr}");
+        assert_eq!(seen["probe"]["markup"], 0, "{page}: {seen}");
+        seen["probe"]["shown"].clone()
+    };
+    for page in ["/", "/board"] {
+        assert_eq!(
+            look(
+                page,
+                ".planned",
+                r##"[...texts("#middle .title"), ...texts(".planned p, .planned li")]"##
+            ),
+            json!([
+                "Nothing was started",
+                "12 planned, not started",
+                ATTACK,
+                "Story 2",
+                "Story 3",
+                "and 9 more"
+            ]),
+            "{page}"
+        );
+    }
+    let details = look("/details#/rally/13", ".planned", r##"texts(".planned")"##);
+    assert_eq!(
+        details,
+        json!([format!(
+            "12 planned, not started: APP-1 {ATTACK}; {}; and 2 more",
+            (2..=10)
+                .map(|n| format!("APP-{n} Story {n}"))
+                .collect::<Vec<_>>()
+                .join("; ")
+        )])
+    );
+    // With some work done, the middle keeps its count, and the Board names the first ten.
+    let counted = r##"(() => {
+        const story = { id: "APP-9", title: "Done", state: "verified" };
+        status.lantern = { ...status.lantern, total: 1, checked: 1, goals: [{ name: "APP", stories: [story] }] };
+        draw(true);
+        return texts("#middle p, #board > p, .planned p, .planned li");
+    })()"##;
+    let ring = look("/", ".planned", counted);
+    let ring = ring.as_array().unwrap();
+    assert!(
+        ring.contains(&json!("of 1 checked")) && ring.contains(&json!("12 planned, not started")),
+        "{ring:?}"
+    );
+    assert_eq!(
+        look("/board", ".planned", counted),
+        json!(
+            [
+                "1 of 1 checked".to_owned(),
+                "12 planned, not started".to_owned()
+            ]
+            .into_iter()
+            .chain(titles().into_iter().take(10))
+            .chain(["and 2 more".to_owned()])
+            .collect::<Vec<_>>()
+        )
+    );
+}
+
 /// With no rally yet, it doesn't send anyone to a Watchman's terminal that isn't there.
 #[test]
 fn before_a_rally_the_main_screen_says_where_the_watchman_is() {
@@ -1799,6 +1906,49 @@ fn before_a_rally_the_main_screen_says_where_the_watchman_is() {
         ]),
         "{seen}"
     );
+}
+
+/// After a restart, a team the Watchman hasn't started yet is only waiting; one that died is red (RAL-311).
+#[test]
+fn a_team_not_started_yet_isn_t_drawn_as_one_that_stopped() {
+    let Some(chrome) = browser() else { return };
+    let viewer = start();
+    for (page, item) in [("/", "#teams li"), ("/board", "#columns li")] {
+        let probe = format!(
+            r##"(async () => {{
+            const until = Date.now() + 20000;
+            while (!status?.lantern && Date.now() < until) await new Promise((r) => setTimeout(r, 50));
+            const story = {{ id: "APP-1", title: "One", state: "claimed", team: "team-1", at_ms: 1 }};
+            const look = (team) => {{
+                status.lantern = {{ ...status.lantern, phase: "open", total: 1, checked: 0,
+                    goals: [{{ name: "APP", stories: [story] }}],
+                    teams: [{{ name: "team-1", story: "APP-1", title: "One", state: "claimed", at_ms: 1, ...team }}] }};
+                draw(true);
+                const item = document.querySelector("{item}");
+                return [[...item.querySelectorAll("small")].at(-1).textContent,
+                    item.classList.contains("off") || !!item.querySelector(".wrong")];
+            }};
+            return [look({{ running: null, not_started: "waiting" }}), look({{ running: false }})];
+        }})()"##
+        );
+        let (ok, seen, stderr) = run_browser_env(
+            &viewer,
+            &chrome,
+            Some(&probe),
+            None,
+            None,
+            &[("RALLY_BROWSER_PAGE", page)],
+        );
+        assert!(ok, "{seen}\n{stderr}");
+        assert_eq!(
+            seen["probe"],
+            json!([
+                ["Waiting for the Watchman to start it", false],
+                ["Not running", true]
+            ]),
+            "{page}: {seen}"
+        );
+    }
 }
 
 /// RAL-90, in the browser: ages tick between polls, the live indicator shows, Verified is green

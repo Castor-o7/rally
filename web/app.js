@@ -732,6 +732,12 @@ function renderPast(moment, untrusted) {
       + (rally.closed_by ? " by " + rally.closed_by : "") + (rally.note ? ": " + rally.note : "."));
     if (rally.closed_by || rally.note) closed.append(" ", el("span", "label", "declared"));
     root.append(closed);
+    const planned = rally.planned_not_started || [];
+    if (planned.length) {
+      root.append(el("p", "figure planned", planned.length + " planned, not started: "
+        + planned.slice(0, 10).map((story) => story.title ? story.id + " " + story.title : story.id).join("; ")
+        + (planned.length > 10 ? "; and " + (planned.length - 10) + " more" : "")));
+    }
     root.append(el("p", "muted", rally.rule));
     root.append(eventList(rally.events || [], past.untrusted_text || untrusted, Date.now()));
     const whole = el("a", "", "The whole ledger at record " + rally.closed_seq);
