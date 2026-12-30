@@ -1181,7 +1181,7 @@ fn settings_the_viewer_cant_start_with_are_set_aside_and_good_ones_kept() {
     let folder = scratch.dir.path().display().to_string();
     let missing = scratch.root("none.json").display().to_string();
 
-    // Given on the command line. Each stops the viewer, and is remembered.
+    // Given on the command line, then as found in a Rally that was already stuck.
     for (n, flag, value, field, reason) in [
         (
             1,
@@ -1193,14 +1193,18 @@ fn settings_the_viewer_cant_start_with_are_set_aside_and_good_ones_kept() {
         (2, "--projects", missing, "projects", "No such file"),
     ] {
         let (ok, said) = rally(&set.0, "watchman", &["view", "--no-open", flag, &value]);
-        assert!(!ok, "{said}");
+        assert!(!ok && said.contains(reason), "{said}");
+        // Not remembered, and the dashboard is back without it (RAL-306).
+        assert!(all_ok(&set.0), "{:?}", set.0.health());
+        let mut stuck = kept("view-settings.json");
+        assert!(!stuck.to_string().contains(&value), "{stuck}");
         set.0.stop().unwrap();
-        // Rally can't start here before RAL-309. This is also one that was already stuck.
-        assert!(
-            kept("view-settings.json")[field]
-                .to_string()
-                .contains(&value)
-        );
+        // As 0.1.0 before RAL-309 left it, which stopped every later start.
+        stuck[field] = match field {
+            "summaries" => vec![value.clone()].into(),
+            _ => value.clone().into(),
+        };
+        std::fs::write(pairings.join("view-settings.json"), stuck.to_string()).unwrap();
         set.0.start().unwrap();
         assert!(all_ok(&set.0), "{:?}", set.0.health());
         assert_eq!(asides(), n);

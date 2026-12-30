@@ -278,6 +278,7 @@ enum Command {
     /// It's restarted when it runs another build or other settings. Settings given here are
     /// remembered in view-settings.json beside the pairing, so next time `rally view` alone is enough.
     /// The viewer keeps running after this ends; its output is in view.log there.
+    /// With the Rally that `rally` starts, it opens that Rally's own viewer, and starts none of its own (RAL-306).
     View {
         /// Restart it even if it's current, including a viewer started by hand with `rally web`.
         #[arg(long, conflicts_with = "stop")]
@@ -4822,15 +4823,43 @@ enum Open {
     Window(Option<String>),
 }
 
+/// Whether no Rally was ever set up here: there's no pairing for a viewer to read with, and none answers.
+fn nothing_to_view(config: &Path, bind: Option<&str>) -> Result<bool, String> {
+    if view::viewer_pairing(config).exists() {
+        return Ok(false);
+    }
+    let saved: view::Settings =
+        view::read_json(&config.with_file_name(view::SETTINGS_FILE))?.unwrap_or_default();
+    Ok(!view::answering(bind.unwrap_or(saved.bind())))
+}
+
 /// `rally view` (RAL-82): makes sure the viewer runs this build with these settings, then opens it.
 fn view_command(
     config: &Path,
+    launched: Option<&rally::home::Home>,
     given: &view::Settings,
     restart: bool,
     stop: bool,
     no_open: bool,
     open: Open,
 ) -> Result<String, Box<dyn std::error::Error>> {
+    // The Rally that `rally` started has one viewer, its own (RAL-306). The rest is for a pairing made by hand.
+    if let Some(home) = launched {
+        let config = rally::parts::person_pairing(home);
+        return match rally::launch::dashboard(home, given, restart, stop)? {
+            rally::launch::Dashboard::Up(settings, notes) => {
+                let log = home.log("viewer")?;
+                open_viewer(&config, &settings, notes, &log, no_open, open)
+            }
+            rally::launch::Dashboard::Stopped(count) => {
+                let note = match count {
+                    0 => "no viewer was running".to_owned(),
+                    _ => format!("stopped {count} that Rally had left running"),
+                };
+                Ok(json!({"stopped": [note]}).to_string())
+            }
+        };
+    }
     // Not viewer.json: that name is the viewer's read-only pairing, beside client.json.
     let saved_path = config.with_file_name(view::SETTINGS_FILE);
     let run_path = config.with_file_name(view::RUN_FILE);
@@ -4911,6 +4940,20 @@ fn view_command(
             notes.push(format!("started the viewer (process {pid}) at {bind}"));
         }
     }
+    open_viewer(config, &settings, notes, &log, no_open, open)
+}
+
+/// Opens the viewer that runs with `settings`, signed in.
+fn open_viewer(
+    config: &Path,
+    settings: &view::Settings,
+    mut notes: Vec<String>,
+    log: &Path,
+    no_open: bool,
+    open: Open,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let bind = settings.bind().to_owned();
+    let exe = std::env::current_exe()?;
     // An open window is brought forward, and taken to the route, rather than a second opened. Its
     // session outlives a restart of the viewer, so it needs no code.
     if let Open::Window(route) = &open {
@@ -5332,7 +5375,14 @@ fn run(cli: Cli, command: Command) -> Result<String, Box<dyn std::error::Error>>
                     "rally view reads through the pairing; on the host, use rally web --db".into(),
                 );
             }
+            let named = cli.config.is_some();
             let config = config_path(cli.config)?;
+            let launched = match rally::parts::home_of(&config) {
+                None if !named && !stop && nothing_to_view(&config, bind.as_deref())? => {
+                    Some(rally::home::Home::from_env()?)
+                }
+                launched => launched,
+            };
             let absolute = |path: Option<PathBuf>| -> Option<PathBuf> {
                 path.map(|p| {
                     let p = expand_home(&p);
@@ -5362,7 +5412,15 @@ fn run(cli: Cli, command: Command) -> Result<String, Box<dyn std::error::Error>>
             } else {
                 Open::Browser(browser)
             };
-            return view_command(&config, &given, restart, stop, no_open, open);
+            return view_command(
+                &config,
+                launched.as_ref(),
+                &given,
+                restart,
+                stop,
+                no_open,
+                open,
+            );
         }
         Command::ViewWindow => {
             let config = config_path(cli.config)?;

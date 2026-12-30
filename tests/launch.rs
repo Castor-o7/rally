@@ -522,3 +522,162 @@ fn begin_says_what_is_missing() {
         said(&out)
     );
 }
+
+/// RAL-306: `rally view` opens Rally's own viewer or none, and `rally stop` leaves none.
+#[test]
+fn the_dashboard_is_rally_s_own_and_ends_with_it() {
+    let trial = Trial::new();
+    let pairings = trial.path("h/parts/pairing");
+    let viewers = || rally::view::find(|args| rally::view::reads_from(args, &pairings));
+    let view = |args: &[&str]| {
+        let mut command = trial.command(env!("CARGO_BIN_EXE_rally"), "app");
+        command.arg("view").args(args).env_remove("RALLY_DB");
+        command
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        command.spawn().unwrap()
+    };
+    let done = |args: &[&str]| view(args).wait_with_output().unwrap();
+    let stray = || {
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let bind = port.local_addr().unwrap().to_string();
+        drop(port);
+        // As 0.1.0's `rally view` started one.
+        let child = trial
+            .command(env!("CARGO_BIN_EXE_rally"), "app")
+            .env_remove("RALLY_DB")
+            .arg("--config")
+            .arg(pairings.join("viewer.json"))
+            .args(["web", "--bind", &bind, "--home"])
+            .arg(trial.path("h"))
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let until = Instant::now() + Duration::from_secs(20);
+        while !rally::view::answering(&bind) {
+            assert!(Instant::now() < until, "the stray never answered");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        child
+    };
+
+    // Set up, and never started.
+    let refused = done(&["--no-open"]);
+    assert!(!refused.status.success() && said(&refused).contains("Type `rally`"));
+    assert!(viewers().is_empty() && !trial.path("h/sessions").exists());
+
+    // While it starts, both wait for it.
+    trial.type_rally("one", "app");
+    let until = Instant::now() + Duration::from_secs(60);
+    while !trial.path("h/sessions/started-at").exists() {
+        assert!(Instant::now() < until, "it never began to start");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!trial.path("h/parts/pairing/viewer.json").exists());
+    let (opened, kept) = (view(&["--no-open"]), view(&["--stop"]));
+    let opened = opened.wait_with_output().unwrap();
+    let kept = kept.wait_with_output().unwrap();
+    assert!(
+        opened.status.success() && said(&opened).contains("Waiting for it"),
+        "{}",
+        said(&opened)
+    );
+    assert!(
+        !kept.status.success() && said(&kept).contains("rally restart viewer"),
+        "{}",
+        said(&kept)
+    );
+    let own = || {
+        let text = std::fs::read_to_string(trial.path("h/parts/parts.json")).unwrap();
+        let parts: serde_json::Value = serde_json::from_str(&text).unwrap();
+        (
+            u32::try_from(parts["processes"]["viewer"]["pid"].as_u64().unwrap()).unwrap(),
+            format!("http://127.0.0.1:{}/", parts["ports"]["viewer"]),
+        )
+    };
+    let (first, at) = own();
+    assert!(said(&opened).contains(&at), "{}", said(&opened));
+    assert_eq!(viewers(), [first]);
+    trial.wait_for(&["lamplighter 0", "watchman 1"]);
+
+    // Settings it can't start with aren't kept, and it comes back without them.
+    let bad = done(&["--no-open", "--summaries", "APP=/nowhere"]);
+    assert!(!bad.status.success(), "{}", said(&bad));
+    let (back, _) = own();
+    assert_eq!(viewers(), [back]);
+    let kept = std::fs::read_to_string(pairings.join("view-settings.json")).unwrap();
+    assert!(!kept.contains("nowhere"), "{kept}");
+
+    let folder = trial.path("other").display().to_string();
+    // Restarted, given other settings, or gone, it comes back as a part of Rally.
+    // The `rally` that started it is still open in a terminal, and never collects an ended one.
+    let mut before = back;
+    for args in [
+        &["--no-open", "--restart"][..],
+        &["--no-open", "--watchman-summaries", &folder],
+        &["--no-open"],
+    ] {
+        if args.len() == 1 {
+            let killed = Command::new("kill")
+                .args(["-KILL", &before.to_string()])
+                .status();
+            assert!(killed.unwrap().success());
+            while viewers().contains(&before) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        let out = done(args);
+        let (now, now_at) = own();
+        assert!(
+            out.status.success() && said(&out).contains(&now_at),
+            "{args:?}: {}",
+            said(&out)
+        );
+        assert_ne!(now, before, "{args:?}: {}", said(&out));
+        assert_eq!(viewers(), [now], "{args:?}");
+        before = now;
+    }
+    let same = done(&["--no-open"]);
+    assert!(same.status.success() && own().0 == before);
+    let moved = done(&["--no-open", "--bind", "127.0.0.1:7399"]);
+    assert!(!moved.status.success() && said(&moved).contains("--bind"));
+    let status = said(&trial.rally(&["status"]));
+    assert!(!status.contains("NOT OK"), "{status}");
+
+    // A setting it can no longer start with is set aside, and said before the Watchman covers it.
+    assert!(trial.rally(&["stop"]).status.success());
+    trial.wait_for(&[]);
+    let gone = trial.path("h/parts/pairing/view-settings.json");
+    let mut bad: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&gone).unwrap()).unwrap();
+    bad["projects"] = "/nowhere.json".into();
+    std::fs::write(&gone, bad.to_string()).unwrap();
+    trial.type_rally("two", "app");
+    let until = Instant::now() + Duration::from_secs(60);
+    let screen = || said(&trial.outer(&["capture-pane", "-p", "-J", "-t", "two"]));
+    while !screen().contains("Press Enter") {
+        assert!(Instant::now() < until, "{}", screen());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(screen().contains("set-aside-1.json"), "{}", screen());
+    trial.outer(&["send-keys", "-t", "two", "Enter"]);
+    trial.wait_for(&["lamplighter 0", "watchman 1"]);
+
+    // One left by 0.1.0 goes with `rally stop`, or `rally view --stop` after it.
+    let mut left = stray();
+    assert_eq!(viewers().len(), 2);
+    let stopped = trial.rally(&["stop"]);
+    assert!(stopped.status.success(), "{}", said(&stopped));
+    assert_eq!(viewers(), Vec::<u32>::new());
+    left.wait().unwrap();
+    let refused = done(&["--no-open"]);
+    assert!(!refused.status.success() && said(&refused).contains("Type `rally`"));
+    assert_eq!(viewers(), Vec::<u32>::new());
+    let mut left = stray();
+    let ended = done(&["--stop"]);
+    assert!(said(&ended).contains("stopped 1"), "{}", said(&ended));
+    assert_eq!(viewers(), Vec::<u32>::new());
+    left.wait().unwrap();
+    assert!(said(&done(&["--stop"])).contains("no viewer was running"));
+}

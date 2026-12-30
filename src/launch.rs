@@ -19,7 +19,7 @@ use crate::digest_loop::now_ms;
 use crate::home::{HOME_ENV, Home};
 use crate::settings::{Lamplighter, MAX_TEAMS, Settings};
 use crate::terminal::{self, Desktop};
-use crate::{parts, setup};
+use crate::{parts, setup, view};
 
 pub const WATCHMAN: &str = "watchman";
 pub const LAMPLIGHTER: &str = "lamplighter";
@@ -114,9 +114,10 @@ pub fn start(home: &Home) -> Result<(), String> {
             None => return Ok(()),
         },
     };
-    setup::check_way_in(home)?;
-    let (project, new) = {
+    let (project, new, notes) = {
+        // Held from here, so that `rally view` can tell a start is under way.
         let _lock = Lock::take(home)?;
+        setup::check_way_in(home)?;
         let tmux = Tmux::new(home)?;
         let project = match tmux.sessions()?.is_empty() {
             true => here.clone(),
@@ -130,14 +131,20 @@ pub fn start(home: &Home) -> Result<(), String> {
         let found = parts::start(home)?;
         save_running(home, &project)?;
         ensure(home, &tmux, &project, WATCHMAN)?;
-        (project, found.started.contains(&"viewer"))
+        (project, found.started.contains(&"viewer"), found.notes)
     };
+    for note in &notes {
+        println!("\n{note}");
+    }
     if project != here {
         println!(
             "\nRally is already working in {}, so that is what opens now.\n\
              To work in this folder instead: `rally stop`, then `rally` here.",
             project.display()
         );
+    }
+    // Before the Watchman's screen covers it.
+    if project != here || !notes.is_empty() {
         print!("Press Enter to go on. ");
         let _ = std::io::stdout().flush();
         let _ = std::io::stdin().read_line(&mut String::new());
@@ -830,6 +837,50 @@ fn open_rally(
     Ok(json!("opened"))
 }
 
+/// What `rally view` found (RAL-306).
+pub enum Dashboard {
+    /// Rally's own viewer is up, with these settings, after doing this.
+    Up(view::Settings, Vec<String>),
+    /// `--stop` ended this many viewers that Rally had left behind.
+    Stopped(usize),
+}
+
+/// `rally view` on the Rally at `home`. It never starts a viewer apart from Rally's own, and waits for a start or
+/// a stop that's under way.
+pub fn dashboard(
+    home: &Home,
+    given: &view::Settings,
+    restart: bool,
+    stop: bool,
+) -> Result<Dashboard, String> {
+    if given.bind.is_some() {
+        return Err("Rally chooses its dashboard's address itself, so leave out --bind".to_owned());
+    }
+    let programs = parts::Programs {
+        rally: std::env::current_exe().map_err(|why| why.to_string())?,
+        ..Default::default()
+    };
+    let parts = parts::Set::new(home, &programs);
+    // Looking makes no folders.
+    let _lock = if home.root().join("sessions").is_dir() {
+        Some(Lock::wait(home)?)
+    } else {
+        None
+    };
+    match (parts.up()?, stop) {
+        (true, true) => Err(
+            "Rally's dashboard stays up while Rally runs. `rally restart viewer` starts it again, \
+             and `rally stop` stops all of Rally."
+                .to_owned(),
+        ),
+        (false, true) => parts.end_strays().map(Dashboard::Stopped),
+        (false, false) => Err("Rally isn't running. Type `rally` to start it.".to_owned()),
+        (true, false) => parts
+            .dashboard(given, restart)
+            .map(|(settings, notes)| Dashboard::Up(settings, notes)),
+    }
+}
+
 fn open_dashboard(home: &Home) -> bool {
     let view = rally(home).map(|mut run| {
         run.arg("view").stdin(Stdio::null());
@@ -1010,6 +1061,15 @@ impl Lock {
         let file = std::fs::File::create(&path).map_err(bad)?;
         file.lock().map_err(bad)?;
         Ok(Self(file))
+    }
+
+    /// As [`Lock::take`], saying so if it has to wait.
+    fn wait(home: &Home) -> Result<Self, String> {
+        let path = home.sessions()?.join("lock");
+        if std::fs::File::create(&path).is_ok_and(|file| file.try_lock().is_err()) {
+            eprintln!("Rally is starting or stopping. Waiting for it …");
+        }
+        Self::take(home)
     }
 }
 

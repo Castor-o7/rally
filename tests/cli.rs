@@ -1582,6 +1582,103 @@ fn rally_view_never_touches_the_pairings_beside_it() {
     assert!(saved.contains("127.0.0.1:7398") && saved.contains("/p.json"));
 }
 
+/// Ends the viewer at an address however the test ends.
+struct NoViewer(String);
+impl Drop for NoViewer {
+    fn drop(&mut self) {
+        for pid in rally::view::find_viewers(&self.0) {
+            let _ = rally::view::stop(pid);
+        }
+    }
+}
+
+/// A machine with a pairing of its own (RAL-82) keeps a viewer of its own, even with a Rally that `rally`
+/// started, and stopped, in the same home (RAL-306).
+#[test]
+fn a_pairing_made_by_hand_keeps_its_own_viewer() {
+    let home = tempfile::tempdir().unwrap();
+    let ours = home.path().join(".config/rally");
+    std::fs::create_dir_all(&ours).unwrap();
+    std::fs::create_dir_all(home.path().join(".rally/parts/pairing")).unwrap();
+    std::fs::write(home.path().join(".rally/parts/parts.json"), "{}").unwrap();
+    let pairing = format!(
+        r#"{{"address":"127.0.0.1:1","fingerprint":"{}","token":"t"}}"#,
+        "0".repeat(64)
+    );
+    std::fs::write(ours.join("client.json"), pairing).unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let bind = port.local_addr().unwrap().to_string();
+    drop(port);
+    let _end = NoViewer(bind.clone());
+    let view = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_rally"))
+            .arg("view")
+            .args(args)
+            .env("HOME", home.path())
+            .env_remove("RALLY_HOME")
+            .env_remove("RALLY_CONFIG")
+            .env_remove("RALLY_AGENT")
+            .env_remove("RALLY_DB")
+            .output()
+            .unwrap();
+        let text = [out.stdout, out.stderr].concat();
+        let text = String::from_utf8_lossy(&text).into_owned();
+        assert!(out.status.success(), "{args:?}: {text}");
+        text
+    };
+    let pid = || {
+        let run = std::fs::read(ours.join("view-run.json")).unwrap();
+        serde_json::from_slice::<serde_json::Value>(&run).unwrap()["pid"].clone()
+    };
+    let started = view(&["--no-open", "--bind", &bind]);
+    assert!(started.contains("started the viewer") && started.contains(&bind));
+    let first = pid();
+    let same = view(&["--no-open"]);
+    assert!(
+        same.contains(&bind) && !same.contains("started the viewer"),
+        "{same}"
+    );
+    assert_eq!(pid(), first);
+    assert!(view(&["--no-open", "--restart"]).contains("started the viewer"));
+    assert_ne!(pid(), first);
+    assert!(view(&["--stop"]).contains("stopped the viewer"));
+    assert!(!rally::view::answering(&bind));
+    assert!(view(&["--stop"]).contains("no viewer was running"));
+    assert!(!home.path().join(".rally/sessions").exists());
+}
+
+/// RAL-306: before Rally was ever set up there's nothing to view, and nothing is started or made.
+#[test]
+fn view_before_any_rally_says_to_type_rally() {
+    let home = tempfile::tempdir().unwrap();
+    let ours = home.path().join(".config/rally");
+    std::fs::create_dir_all(&ours).unwrap();
+    // Somewhere nothing answers: this machine may have a viewer at the usual address.
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let bind = port.local_addr().unwrap().to_string();
+    drop(port);
+    let _end = NoViewer(bind.clone());
+    let settings = format!(r#"{{"bind":"{bind}"}}"#);
+    std::fs::write(ours.join("view-settings.json"), settings).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_rally"))
+        .args(["view", "--no-open"])
+        .env("HOME", home.path())
+        .env_remove("RALLY_HOME")
+        .env_remove("RALLY_CONFIG")
+        .env_remove("RALLY_AGENT")
+        .env_remove("RALLY_DB")
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(
+        !out.status.success() && said.contains("Type `rally`"),
+        "{said}"
+    );
+    assert!(!rally::view::answering(&bind));
+    let made = |folder: &std::path::Path| std::fs::read_dir(folder).unwrap().count();
+    assert_eq!((made(home.path()), made(&ours)), (1, 1));
+}
+
 /// RAL-79, modelled on DSM-37: parts are submitted and read as they land, the gate passes what a
 /// verified part's read covers, and the close waits for every part.
 #[test]

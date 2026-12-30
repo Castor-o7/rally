@@ -134,6 +134,8 @@ pub struct Parts {
     pub pairing: PathBuf,
     /// The parts this call started. The rest were already running.
     pub started: Vec<&'static str>,
+    /// What the person should read, a sentence each.
+    pub notes: Vec<String>,
 }
 
 /// What one agent needs to reach this Rally and this Marshal.
@@ -171,6 +173,9 @@ struct Written {
     /// The loopback port of each listener, kept so that running agents still find it after a restart.
     ports: BTreeMap<String, u16>,
     processes: BTreeMap<String, Process>,
+    /// What the person should read about this start. Never written.
+    #[serde(skip)]
+    notes: Vec<String>,
 }
 
 /// Refuses root, whose database Postgres won't run.
@@ -191,6 +196,20 @@ pub fn start(home: &Home) -> Result<Parts, String> {
 /// The pairing for the person's own commands. There once [`start`] has run.
 pub fn person_pairing(home: &Home) -> PathBuf {
     Set::new(home, &Programs::default()).pairing()
+}
+
+/// The Rally that `rally` started whose pairings `config` is among. `None`: a pairing made by hand, which has
+/// parts of its own.
+pub fn home_of(config: &Path) -> Option<Home> {
+    let config = std::path::absolute(config).ok()?;
+    let pairings = config.parent()?;
+    let parts = pairings.parent()?;
+    let home = Home::at(parts.parent()?);
+    if pairings != Set::new(&home, &Programs::default()).pairings() {
+        return None;
+    }
+    let started = parts.join("parts.json").exists();
+    (started || Home::from_env().is_ok_and(|named| named == home)).then_some(home)
 }
 
 /// How each part is, quickly, starting nothing.
@@ -302,6 +321,7 @@ impl<'a> Set<'a> {
             viewer: Some(format!("http://{}/", address(&written, "viewer")?)),
             pairing: self.pairing(),
             started,
+            notes: written.notes,
         })
     }
 
@@ -356,6 +376,7 @@ impl<'a> Set<'a> {
         for name in NAMES.iter().rev() {
             self.end(&mut written, name)?;
         }
+        self.end_strays()?;
         backed_up.map_err(|why| {
             format!(
                 "Rally is stopped, and its records are kept, but they couldn't be backed up: {why}"
@@ -385,7 +406,93 @@ impl<'a> Set<'a> {
                 self.end(&mut written, name)?;
             }
         }
-        self.start().map(|_| ())
+        for note in self.start()?.notes {
+            eprintln!("{note}");
+        }
+        Ok(())
+    }
+
+    /// Whether Rally is up, going by the parts besides the viewer.
+    pub fn up(&self) -> Result<bool, String> {
+        let written = self.read()?;
+        Ok(written
+            .processes
+            .iter()
+            .any(|(name, process)| name != "viewer" && alive(process)))
+    }
+
+    /// For `rally view` (RAL-306): Rally's own viewer, with these settings, started again as a part if it has to be.
+    /// Gives the settings it runs with, and what was done.
+    pub fn dashboard(
+        &self,
+        given: &view::Settings,
+        again: bool,
+    ) -> Result<(view::Settings, Vec<String>), String> {
+        let _lock = self.lock()?;
+        let mut written = self.read()?;
+        let (kept_in, run_in) = (
+            self.pairings().join(view::SETTINGS_FILE),
+            self.pairings().join(view::RUN_FILE),
+        );
+        let saved: view::Settings = view::read_json(&kept_in)?.unwrap_or_default();
+        let settings = saved.merged(given);
+        let answers = written.processes.get("viewer").is_some_and(alive)
+            && self.ask(&written, "viewer").is_ok();
+        let why = if again {
+            Some("you asked to restart it".to_owned())
+        } else if !answers {
+            Some("it wasn't running".to_owned())
+        } else {
+            let build = view::build_id(crate::COMMIT, &self.programs.rally)?;
+            view::read_json(&run_in)?.and_then(|run| view::why_restart(&run, &build, &settings))
+        };
+        let Some(why) = why else {
+            return Ok((settings, Vec::new()));
+        };
+        self.end(&mut written, "viewer")?;
+        if settings == saved {
+            self.start_viewer(&mut written)?;
+        } else {
+            // Tried first, and remembered only if the viewer starts with them.
+            if let Err(why) = self.run_viewer(&mut written, &settings) {
+                self.end(&mut written, "viewer")?;
+                self.start_viewer(&mut written)?;
+                return Err(format!(
+                    "the dashboard can't start with that, so it goes on without it: {why}"
+                ));
+            }
+            write_whole(&kept_in, &settings)?;
+        }
+        let settings = view::read_json(&kept_in)?.unwrap_or_default();
+        let mut notes = vec![format!("started the viewer again: {why}")];
+        notes.append(&mut written.notes);
+        Ok((settings, notes))
+    }
+
+    /// Ends viewers of this Rally that no start wrote down: `rally view` in 0.1.0 could leave one. Gives how many.
+    pub fn end_strays(&self) -> Result<usize, String> {
+        let ours = self.read()?.processes.get("viewer").map(|p| p.pid);
+        let pairings = self.pairings();
+        let mut ended = 0;
+        for pid in view::find(|args| view::reads_from(args, &pairings)) {
+            let Some(started) = started_at(pid).filter(|_| Some(pid) != ours) else {
+                continue;
+            };
+            let stray = Process {
+                pid,
+                started,
+                program: String::new(),
+            };
+            send(&stray, rustix::process::Signal::TERM);
+            if !gone_within(&stray, Duration::from_secs(10)) {
+                send(&stray, rustix::process::Signal::KILL);
+            }
+            if !gone_within(&stray, Duration::from_secs(2)) {
+                return Err(format!("a viewer (process {pid}) didn't stop"));
+            }
+            ended += 1;
+        }
+        Ok(ended)
     }
 
     /// Whether each part answers. Starts and changes nothing.
@@ -1014,12 +1121,12 @@ impl<'a> Set<'a> {
         write_whole(&aside, &settings)?;
         write_whole(&pairings.join(view::SETTINGS_FILE), &own)?;
         let reason = why.lines().last().unwrap_or_default().trim();
-        eprintln!(
+        written.notes.push(format!(
             "The dashboard started without the settings `rally view` was given, which are now in {}, because it \
              couldn't start with them: {}.",
             aside.display(),
             reason.trim_start_matches("rally: ").trim_end_matches('.')
-        );
+        ));
         Ok(())
     }
 
