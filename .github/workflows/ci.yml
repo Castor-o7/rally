@@ -59,12 +59,13 @@ jobs:
         run: google-chrome --version
       # Tests that stop Postgres start a scratch cluster of their own with initdb and pg_ctl, and
       # the socket test reads lsof.
-      - name: Postgres binaries and lsof
+      - name: Postgres binaries, lsof and tmux
         run: |
           if ! ls /usr/lib/postgresql/*/bin/initdb >/dev/null 2>&1; then
             sudo apt-get update && sudo apt-get install -y postgresql
           fi
           command -v lsof >/dev/null || sudo apt-get install -y lsof
+          command -v tmux >/dev/null || sudo apt-get install -y tmux
           bin="$(ls -d /usr/lib/postgresql/*/bin | sort -V | tail -n 1)"
           test -x "$bin/initdb" && test -x "$bin/pg_ctl"
           echo "RALLY_TEST_PG_BIN=$bin" >> "$GITHUB_ENV"

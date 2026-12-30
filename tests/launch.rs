@@ -1,0 +1,295 @@
+//! `rally` from start to stop (RAL-273), with a stand-in for Claude Code and a real tmux.
+//!
+//! `rally` is typed into a tmux of the test's own, which gives it a real terminal and covers a
+//! person who already uses tmux. `terminal` is `none`, so no window opens on anyone's desktop.
+#![cfg(unix)]
+
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::time::{Duration, Instant};
+
+/// Writes down who it is, where it runs, and its arguments, then waits as a session would.
+const CLAUDE: &str = r#"#!/bin/sh
+echo "$RALLY_AGENT|$PWD|$*|${CLAUDE_CODE_SESSION_ID:-}" >> "$STAND_IN_LOG"
+last=
+for word in "$@"; do
+  [ "$last" = --session-id ] && : > "$CLAUDE_CONFIG_DIR/projects/p/$word.jsonl"
+  last=$word
+done
+exec sleep 300
+"#;
+
+struct Trial {
+    dir: tempfile::TempDir,
+}
+
+impl Trial {
+    fn new() -> Self {
+        let dir = tempfile::Builder::new().prefix("rl").tempdir().unwrap();
+        let trial = Self { dir };
+        for folder in ["bin", "cc/projects/p", "h", "app", "other"] {
+            std::fs::create_dir_all(trial.path(folder)).unwrap();
+        }
+        let claude = trial.path("bin/claude");
+        std::fs::write(&claude, CLAUDE).unwrap();
+        std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(
+            trial.path("h/settings.json"),
+            r#"{"teams": 2, "terminal": "none"}"#,
+        )
+        .unwrap();
+        let app = trial.path("app");
+        for args in [
+            &["init", "-q"][..],
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "1",
+            ],
+        ] {
+            let done = Command::new("git").current_dir(&app).args(args).status();
+            assert!(done.unwrap().success());
+        }
+        trial
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.dir.path().canonicalize().unwrap().join(name)
+    }
+
+    fn command(&self, program: impl AsRef<std::ffi::OsStr>, folder: &str) -> Command {
+        let mut command = Command::new(program);
+        let path = format!(
+            "{}:{}",
+            self.path("bin").display(),
+            std::env::var("PATH").unwrap()
+        );
+        command
+            .current_dir(self.path(folder))
+            .env("PATH", path)
+            .env("RALLY_HOME", self.path("h"))
+            .env("CLAUDE_CONFIG_DIR", self.path("cc"))
+            .env("STAND_IN_LOG", self.path("log"))
+            // As if typed from inside a Claude Code session.
+            .env("CLAUDE_CODE_SESSION_ID", "somebody-else")
+            .env_remove("RALLY_AGENT")
+            .env_remove("TMUX");
+        command
+    }
+
+    fn rally(&self, args: &[&str]) -> Output {
+        self.command(env!("CARGO_BIN_EXE_rally"), "app")
+            .args(args)
+            .output()
+            .unwrap()
+    }
+
+    fn outer(&self, args: &[&str]) -> Output {
+        let socket = self.path("outer.sock");
+        self.command("tmux", "app")
+            .args(["-f", "/dev/null", "-S"])
+            .arg(socket)
+            .args(args)
+            .output()
+            .expect("tmux is installed")
+    }
+
+    /// Types `rally` in a terminal of its own.
+    fn type_rally(&self, terminal: &str, folder: &str) {
+        let folder = self.path(folder).display().to_string();
+        let done = self.outer(&[
+            "new-session",
+            "-d",
+            "-s",
+            terminal,
+            "-x",
+            "120",
+            "-y",
+            "40",
+            "-c",
+            &folder,
+            env!("CARGO_BIN_EXE_rally"),
+        ]);
+        assert!(
+            done.status.success(),
+            "{}",
+            String::from_utf8_lossy(&done.stderr)
+        );
+    }
+
+    fn close(&self, terminal: &str) {
+        self.outer(&["kill-session", "-t", terminal]);
+    }
+
+    /// Rally's sessions, each with how many screens show it.
+    fn sessions(&self) -> Vec<String> {
+        let out = Command::new("tmux")
+            .arg("-S")
+            .arg(self.path("h/sessions/tmux.sock"))
+            .args(["list-sessions", "-F", "#{session_name} #{session_attached}"])
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        text.lines().map(str::to_owned).collect()
+    }
+
+    fn wait_for(&self, wanted: &[&str]) {
+        let until = Instant::now() + Duration::from_secs(20);
+        while self.sessions() != wanted {
+            assert!(
+                Instant::now() < until,
+                "wanted {wanted:?}, have {:?}\n{}",
+                self.sessions(),
+                String::from_utf8_lossy(&self.outer(&["capture-pane", "-p"]).stdout)
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// Every start of an agent so far: who, where, its arguments, and a stray session id.
+    fn starts(&self, count: usize) -> Vec<Vec<String>> {
+        let until = Instant::now() + Duration::from_secs(20);
+        loop {
+            let text = std::fs::read_to_string(self.path("log")).unwrap_or_default();
+            let rows: Vec<Vec<String>> = text
+                .lines()
+                .map(|line| line.split('|').map(str::to_owned).collect())
+                .collect();
+            if rows.len() >= count {
+                assert_eq!(rows.len(), count, "{rows:?}");
+                return rows;
+            }
+            assert!(
+                Instant::now() < until,
+                "wanted {count} starts, have {rows:?}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+impl Drop for Trial {
+    fn drop(&mut self) {
+        for socket in ["h/sessions/tmux.sock", "outer.sock"] {
+            let _ = Command::new("tmux")
+                .arg("-S")
+                .arg(self.path(socket))
+                .arg("kill-server")
+                .output();
+        }
+    }
+}
+
+fn said(out: &Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+}
+
+fn is_in(path: &str, folder: &Path) -> bool {
+    Path::new(path).starts_with(folder)
+}
+
+#[test]
+fn rally_starts_reattaches_begins_and_stops() {
+    let trial = Trial::new();
+    trial.type_rally("one", "app");
+    trial.wait_for(&["lamplighter 0", "watchman 1"]);
+    let starts = trial.starts(2);
+    assert_eq!(
+        (starts[0][0].as_str(), starts[1][0].as_str()),
+        ("lamplighter", "watchman")
+    );
+    for start in &starts {
+        assert!(is_in(&start[1], &trial.path("app")), "{start:?}");
+        assert!(start[2].contains("--session-id"), "{start:?}");
+        assert!(!start[2].contains("skip-permissions"), "{start:?}");
+        assert_eq!(start[3], "", "the starting session's id reached {start:?}");
+    }
+
+    // Typed again, in another folder: the same sessions, after saying where they are.
+    trial.close("one");
+    trial.wait_for(&["lamplighter 0", "watchman 0"]);
+    trial.type_rally("two", "other");
+    let until = Instant::now() + Duration::from_secs(20);
+    while !said(&trial.outer(&["capture-pane", "-p", "-t", "two"])).contains("rally stop") {
+        assert!(Instant::now() < until, "it never said how to switch");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    trial.outer(&["send-keys", "-t", "two", "Enter"]);
+    trial.wait_for(&["lamplighter 0", "watchman 1"]);
+    trial.starts(2);
+
+    // The Watchman opens the teams, each in a worktree of its own; twice opens nothing more.
+    for _ in 0..2 {
+        let begun = trial.rally(&["begin", "--teams-only"]);
+        assert!(begun.status.success(), "{}", said(&begun));
+    }
+    trial.wait_for(&["lamplighter 0", "team-1 0", "team-2 0", "watchman 1"]);
+    let starts = trial.starts(4);
+    let copies = trial.path("h/worktrees");
+    assert!(
+        starts[2..].iter().all(|start| is_in(&start[1], &copies)),
+        "{starts:?}"
+    );
+    assert_ne!(starts[2][1], starts[3][1]);
+
+    // One closed by hand is the only one brought back, in its own conversation.
+    let killed = Command::new("tmux")
+        .arg("-S")
+        .arg(trial.path("h/sessions/tmux.sock"))
+        .args(["kill-session", "-t", "=lamplighter"])
+        .status();
+    assert!(killed.unwrap().success());
+    trial.type_rally("three", "app");
+    trial.wait_for(&["lamplighter 0", "team-1 0", "team-2 0", "watchman 2"]);
+    let back = trial.starts(5).pop().unwrap();
+    assert_eq!(back[0], "lamplighter");
+    assert!(back[2].contains("--resume"), "{back:?}");
+
+    // An agent can close the teams, and can't stop Rally.
+    let mut agent = trial.command(env!("CARGO_BIN_EXE_rally"), "app");
+    let refused = agent
+        .env("RALLY_AGENT", "watchman")
+        .arg("stop")
+        .output()
+        .unwrap();
+    assert!(!refused.status.success() && said(&refused).contains("Ask them"));
+    assert!(trial.rally(&["stop", "--teams"]).status.success());
+    trial.wait_for(&["lamplighter 0", "watchman 2"]);
+
+    let stopped = trial.rally(&["stop"]);
+    assert!(stopped.status.success(), "{}", said(&stopped));
+    trial.wait_for(&[]);
+    let status = trial.rally(&["status"]);
+    assert!(said(&status).contains("isn't running"), "{}", said(&status));
+}
+
+#[test]
+fn rally_with_no_one_there_prints_its_help_and_starts_nothing() {
+    let trial = Trial::new();
+    let out = trial.rally(&[]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(said(&out).contains("Usage: rally"), "{}", said(&out));
+    assert!(!trial.path("h/sessions").exists());
+}
+
+#[test]
+fn begin_says_what_is_missing() {
+    let trial = Trial::new();
+    let out = trial.rally(&["begin", "--name", "x", "--project", "APP"]);
+    assert!(
+        !out.status.success() && said(&out).contains("isn't running"),
+        "{}",
+        said(&out)
+    );
+}
