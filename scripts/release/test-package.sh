@@ -179,6 +179,10 @@ answer 'without asking' ''
 wait_for "the Lamplighter's start" grep -q '^lamplighter 1 ' "$HOME/started"
 rally status
 rally status | grep -q 'NOT OK' && fail "a part isn't well"
+# By name, so that one missing from both the list and the processes shows.
+for part in database messages service viewer digest checks backups; do
+  rally status | grep -qE "^  $part +ok: " || fail "$part isn't among the parts that are well"
+done
 rally begin --name First --project APP --teams 2 >/dev/null
 wait_for "two teams" sh -c "[ \$(grep -c '^team-[12] 1 ' '$HOME/started') = 2 ]"
 [ "$(grep -c "key=$(hash_of "$key") " "$HOME/started")" = 4 ] || { cut -c1-120 "$HOME/started"; fail "an agent didn't get the key"; }
@@ -188,7 +192,7 @@ SECONDS=0
 wait_for "the answer to reach the team" grep -q 'The answer: the blue one' "$HOME/heard"
 [ "$SECONDS" -le 10 ] || fail "the answer took $SECONDS seconds to reach the team"
 pids=$(grep -oE '"pid": *[0-9]+' "$HOME/.rally/parts/parts.json" | grep -oE '[0-9]+')
-[ "$(echo "$pids" | wc -l)" = 6 ] || fail "there should be six parts: $pids"
+[ "$(echo "$pids" | wc -l)" = "$(rally status | grep -cE '^  [a-z]+ +ok: ')" ] || fail "rally status lists other parts than these run: $pids"
 rally stop
 for pid in $pids; do ! ps -o pid=,stat=,args= -p "$pid" || fail "process $pid is still running"; done
 in_a_terminal sh -c 'rally key; exec sleep 60'
@@ -238,4 +242,14 @@ wait_for "the other agent's team" grep -q '^team-1 1 ' "$HOME/started"
 kept_to_itself "$key" "$HOME/.rally/keys/other"
 rally stop >/dev/null
 sh "$HOME/.local/share/rally/uninstall.sh" --delete-data >/dev/null
+
+# A key added, and setup never finished: that key goes too.
+sh /p/install.sh "$archive" >/dev/null
+in_a_terminal sh -c 'rally key; exec sleep 60'
+answer 'has no API key' "$key"
+wait_for "the key to be kept" shows 'Key taken'
+[ -e "$HOME/.rally/keys/claude" ] || fail "the key wasn't kept"
+tmux_outer kill-server 2>/dev/null || true
+sh "$HOME/.local/share/rally/uninstall.sh" --delete-data >/dev/null || fail "--delete-data refused a Rally whose setup wasn't finished"
+[ ! -e "$HOME/.rally" ] || fail "--delete-data left a key behind"
 echo "passed"

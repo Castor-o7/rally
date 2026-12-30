@@ -488,9 +488,9 @@ why.
   another site, and correctly refused.
 - **Recorded text can't run.** The page only uses `textContent`, and its content security policy allows no
   inline script and no other site.
-- **One write, and only from the page.** It reads with a read-only credential (the page warns if it isn't), and
-  with `--db` its Postgres connection is read-only. Its one write is the operator ticking off an item in his inbox
-  (RAL-146): a POST to `/api/tick` from a signed-in session of the page, held to the same `Host`, `Origin` and
+- **Two writes, and only from the page.** It reads with a read-only credential (the page warns if it isn't), and
+  with `--db` its Postgres connection is read-only. The operator can tick off an item in their inbox
+  (RAL-146) and answer a question (RAL-284): a POST to `/api/tick` or `/api/answer` from a signed-in session of the page, held to the same `Host`, `Origin` and
   `Sec-Fetch-Site` rules, carrying a token tied to that session that only the page itself can read. It's sent with
   the writing pairing beside the viewer's own (`client.json`), or on the host with `--db` only when the viewer was
   given `--credential`; without either, no tick box is drawn and the route answers 404. See [inbox.md](inbox.md).
