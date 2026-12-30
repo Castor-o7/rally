@@ -10,10 +10,15 @@ use crate::parts::write_whole;
 use crate::settings::allowed_commands;
 use crate::terminal;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// Where another agent's command takes its first message.
+pub const START: &str = "{start}";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Agent {
-    #[default]
     Claude,
+    /// Started by the person's own command, one word each. Rally can open it and nothing more: it
+    /// can't send it messages, resume its conversation or tell whether it's signed in.
+    Other(Vec<String>),
 }
 
 /// Rally's own Marshal, as an agent's session reaches it.
@@ -47,54 +52,77 @@ pub struct Start<'a> {
 
 impl Agent {
     /// What the person calls it.
-    pub fn name(self) -> &'static str {
+    pub fn name(&self) -> &str {
         match self {
             Self::Claude => "Claude Code",
+            Self::Other(_) => self.program(),
         }
     }
 
     /// The command that starts it.
-    pub fn program(self) -> &'static str {
+    pub fn program(&self) -> &str {
         match self {
             Self::Claude => "claude",
+            Self::Other(command) => command.first().map_or("", String::as_str),
         }
     }
 
-    pub fn install_from(self) -> &'static str {
+    pub fn install_from(&self) -> Option<&'static str> {
         match self {
-            Self::Claude => "https://claude.com/claude-code",
+            Self::Claude => Some("https://claude.com/claude-code"),
+            Self::Other(_) => None,
         }
     }
 
-    pub fn find(self) -> Result<PathBuf, String> {
+    pub fn find(&self) -> Result<PathBuf, String> {
         terminal::find(self.program()).ok_or_else(|| {
-            format!(
-                "{} isn't installed, or `{}` isn't on the PATH. See {}",
-                self.name(),
-                self.program(),
-                self.install_from()
-            )
+            let see = self
+                .install_from()
+                .map(|from| format!(". See {from}"))
+                .unwrap_or_default();
+            let (name, program) = (self.name(), self.program());
+            format!("{name} isn't installed, or `{program}` isn't on the PATH{see}")
         })
     }
 
-    /// The arguments that make it say whether it's signed in: see [`Agent::signed_in`].
-    pub fn sign_in_check(self) -> &'static [&'static str] {
+    /// The arguments that make it say whether it's signed in: see [`Agent::signed_in`]. `None`: it
+    /// can't be asked.
+    pub fn sign_in_check(&self) -> Option<&'static [&'static str]> {
         match self {
-            Self::Claude => &["auth", "status", "--json"],
+            Self::Claude => Some(&["auth", "status", "--json"]),
+            Self::Other(_) => None,
+        }
+    }
+
+    /// Whether Rally can send it messages, which also wake it.
+    pub fn hears(&self) -> bool {
+        match self {
+            Self::Claude => true,
+            Self::Other(_) => false,
+        }
+    }
+
+    /// Whether it asks, once for each project, if it may work there. The first session is then
+    /// let ask before another is started out of sight.
+    pub fn asks_to_trust(&self) -> bool {
+        match self {
+            Self::Claude => true,
+            Self::Other(_) => false,
         }
     }
 
     /// What `printed`, the answer to [`Agent::sign_in_check`], says. `None`: it can't be told.
-    pub fn signed_in(self, printed: &str) -> Option<bool> {
+    pub fn signed_in(&self, printed: &str) -> Option<bool> {
         match self {
             Self::Claude => serde_json::from_str::<serde_json::Value>(printed)
                 .ok()
                 .and_then(|status| status["loggedIn"].as_bool()),
+            Self::Other(_) => None,
         }
     }
 
     /// Whether it has saved a conversation with this id. Without one, resuming would fail.
-    pub fn has_conversation(self, id: &str) -> bool {
+    pub fn has_conversation(&self, id: &str) -> bool {
         match self {
             Self::Claude => {
                 let file = format!("{id}.jsonl");
@@ -102,11 +130,12 @@ impl Agent {
                     .and_then(|folder| std::fs::read_dir(folder.join("projects")).ok())
                     .is_some_and(|dirs| dirs.flatten().any(|dir| dir.path().join(&file).is_file()))
             }
+            Self::Other(_) => false,
         }
     }
 
     /// The words after the program's own name.
-    pub fn arguments(self, start: &Start) -> Vec<OsString> {
+    pub fn arguments(&self, start: &Start) -> Vec<OsString> {
         match self {
             Self::Claude => {
                 let mut args: Vec<OsString> = Vec::new();
@@ -130,13 +159,22 @@ impl Agent {
                 args.push(start.line.into());
                 args
             }
+            // The role is a file, so the first message names it: no other way suits every agent.
+            Self::Other(command) => {
+                let line = format!("Read {} and do what it says.", start.role.display());
+                command
+                    .iter()
+                    .skip(1)
+                    .map(|word| word.replace(START, &line).into())
+                    .collect()
+            }
         }
     }
 
     /// Writes, in `dir`, the files that put `who` on our Marshal and, after the person's yes, let it
     /// run its everyday `rally` commands without asking.
     pub fn write_files(
-        self,
+        &self,
         dir: &Path,
         who: &str,
         marshal: &Marshal,
@@ -190,6 +228,7 @@ impl Agent {
                 }
                 Ok(files)
             }
+            Self::Other(_) => Ok(Files::default()),
         }
     }
 }
@@ -293,5 +332,26 @@ mod tests {
         let words = "--mcp-config /a/mcp.json --settings /a/settings.json --name watchman \
                      --resume an-id --append-system-prompt-file /r/watchman.md Start.";
         assert_eq!(Agent::Claude.arguments(&start).join(" ".as_ref()), words);
+    }
+
+    #[test]
+    fn another_agent_gets_its_own_command_and_is_told_where_its_role_is() {
+        let command = ["my-agent", "--prompt", "{start}", "--note={start}", "a b"];
+        let agent = Agent::Other(command.map(str::to_owned).into());
+        let start = Start {
+            who: "team-1",
+            files: &Files::default(),
+            role: Path::new("/r/team 1.md"),
+            other_folder: Some(Path::new("/w")),
+            conversation: "an-id",
+            resume: false,
+            line: "Start.",
+        };
+        let told = "Read /r/team 1.md and do what it says.";
+        assert_eq!(agent.program(), "my-agent");
+        assert_eq!(
+            agent.arguments(&start),
+            ["--prompt", told, &format!("--note={told}"), "a b"]
+        );
     }
 }

@@ -50,7 +50,7 @@ type RunTool<'a> = &'a dyn Fn(&str, &[&str]) -> Result<Ran, std::io::Error>;
 /// Refuses, saying what to do, when the agent or git is missing or the agent is signed out. When
 /// the sign-in can't be read, it says so and lets the person carry on.
 fn check_tools(run: RunTool) -> Result<Option<String>, String> {
-    let agent = Agent::default();
+    let agent = Agent::Claude;
     let (name, program) = (agent.name(), agent.program());
     if !matches!(
         run(program, &["--version"]),
@@ -59,7 +59,7 @@ fn check_tools(run: RunTool) -> Result<Option<String>, String> {
         return Err(format!(
             "Rally needs {name}, and `{program}` doesn't run here. Install it from {}, then type \
              `rally` again.",
-            agent.install_from()
+            agent.install_from().unwrap_or_default()
         ));
     }
     // On a Mac without Apple's command line tools, `git` is there but fails.
@@ -76,7 +76,7 @@ fn check_tools(run: RunTool) -> Result<Option<String>, String> {
             "Rally needs git, and `git` doesn't run here. {how}, then type `rally` again."
         ));
     }
-    let signed_in = match run(program, agent.sign_in_check()) {
+    let signed_in = match run(program, agent.sign_in_check().unwrap_or_default()) {
         Ok(Ran::Finished { printed, .. }) => agent.signed_in(&printed),
         _ => None,
     };

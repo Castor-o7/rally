@@ -239,8 +239,12 @@ pub fn keep_backups(home: &Home) -> Result<(), String> {
 
 /// For the agent called `who`: `watchman`, `lamplighter` or `team-1`.
 pub fn wiring(home: &Home, who: &str) -> Result<Wiring, String> {
-    let allow = Settings::load(home)?.is_some_and(|settings| settings.allow_rally_commands);
-    Set::new(home, &Programs::find()?).wiring(who, allow)
+    let settings = Settings::load(home)?.unwrap_or_default();
+    Set::new(home, &Programs::find()?).wiring(
+        &settings.agent()?,
+        who,
+        settings.allow_rally_commands,
+    )
 }
 
 /// The parts of one Rally: its folder, and the programs to run.
@@ -404,7 +408,12 @@ impl<'a> Set<'a> {
     }
 
     /// Writes the files for one agent, and gives what its session must be started with.
-    pub fn wiring(&self, who: &str, allow_rally_commands: bool) -> Result<Wiring, String> {
+    pub fn wiring(
+        &self,
+        agent: &Agent,
+        who: &str,
+        allow_rally_commands: bool,
+    ) -> Result<Wiring, String> {
         let plain = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-';
         if who.is_empty() || !who.chars().all(plain) {
             return Err(format!(
@@ -440,7 +449,7 @@ impl<'a> Set<'a> {
             daemon: &daemon,
             token: NO_TOKEN,
         };
-        let files = Agent::default().write_files(&dir, who, &marshal, allow_rally_commands)?;
+        let files = agent.write_files(&dir, who, &marshal, allow_rally_commands)?;
 
         let bin = self.programs.rally.parent().unwrap_or(Path::new("/"));
         let path = std::env::var_os("PATH").unwrap_or_default();
