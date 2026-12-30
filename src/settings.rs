@@ -3,6 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::agent::Agent;
 use crate::home::Home;
 
 pub const MAX_TEAMS: u8 = 12;
@@ -43,22 +44,6 @@ pub fn allowed_commands(who: &str) -> Vec<&'static str> {
     EVERY_AGENT.iter().chain(own).copied().collect()
 }
 
-/// [`allowed_commands`] as Claude Code's permission rules. A command with commands of its own is
-/// allowed only as it stands, so `rally inbox` doesn't bring `rally inbox done` with it.
-pub fn allowed_rules(who: &str) -> Vec<String> {
-    allowed_commands(who)
-        .into_iter()
-        .flat_map(|command| {
-            let alone = format!("Bash(rally {command})");
-            if command == "inbox" {
-                vec![alone]
-            } else {
-                vec![alone, format!("Bash(rally {command} *)")]
-            }
-        })
-        .collect()
-}
-
 /// Where the Lamplighter's session is.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -69,10 +54,30 @@ pub enum Lamplighter {
     Background,
 }
 
+/// Which agent program the sessions run.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AgentChoice {
+    #[default]
+    Claude,
+    /// Not yet: nobody has run Rally with it.
+    Codex,
+    /// The one [`Settings::agent_command`] starts.
+    Other,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub version: u32,
+    pub agent: AgentChoice,
+    /// For [`AgentChoice::Other`]: its command, one word each, with `{start}` where it takes its first
+    /// message. Never a key.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub agent_command: Vec<String>,
+    /// For [`AgentChoice::Other`]: the variable it reads its API key from. Never the key itself.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_key_variable: Option<String>,
     pub lamplighter: Lamplighter,
     pub teams: u8,
     /// `auto`, `none`, or a terminal app's name: see `terminal.rs`.
@@ -88,6 +93,9 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             version: 1,
+            agent: AgentChoice::default(),
+            agent_command: Vec::new(),
+            agent_key_variable: None,
             lamplighter: Lamplighter::default(),
             teams: 4,
             terminal: "auto".to_owned(),
@@ -98,6 +106,16 @@ impl Default for Settings {
 }
 
 impl Settings {
+    pub fn agent(&self) -> Result<Agent, String> {
+        match self.agent {
+            AgentChoice::Claude => Ok(Agent::Claude),
+            AgentChoice::Codex => Err("Rally doesn't work with Codex yet. Type `rally setup` to \
+                                       choose another agent."
+                .to_owned()),
+            AgentChoice::Other => Ok(Agent::Other(self.agent_command.clone())),
+        }
+    }
+
     /// The saved settings, or `None` when Rally isn't set up yet.
     pub fn load(home: &Home) -> Result<Option<Self>, String> {
         let path = home.settings_file();
@@ -129,17 +147,21 @@ impl Settings {
     }
 
     fn check(&self) -> Result<(), String> {
-        if (1..=MAX_TEAMS).contains(&self.teams) {
-            Ok(())
-        } else {
-            Err(format!("the number of teams must be 1 to {MAX_TEAMS}"))
+        if !(1..=MAX_TEAMS).contains(&self.teams) {
+            return Err(format!("the number of teams must be 1 to {MAX_TEAMS}"));
         }
+        let command = self.agent_command.first();
+        if self.agent == AgentChoice::Other && command.is_none_or(|program| program.is_empty()) {
+            return Err("they don't say which command starts the agent".to_owned());
+        }
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent::claude_rules as allowed_rules;
 
     #[test]
     fn settings_come_back_as_saved_with_a_newer_rally_s_fields_kept() {
@@ -155,6 +177,17 @@ mod tests {
         read.save(&home).unwrap();
         let text = std::fs::read_to_string(home.settings_file()).unwrap();
         assert!(text.contains("\"later\""), "{text}");
+    }
+
+    #[test]
+    fn the_agent_is_claude_code_unless_the_person_chose_another() {
+        let agent = |text: &str| serde_json::from_str::<Settings>(text).unwrap().agent();
+        assert_eq!(agent("{}"), Ok(Agent::Claude));
+        assert_eq!(
+            agent(r#"{"agent": "other", "agent_command": ["my-agent", "{start}"]}"#),
+            Ok(Agent::Other(vec!["my-agent".into(), "{start}".into()]))
+        );
+        assert!(agent(r#"{"agent": "codex"}"#).is_err());
     }
 
     #[test]
@@ -250,7 +283,12 @@ mod tests {
     fn unusable_settings_say_what_to_run() {
         let dir = tempfile::tempdir().unwrap();
         let home = Home::at(dir.path());
-        for text in ["{", r#"{"teams": 0}"#, r#"{"lamplighter": "attic"}"#] {
+        for text in [
+            "{",
+            r#"{"teams": 0}"#,
+            r#"{"lamplighter": "attic"}"#,
+            r#"{"agent": "other"}"#,
+        ] {
             std::fs::write(home.settings_file(), text).unwrap();
             let why = Settings::load(&home).unwrap_err();
             assert!(why.contains("rally setup"), "{why}");
