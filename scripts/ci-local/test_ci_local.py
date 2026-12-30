@@ -835,6 +835,14 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(cmd[cmd.index("--") + 1:], ["timeout", "--kill-after=30s", "20m",
                                                       "bash", "-eo", "pipefail", "-c", "cargo test"])
 
+    def test_a_run_s_scope_has_a_name_of_its_own(self):
+        job = ci_local.Job(name="check", run="x")
+        one, two = (ci_local.run_unit("rally", "a" * 40, "check") for _ in range(2))
+        self.assertNotEqual(one, two)
+        self.assertTrue(one.startswith("ci-local-rally-aaaaaaaaaaaa-check-") and one.endswith(".scope"))
+        cmd = ci_local.job_command(job, play=False, unit=one)
+        self.assertLess(cmd.index(f"--unit={one}"), cmd.index("--"))
+
     def test_play_mode_lowers_cpu_and_priority_but_never_raises_cpu(self):
         hi = ci_local.job_command(ci_local.Job(name="a", run="x", cpu="600%"), play=True)
         self.assertIn("CPUQuota=200%", hi)
@@ -1594,6 +1602,54 @@ class DroppedHeadTests(unittest.TestCase):
             self.assertFalse(list((d / "ci").rglob("ran")))
 
 
+class StopRunningTests(unittest.TestCase):
+    """RAL-288: a running job is stopped when its head is dropped, and only then."""
+
+    def setUp(self):
+        self.stopped, self.logged = [], []
+        for attr, value in (("log", lambda *p: self.logged.append(" ".join(map(str, p)))),):
+            self.addCleanup(setattr, ci_local, attr, getattr(ci_local, attr))
+            setattr(ci_local, attr, value)
+        self.addCleanup(setattr, ci_local, "stop_scope", ci_local.stop_scope)
+
+    def run_it(self, script, drop, stops=True):
+        proc = subprocess.Popen(["sh", "-c", script])
+        self.addCleanup(lambda: (proc.poll() is None and proc.kill(), proc.wait()))
+
+        def stop_scope(unit):
+            self.stopped.append(unit)
+            if stops:
+                proc.terminate()
+            return stops
+        ci_local.stop_scope = stop_scope
+        return ci_local.wait_or_stop(proc, "u.scope", drop, every=0.05)
+
+    def test_a_run_nobody_drops_keeps_its_exit_code(self):
+        self.assertEqual(self.run_it("sleep 0.2; exit 3", ci_local.Drop()), 3)
+        self.assertEqual(self.run_it("exit 0", None), 0)
+        self.assertEqual(self.stopped, [])
+
+    def test_a_dropped_head_s_run_is_stopped_once_and_says_why(self):
+        drop = ci_local.Drop()
+        threading.Timer(0.2, drop.drop, ["superseded by ffffffffffff"]).start()
+        with self.assertRaises(ci_local.Stopped) as e:
+            self.run_it("exec sleep 30", drop)
+        self.assertEqual(str(e.exception), "superseded by ffffffffffff")
+        self.assertEqual(self.stopped, ["u.scope"])
+
+    def test_one_that_cant_be_stopped_is_waited_for(self):
+        drop = ci_local.Drop()
+        drop.drop("superseded by ffffffffffff")
+        self.assertEqual(self.run_it("sleep 0.4; exit 0", drop, stops=False), 0)
+        self.assertEqual(len(self.stopped), 1)
+        self.assertIn("couldn't be stopped", self.logged[0])
+
+    def test_a_run_that_passed_as_it_was_stopped_keeps_its_pass(self):
+        drop = ci_local.Drop()
+        drop.drop("superseded by ffffffffffff")
+        self.assertEqual(self.run_it("trap 'exit 0' TERM; while :; do sleep 0.05; done", drop), 0)
+
+
 class FivePushesTests(unittest.TestCase):
     """RAL-247's done-when: five rapid pushes to one pull request run one check, main's first."""
 
@@ -1729,6 +1785,35 @@ class EndToEndTests(unittest.TestCase):
             self.assertIn("fine", (logs / "good.log").read_text())
             self.assertIn("broken", (logs / "bad.log").read_text())
             self.assertIn("# exit 124", (logs / "slow.log").read_text())
+
+    def test_a_dropped_run_s_scope_is_stopped_whole_and_a_neighbour_s_isnt(self):
+        """RAL-288, with real scopes: the job's child goes too, though it ignores the signal, and
+        another run's scope lives on."""
+        with tempfile.TemporaryDirectory(dir=_SCRATCH) as d:
+            d = Path(d)
+            old = ci_local.STOP_GRACE_SECS
+            ci_local.STOP_GRACE_SECS = 1
+            self.addCleanup(setattr, ci_local, "STOP_GRACE_SECS", old)
+
+            def start(tag):
+                unit = ci_local.run_unit("demo", "a" * 40, tag)
+                script = f"(trap '' TERM; echo $BASHPID > {d}/{tag}; while :; do sleep 0.1; done) & wait"
+                job = ci_local.Job(name=tag, run=script, mem="256M")
+                proc = subprocess.Popen(ci_local.job_command(job, False, unit))
+                self.addCleanup(lambda: (ci_local.stop_scope(unit), proc.wait()))
+                deadline = time.time() + 10
+                while not ((d / tag).exists() and (d / tag).read_text().strip()) and time.time() < deadline:
+                    time.sleep(0.05)
+                return unit, proc, int((d / tag).read_text())
+            unit, proc, child = start("dropped")
+            _, neighbour, other = start("kept")
+            drop = ci_local.Drop()
+            drop.drop("superseded by ffffffffffff")
+            with self.assertRaises(ci_local.Stopped):
+                ci_local.wait_or_stop(proc, unit, drop, every=0.05)
+            self.assertFalse(Path(f"/proc/{child}").exists())
+            self.assertTrue(Path(f"/proc/{other}").exists())
+            self.assertIsNone(neighbour.poll())
 
 
 class HeartbeatTests(unittest.TestCase):
