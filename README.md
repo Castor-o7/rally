@@ -4,7 +4,7 @@ Rally runs a team of coding agents on your project and shows you, in one place, 
 and what needs you.
 
 You type `rally` in your project's folder, and tell one agent, the Watchman, what you'd like done. It splits the work
-into small stories and opens a terminal for each team. When a team finishes a story, the Watchman checks it and reports
+into small stories and starts a session for each team. When a team finishes a story, the Watchman checks it and reports
 to you. Every claim, submission and check goes into a ledger on your computer, so you can always see what was done and
 how it's known.
 
@@ -41,10 +41,14 @@ rally
 
 1. **Five short questions.** Which agent you use; an API key, if you need one; where the Lamplighter runs; how many
    teams; and whether agents may run everyday `rally` commands without asking you. Enter takes the answer shown.
-2. **The Watchman opens in your terminal,** and the dashboard in your browser. The Lamplighter, which keeps Rally itself
-   running, gets its own window, or stays in the background if you chose that.
+2. **The Watchman opens in your terminal.** Your browser shows a page with one button, "Open the dashboard". Press it
+   within a minute; after that, `rally view` gives a new one. The Lamplighter, which keeps Rally itself running, gets its
+   own window, or stays in the background if you chose that.
 3. **Tell the Watchman what you'd like done.** It shows you a plan and starts the teams once you agree. It also asks how
    finished work should be merged, and merges nothing until you answer.
+
+**Over SSH, or in a terminal app Rally doesn't know,** no window opens. Everything still runs: `rally attach team-1` shows
+a team, and `rally view` prints the dashboard's address, after `"open":`.
 
 Each team works in its own copy of the project, a git worktree, so nothing reaches your own folder until it's
 merged. Your agent still asks before it does anything its own settings don't allow.
@@ -53,14 +57,18 @@ merged. Your agent still asks before it does anything its own settings don't all
 
 | Type | To |
 |---|---|
-| `rally` | start Rally, or come back to it. It never starts a second copy |
+| `rally` | start Rally, or come back to it |
 | `rally status` | see what's running |
 | `rally view` | open the dashboard |
 | `rally attach team-1` | show one agent's session in this terminal |
-| `rally setup` | change your answers |
-| `rally key` | add, replace or remove an API key |
+| `rally setup` | change your answers. Sessions already open keep the old ones until `rally stop` and `rally` |
+| `rally key` | add, replace or remove an API key, from the next `rally stop` and `rally` |
 | `rally stop` | stop everything |
-| `rally restore` | list the ledger's backups, or go back to one |
+| `rally restore` | list the ledger's backups |
+| `rally restore --from <name>` | go back to one of them |
+
+**One project at a time.** Typed in another folder, `rally` opens the project it's already working on, and says so. To
+change projects, type `rally stop`, then `rally` in the other folder.
 
 **Closing a window stops nothing.** The agents go on working, and using your plan, until you type `rally stop`. After a
 stop, or when the computer has restarted, `rally` starts it again with everything it recorded.
@@ -76,7 +84,8 @@ sh ~/.local/share/rally/uninstall.sh
 
 This stops Rally, then removes its programs and the line it added for your shell. `~/.rally` stays. Adding
 `--delete-data` deletes that too, for good: the ledger, its backups, and the teams' copies of your project. It refuses
-while one of those copies holds work that isn't on a branch, and says which.
+while one of those copies holds work that isn't on a branch, and says which. Afterwards, `git worktree prune` in your
+project takes the deleted copies off git's list.
 
 ---
 
@@ -122,7 +131,8 @@ What Rally gives a team, each part built and verified by the watchman:
   about who wrote it.
 - **Reads that can't change anything, and a viewer.** The API's reads can't change the ledger (RAL-25), and the
   viewer shows each roadmap's progress, labelled with what a tick means there, never merged with what the ledger
-  has verified (RAL-37). The viewer's one write is the operator ticking off an item in their inbox (RAL-146).
+  has verified (RAL-37). The viewer writes two things for the
+  operator: an item ticked off in their inbox (RAL-146), and their answer to a team's question (RAL-284).
 - **Evidence checked against GitHub.** Rally reads each submission's commit, whether it names the story, and what
   its CI says, with a read-only token, and records that as observed (RAL-5). See
   [docs/evidence.md](docs/evidence.md).
