@@ -267,7 +267,9 @@ export RALLY_NAME=<who you are>
 rally show
 ```
 
-`rally add-machine viewer --read-only --address <LAN address>:6300 --out viewer.pair` makes a credential that can read but not write. `rally revoke <name>`
+`rally add-machine viewer --read-only --address <LAN address>:6300 --out viewer.pair` makes a credential that can read but not write. With `--viewer` instead of `--read-only`, it's the dashboard's
+([inbox.md](inbox.md), RAL-284): it reads, and the person can tick inbox items off and answer them there, and it can
+write nothing else. `rally revoke <name>`
 stops a token working straight away. Don't expose the port to the open internet.
 
 ## What's enforced

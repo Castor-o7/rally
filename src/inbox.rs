@@ -161,23 +161,63 @@ pub fn inbox(ledger: &Ledger, all: bool, now_ms: i64) -> Value {
 /// 10 minutes, so a tick from a terminal or another agent is seen, not just a row vanishing.
 pub const TICKED_SHOWN_MS: i64 = 10 * 60 * 1000;
 
+/// How long an item the person answered stays there (RAL-284), so they can see it was sent and
+/// correct it, and how many do.
+pub const ANSWERED_SHOWN_MS: i64 = 24 * 60 * 60 * 1000;
+pub const ANSWERS_SHOWN: usize = 20;
+
+/// The answers given to `team` in the last day (RAL-284), newest first, for `rally next`: a team
+/// that messaging didn't reach finds them here. `all` is the inbox with its closed items.
+pub fn answers_to(all: &Value, team: &str, now_ms: i64) -> Vec<Value> {
+    all["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|row| {
+            row["raised_by"]["team"]
+                .as_str()
+                .is_some_and(|raised| crate::ledger::same_name(raised, team))
+        })
+        .filter(|row| {
+            row["answer"]["at_ms"]
+                .as_i64()
+                .is_some_and(|at| now_ms.saturating_sub(at) < ANSWERED_SHOWN_MS)
+        })
+        .map(|row| {
+            json!({
+                "asked_at_record": row["seq"], "asked": row["note"],
+                "answer": row["answer"]["text"], "at_record": row["answer"]["seq"],
+                "replaces_an_earlier_answer": row["answer"]["replaced"].as_u64() > Some(0),
+            })
+        })
+        .collect()
+}
+
 /// What the viewer shows of the inbox (RAL-234): from `all`, the inbox with its closed items
 /// (`inbox(ledger, true, ..)`, or the service's `/v1/inbox/all`), the open items and then those
-/// closed within [`TICKED_SHOWN_MS`] of `now_ms`, newest close first. `open` and `urgent` still
+/// closed within [`TICKED_SHOWN_MS`] of `now_ms`, newest close first. The [`ANSWERS_SHOWN`] newest
+/// the person answered stay for [`ANSWERED_SHOWN_MS`] (RAL-284). `open` and `urgent` still
 /// count the open items only; `ticked_shown_ms` says how long a closed one stays.
 pub fn shown(all: &Value, now_ms: i64) -> Value {
     let mut shown = all.clone();
     let Some(items) = all["items"].as_array() else {
         return shown;
     };
+    let mut answered = 0;
     let rows: Vec<Value> = items
         .iter()
         .filter(|row| {
             let closed = &row["closed"];
-            closed.is_null()
-                || closed["at_ms"]
+            let within = |limit: i64| {
+                closed["at_ms"]
                     .as_i64()
-                    .is_some_and(|at| now_ms.saturating_sub(at) < TICKED_SHOWN_MS)
+                    .is_some_and(|at| now_ms.saturating_sub(at) < limit)
+            };
+            if row["answer"].is_object() && within(ANSWERED_SHOWN_MS) {
+                answered += 1;
+                return answered <= ANSWERS_SHOWN || within(TICKED_SHOWN_MS);
+            }
+            closed.is_null() || within(TICKED_SHOWN_MS)
         })
         .cloned()
         .collect();
@@ -454,6 +494,28 @@ mod tests {
         assert_eq!(all["items"][1]["closed"]["via"], "viewer");
         assert_eq!(all["items"][1]["closed"]["kind"], "declared");
         assert_eq!(all["items"][1]["closed"]["credential"], "murph");
+    }
+
+    /// RAL-284: an answered item stays a day, the newest 20 of them, and its team finds it.
+    #[test]
+    fn answered_items_stay_a_day_and_reach_their_team() {
+        let now = 100 * ANSWERED_SHOWN_MS;
+        let row = |seq: u64, at: i64| {
+            json!({"seq": seq, "note": "q", "raised_by": {"team": "RAL"},
+                   "answer": {"seq": seq + 100, "at_ms": at, "text": "yes", "replaced": 1},
+                   "closed": {"at_ms": at}})
+        };
+        let hour = 60 * 60 * 1000;
+        let mut items: Vec<Value> = (1..=22).map(|seq| row(seq, now - hour)).collect();
+        items.push(row(30, now - ANSWERED_SHOWN_MS));
+        let all = json!({"items": items});
+        let rows = shown(&all, now)["items"].as_array().unwrap().len();
+        assert_eq!(rows, ANSWERS_SHOWN);
+        let told = answers_to(&all, "ral", now);
+        assert_eq!(told.len(), 22);
+        assert_eq!(told[0]["answer"], "yes");
+        assert_eq!(told[0]["replaces_an_earlier_answer"], true);
+        assert!(answers_to(&all, "mus", now).is_empty());
     }
 
     /// RAL-234: the viewer's inbox keeps an item closed by anyone for [`TICKED_SHOWN_MS`], after

@@ -18,7 +18,7 @@ use crate::record::{Kind, Record, Source};
 
 const MAX_TEAM_CHARS: usize = 64;
 const MAX_NOTE_CHARS: usize = 4_000;
-const MAX_ANSWER_CHARS: usize = 2_000;
+pub const MAX_ANSWER_CHARS: usize = 2_000;
 const MAX_EVIDENCE_CHARS: usize = 1_000;
 /// A new story's title (RAL-55), which a roadmap line repeats.
 const MAX_TITLE_CHARS: usize = 200;

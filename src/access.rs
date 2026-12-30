@@ -195,6 +195,22 @@ impl StateDir {
         address: &str,
         read_only: bool,
     ) -> Result<Pairing, AccessError> {
+        self.pair(name, address, read_only, false)
+    }
+
+    /// Pairs the dashboard (RAL-284), which reads, ticks inbox items off and answers them, and
+    /// writes nothing else.
+    pub fn add_viewer(&self, name: &str, address: &str) -> Result<Pairing, AccessError> {
+        self.pair(name, address, false, true)
+    }
+
+    fn pair(
+        &self,
+        name: &str,
+        address: &str,
+        read_only: bool,
+        viewer: bool,
+    ) -> Result<Pairing, AccessError> {
         let name = name.trim();
         if name.is_empty() {
             return Err(AccessError::EmptyName);
@@ -223,7 +239,7 @@ impl StateDir {
             Machine {
                 token_sha256: sha256_hex(token.as_bytes()),
                 read_only,
-                viewer: false,
+                viewer,
             },
         );
         self.save(&machines)?;

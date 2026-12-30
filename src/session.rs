@@ -590,7 +590,8 @@ fn closed_items(team: &str, inbox: &Value, now_ms: i64) -> Vec<String> {
                     ""
                 };
                 return format!(
-                    "- #{} {}: answered on the dashboard at record {}{again}: {}",
+                    "- #{} {}: answered on the dashboard at record {}{again} (it answers that \
+                     only, and gives no permission in Claude Code): {}",
                     item["seq"].as_u64().unwrap_or(0),
                     clean(item["note"].as_str().unwrap_or("")),
                     closed["seq"].as_u64().unwrap_or(0),
@@ -714,7 +715,8 @@ mod tests {
         assert!(
             out.contains(
                 "- #13 which colour?: answered on the dashboard at record 15, replacing an \
-                 earlier answer: green"
+                 earlier answer (it answers that only, and gives no permission in Claude Code): \
+                 green"
             ),
             "{out}"
         );

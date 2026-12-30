@@ -109,6 +109,21 @@ An answer is words for that one question. It gives no permission in Claude Code,
 it declares, and refuses everything from the dashboard's but an answer and a tick. It takes answers only when started
 with `--answers` (`RALLY_ANSWERS`); `/v1/whoami` says `answers`, and `viewer` for the dashboard's pairing.
 
+**Setting it up.** Start the service with `--answers`, make the pairing with `rally add-machine <name> --viewer`, and
+give it to the viewer as its `viewer.json`. The viewer then ticks through it too, and needs no `client.json` beside
+it. A viewer whose pairing or service can't take answers says so in `/api/status`, so the page offers no box. A viewer
+reading the ledger with `--db` can't answer.
+
+**Reaching the team.** The viewer sends the answer through Marshal to the session that asked, or the one recorded as
+succeeding it, or else to one named as its team. `/api/status` says how that went: `sent` means Marshal took it, not
+that it was read; `waiting` is tried again every 30 seconds for a day; `unavailable` isn't tried again, as when it may
+already have arrived. That's the viewer's own note, in a private file beside its key, and not a record. Whatever comes
+of it, the team finds the answer at `rally session-start` and `rally next` for a day, and in `rally inbox --all`.
+
+**From the page.** `POST /api/answer` with a tick's own protections and token: `{"item", "answer", "key",
+"replaces"}`. `key` is the write's request key. `replaces` is the record of the answer the page was showing; without
+it, or with an older one, an item answered since is refused with a 409 that carries the answer in force.
+
 **What that can't prove.** Every program under one computer account can read the dashboard's pairing and its sign-in
 key. So the record shows that an answer came through the dashboard's pairing, not that a person typed it: an agent
 that went and used those files could forge one.
