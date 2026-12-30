@@ -375,11 +375,11 @@ fn ensure(home: &Home, tmux: &Tmux, project: &Path, who: &str) -> Result<bool, S
     let role = ours.join(format!("{who}.md"));
     let settings = Settings::load(home)?.unwrap_or_default();
     let check = home.worktrees()?.join(slug(project)).join(WATCHMAN);
-    if who == WATCHMAN {
-        // Named to Claude Code now, and made a worktree at `begin`: there may be no repository yet.
-        std::fs::create_dir_all(&check)
-            .map_err(|why| format!("can't make {}: {why}", check.display()))?;
-    }
+    // Claude Code takes a worktree of a trusted project without a word, and asks about any other
+    // folder. So it's named only once it is one: with no commit yet, from the next start on.
+    let has_checkout = who == WATCHMAN
+        && git(project, &["rev-parse", "--verify", "--quiet", "HEAD"]).is_ok()
+        && worktree(home, project, WATCHMAN)? == check;
     let wiring = parts::wiring(home, who)?;
 
     let id_file = ours.join(format!("{who}.id"));
@@ -428,7 +428,7 @@ fn ensure(home: &Home, tmux: &Tmux, project: &Path, who: &str) -> Result<bool, S
     if let Some(settings) = wiring.settings {
         run.arg("--settings").arg(settings);
     }
-    if who == WATCHMAN {
+    if has_checkout {
         run.arg("--add-dir").arg(&check);
     }
     run.args(["--name", who, which, &id])

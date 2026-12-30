@@ -307,6 +307,16 @@ fn the_lamplighter_waits_until_the_folder_is_trusted() {
     trial.wait_for(&["lamplighter 0", "watchman 1"]);
 }
 
+/// Claude Code would ask about a folder that isn't a worktree of the project, and leave it out.
+#[test]
+fn a_folder_with_no_repository_starts_without_a_checkout() {
+    let trial = Trial::new();
+    trial.type_rally("one", "other");
+    trial.wait_for(&["lamplighter 0", "watchman 1"]);
+    let starts = trial.starts(2);
+    assert!(!starts[0][2].contains("--add-dir"), "{starts:?}");
+}
+
 #[test]
 fn rally_with_no_one_there_prints_its_help_and_starts_nothing() {
     let trial = Trial::new();
