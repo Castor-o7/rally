@@ -494,8 +494,7 @@ impl Asking<'_> {
                 }
                 _ => say(
                     self.out,
-                    "That isn't a variable's name, such as MY_AGENT_KEY. If it was your key, it has shown \
-                     on this screen.\n",
+                    "That isn't a variable's name. If it was your key, it has shown on this screen.\n",
                 )?,
             }
         };
