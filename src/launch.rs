@@ -71,6 +71,8 @@ struct Session {
     dead: bool,
     /// Someone has it on a screen.
     shown: bool,
+    /// When it last wrote to its screen, in milliseconds since the Unix epoch.
+    active: i64,
 }
 
 fn team(number: u8) -> String {
@@ -265,6 +267,7 @@ pub fn status(home: &Home) -> Result<Value, String> {
         .iter()
         .map(|s| {
             json!({"name": s.name, "ok": !s.dead, "on_a_screen": s.shown,
+                   "last_active_ms": s.active,
                    "address": address(home, &s.name)})
         })
         .collect();
@@ -298,6 +301,15 @@ pub fn status_words(status: &Value) -> String {
             (true, true) => "running, on a screen",
             (true, false) => "running, hidden",
         };
+        let how = match agent["last_active_ms"].as_i64() {
+            Some(at) if agent["ok"] == json!(true) => {
+                format!(
+                    "{how}, last active {}",
+                    ago(crate::digest_loop::now_ms() - at)
+                )
+            }
+            _ => how.to_owned(),
+        };
         out += &format!("  {:<14}{how}\n", text(&agent["name"]));
     }
     let parts = rows("parts");
@@ -317,6 +329,14 @@ pub fn status_words(status: &Value) -> String {
         );
     }
     out
+}
+
+fn ago(ms: i64) -> String {
+    match ms / 60_000 {
+        ..1 => "just now".to_owned(),
+        minutes @ 1..120 => format!("{minutes} min ago"),
+        minutes => format!("{} hours ago", minutes / 60),
+    }
 }
 
 /// Ends the teams' sessions, or everything. Nothing recorded is lost, and each agent's
@@ -420,13 +440,16 @@ fn ensure(home: &Home, tmux: &Tmux, project: &Path, who: &str) -> Result<bool, S
         (AGENT_ENV.to_owned(), who.to_owned()),
     ];
     env.extend(wiring.env);
-    for (name, value) in env {
+    for (name, value) in &env {
         run.args(["-e", &format!("{name}={value}")]);
     }
-    // tmux's server can hold these too, so they're taken away in front of Claude Code itself.
+    // tmux's server can hold these too, so they're taken away in front of Claude Code itself. Not
+    // the ones just set: at `rally begin` they're in the Watchman's own session as well.
     run.args(["--", "env"]);
     for name in &wiring.unset {
-        run.args(["-u", name]);
+        if env.iter().all(|(set, _)| set != name) {
+            run.args(["-u", name]);
+        }
     }
     run.arg(claude);
     if let Some(config) = wiring.mcp_config {
@@ -740,7 +763,7 @@ impl Tmux {
 
     /// The sessions there are; none when the server isn't running.
     fn sessions(&self) -> Result<Vec<Session>, String> {
-        const FORMAT: &str = "#{session_name} #{pane_dead} #{session_attached}";
+        const FORMAT: &str = "#{session_name} #{pane_dead} #{session_attached} #{window_activity}";
         match self.run(&["list-panes", "-a", "-F", FORMAT]) {
             Ok(text) => Ok(text.lines().filter_map(session).collect()),
             // The last: a server whose last session has just ended, on its way out.
@@ -767,6 +790,7 @@ fn session(line: &str) -> Option<Session> {
         name: words.next().filter(|name| !name.is_empty())?.to_owned(),
         dead: words.next()? == "1",
         shown: words.next()? != "0",
+        active: words.next()?.parse::<i64>().ok()? * 1000,
     })
 }
 
@@ -895,13 +919,28 @@ mod tests {
     }
 
     #[test]
+    fn a_quiet_agent_s_time_is_said_in_words() {
+        let said = [0, 59_000, 60_000, 14 * 60_000, 119 * 60_000, 120 * 60_000].map(ago);
+        let wanted = [
+            "just now",
+            "just now",
+            "1 min ago",
+            "14 min ago",
+            "119 min ago",
+            "2 hours ago",
+        ];
+        assert_eq!(said, wanted);
+    }
+
+    #[test]
     fn a_tmux_line_is_read_whole_or_not_at_all() {
-        let row = session("team-1 1 0").unwrap();
+        let row = session("team-1 1 0 1798648000").unwrap();
         assert_eq!(
-            (row.name.as_str(), row.dead, row.shown),
-            ("team-1", true, false)
+            (row.name.as_str(), row.dead, row.shown, row.active),
+            ("team-1", true, false, 1_798_648_000_000)
         );
         assert_eq!(session(""), None);
         assert_eq!(session("team-1"), None);
+        assert_eq!(session("team-1 1 0"), None);
     }
 }

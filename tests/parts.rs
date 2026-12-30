@@ -446,40 +446,143 @@ fn a_stop_leaves_a_backup_that_restores() {
     assert_eq!(days().len(), 7);
     assert_eq!(days()[0], "2020-01-03");
 
-    // Into another Rally's database, as docs/background-parts.md says.
-    let two = Stop(scratch.set("two"));
-    two.0.start().unwrap();
-    let written = std::fs::read_to_string(scratch.root("two").join("parts/parts.json")).unwrap();
-    let written: serde_json::Value = serde_json::from_str(&written).unwrap();
-    let sockets = written["socket_dir"].as_str().unwrap();
-    let mut db = postgres::Config::new()
-        .host_path(sockets)
-        .user("rally")
-        .dbname("postgres")
-        .connect(postgres::NoTls)
-        .unwrap();
-    db.batch_execute("CREATE DATABASE restored").unwrap();
-    let restore = |args: &[&str]| {
-        let out = Command::new(env!("CARGO_BIN_EXE_rally"))
-            .env_remove("RALLY_DB")
-            .arg("--db")
-            .arg(format!(
-                "postgres://rally@{}/restored",
-                sockets.replace('/', "%2F")
-            ))
-            .arg("--head-file")
-            .arg(scratch.root("restored.head"))
-            .args(args)
-            .output()
-            .unwrap();
-        let text = String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into_owned();
-        assert!(out.status.success(), "{text}");
-        text
+    // One command, from a stopped Rally, using nothing but what it brings.
+    let restore = |from: &str| {
+        let at = std::time::Instant::now();
+        let said = set.0.restore(from);
+        println!("restore {from}: {:?}", at.elapsed());
+        said
     };
-    restore(&["restore", "--from", backups.join(&today).to_str().unwrap()]);
-    restore(&["check"]);
-    assert_eq!(
-        restore(&["show", "DEMO-1", "--field", "state"]).trim(),
-        "claimed"
+    let state = |set: &Set| {
+        set.start().unwrap();
+        rally(set, "team-1", &["show", "DEMO-1", "--field", "state"])
+            .1
+            .trim()
+            .to_owned()
+    };
+    assert!(
+        set.0
+            .backups_said()
+            .contains(&format!("{today}  2 records")),
+        "{}",
+        set.0.backups_said()
     );
+    let said = restore("2020-01-03").unwrap();
+    assert!(
+        said.contains("as it was in 2020-01-03, at record 1"),
+        "{said}"
+    );
+    assert!(
+        set.0.health().iter().all(|part| !part.ok),
+        "it was stopped, so it's stopped again"
+    );
+    assert_eq!(state(&set.0), "ready");
+    // The ledger goes on from there, and so do its backups.
+    assert!(rally(&set.0, "team-1", &["ready", "DEMO-2"]).0);
+    set.0.stop().unwrap();
+
+    // And back again, while Rally runs. The agents' pairings still work.
+    let before = days()
+        .into_iter()
+        .find(|name| name.starts_with("before-"))
+        .unwrap();
+    set.0.start().unwrap();
+    let said = restore(&before).unwrap();
+    assert!(
+        said.contains("at record 2") && said.contains("rally restore --from before-"),
+        "{said}"
+    );
+    assert!(all_ok(&set.0), "{:?}", set.0.health());
+    assert_eq!(state(&set.0), "claimed");
+    assert!(!rally(&set.0, "team-1", &["show", "DEMO-2"]).0);
+    set.0.stop().unwrap();
+
+    // A ledger the service won't open is still set aside, and the backup restored.
+    // With fewer records than its newest backup, it isn't let near that backup: the database is kept instead.
+    for name in ["records.jsonl", "head.json"] {
+        std::fs::copy(backups.join(&today).join(name), root.join(name)).unwrap();
+    }
+    restore("2020-01-03").unwrap();
+    for name in ["records.jsonl", "head.json"] {
+        std::fs::copy(root.join(name), backups.join(&today).join(name)).unwrap();
+    }
+    let said = restore("2020-01-04").unwrap();
+    assert!(
+        said.contains("so it's kept in the database before_"),
+        "{said}"
+    );
+    set.0.stop().unwrap();
+
+    // Its head file says records are missing from the end.
+    let head = serde_json::json!({"seq": 99, "hash": "ab".repeat(32)}).to_string();
+    std::fs::write(root.join("parts/ledger/ledger.head"), head).unwrap();
+    let why = set.0.start().unwrap_err();
+    assert!(
+        why.contains("records were removed") && why.contains("`rally restore`"),
+        "{why}"
+    );
+    let health = set.0.health();
+    let bad: Vec<_> = health
+        .iter()
+        .filter(|part| !part.ok)
+        .map(|part| part.name.as_str())
+        .collect();
+    assert_eq!(bad, ["service"]);
+    restore("2020-01-04").unwrap();
+    assert_eq!(state(&set.0), "ready");
+
+    // A damaged or missing backup changes nothing.
+    std::fs::write(backups.join("2020-01-05/records.jsonl"), "{}\n").unwrap();
+    for bad in ["2020-01-05", "2019-01-01", "..", ""] {
+        let why = restore(bad).unwrap_err();
+        assert!(
+            why.contains("Nothing was changed") || why.contains("no backup called"),
+            "{why}"
+        );
+    }
+    assert_eq!(state(&set.0), "ready");
+}
+
+/// The Watchman writes down a plan while everyone else works, and nobody's writes are held up (RAL-271).
+#[test]
+fn six_agents_at_once_dont_hold_each_other_up() {
+    let scratch = Scratch::new();
+    let set = Stop(scratch.set("one"));
+    set.0.start().unwrap();
+    let slowest = std::sync::Mutex::new(Vec::new());
+    let run = |who: &str, args: &[&str]| {
+        let at = std::time::Instant::now();
+        let (ok, said) = rally(&set.0, who, args);
+        assert!(ok, "{who} {args:?}: {said}");
+        slowest
+            .lock()
+            .unwrap()
+            .push((at.elapsed(), who.to_owned(), args.join(" ")));
+    };
+    std::thread::scope(|s| {
+        s.spawn(|| (0..60).for_each(|n| run("watchman", &["ready", &format!("PLAN-{n}")])));
+        for (at, who) in ["lamplighter", "team-1", "team-2", "team-3", "team-4"]
+            .into_iter()
+            .enumerate()
+        {
+            let run = &run;
+            s.spawn(move || {
+                for n in 0..8 {
+                    let story = format!("{}-{n}", ["LAMP", "ONE", "TWO", "THREE", "FOUR"][at]);
+                    run(who, &["ready", &story]);
+                    run(who, &["claim", &story, "--team", who]);
+                    run(who, &["release", &story, "--team", who]);
+                }
+            });
+        }
+    });
+    let mut all = slowest.into_inner().unwrap();
+    all.sort();
+    let (longest, who, what) = all.last().unwrap();
+    println!(
+        "{} writes, the slowest {longest:?}: {who} {what}",
+        all.len()
+    );
+    // One that's told to wait waits at least a second, and then some.
+    assert!(longest.as_secs() < 5, "{who} waited {longest:?} for {what}");
 }
