@@ -80,7 +80,7 @@ tmux_outer kill-server 2>/dev/null || true
 ! pgrep -u "$USER" -f 'rally|postgres|marshal' | grep -vx "$$" | grep -q . || { pgrep -u "$USER" -af 'rally|postgres|marshal'; fail "something still runs"; }
 [ ! -e "$HOME/.local/bin/rally" ] && [ ! -e "$HOME/.local/share/rally" ] || fail "programs are left"
 [ -d "$HOME/.rally/parts" ] || fail "the data went too"
-diff <(grep -v '^$' "$HOME/bashrc.before") <(grep -v '^$' "$HOME/.bashrc") || fail ".bashrc isn't as it was"
+[ "$(grep -v '^$' "$HOME/bashrc.before")" = "$(grep -v '^$' "$HOME/.bashrc")" ] || fail ".bashrc isn't as it was"
 sh /p/install.sh "$archive" >/dev/null
 sh "$HOME/.local/share/rally/uninstall.sh" --delete-data
 [ ! -e "$HOME/.rally" ] || fail "--delete-data left the data"
