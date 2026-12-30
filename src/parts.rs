@@ -398,8 +398,10 @@ impl<'a> Set<'a> {
                         return Err("not running".to_owned());
                     }
                     let answer = self.ask(written, name)?;
-                    if *name == "service" {
-                        self.ledger_checked_lately()?;
+                    if *name == "service" && !self.ledger_checked_lately()? {
+                        return Ok(format!(
+                            "{answer}; asked too often to check its records again just now"
+                        ));
                     }
                     Ok(answer)
                 });
@@ -665,28 +667,46 @@ impl<'a> Set<'a> {
     /// [`Set::check_ledger`], unless this process saw it pass within [`CHECKED_FOR`]: the check reads every record,
     /// and the viewer asks for health often. After one that failed it's always asked again, so a restore shows at
     /// once.
-    fn ledger_checked_lately(&self) -> Result<(), String> {
-        let lately = passed()
-            .get(&self.root)
-            .is_some_and(|at| at.elapsed() < CHECKED_FOR);
-        if lately { Ok(()) } else { self.check_ledger() }
+    fn ledger_checked_lately(&self) -> Result<bool, String> {
+        let lately =
+            matches!(checked().get(&self.root), Some((at, Ok(()))) if at.elapsed() < CHECKED_FOR);
+        if lately {
+            Ok(true)
+        } else {
+            self.check_ledger()
+        }
     }
 
-    /// Has the service check its ledger, and remembers when it passed.
-    fn check_ledger(&self) -> Result<(), String> {
-        let result = self.ask_ledger();
-        match &result {
-            Ok(()) => passed().insert(self.root.clone(), Instant::now()),
-            Err(_) => passed().remove(&self.root),
+    /// Has the service check its ledger, and remembers what it found. `false`: it was asked too often to check
+    /// again, and this process knows of nothing wrong.
+    fn check_ledger(&self) -> Result<bool, String> {
+        let found = match self.ask_ledger() {
+            Ok(Some(found)) => found,
+            // It answers, so nothing is wrong with the service. Damage already seen is still there.
+            Ok(None) => {
+                return match checked().get(&self.root) {
+                    Some((_, Err(damage))) => Err(damage.clone()),
+                    _ => Ok(false),
+                };
+            }
+            Err(why) => {
+                checked().remove(&self.root);
+                return Err(why);
+            }
         };
-        result
+        checked().insert(self.root.clone(), (Instant::now(), found.clone()));
+        found.map(|()| true)
     }
 
-    /// One that lost records still answers, and refuses every write.
-    fn ask_ledger(&self) -> Result<(), String> {
+    /// What the check found, or `None` when the service is asked too often to run it. One that lost records still
+    /// answers, and refuses every write.
+    fn ask_ledger(&self) -> Result<Option<Result<(), String>>, String> {
         let pairing = read_pairing(&self.pairing())?;
         let reply = client::request_for(&pairing, "GET", "/v1/check", ANSWER)
             .map_err(|e| format!("the service couldn't check the ledger: {e}"))?;
+        if reply.status == 429 {
+            return Ok(None);
+        }
         let check: serde_json::Value = serde_json::from_str(&reply.body).map_err(|_| {
             format!(
                 "the service answered {} when asked to check the ledger",
@@ -694,7 +714,7 @@ impl<'a> Set<'a> {
             )
         })?;
         if check["ok"] == true {
-            return Ok(());
+            return Ok(Some(Ok(())));
         }
         let problems: Vec<&str> = check["problems"]
             .as_array()
@@ -702,7 +722,7 @@ impl<'a> Set<'a> {
             .flatten()
             .filter_map(|p| p.as_str())
             .collect();
-        Err(format!(
+        Ok(Some(Err(format!(
             "the ledger is damaged, so nothing can be recorded in it: {}. `rally restore` lists the backups to go \
              back to",
             if problems.is_empty() {
@@ -710,7 +730,7 @@ impl<'a> Set<'a> {
             } else {
                 problems.join("; ")
             }
-        ))
+        ))))
     }
 
     /// Ends a part if it's one we started, and forgets its process. Its port is kept.
@@ -1336,10 +1356,11 @@ fn copy_backup(from: &Path, to: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// When this process last saw each Rally's ledger pass its check.
-fn passed() -> MutexGuard<'static, BTreeMap<PathBuf, Instant>> {
-    static PASSED: Mutex<BTreeMap<PathBuf, Instant>> = Mutex::new(BTreeMap::new());
-    PASSED.lock().unwrap_or_else(PoisonError::into_inner)
+/// What this process last saw each Rally's ledger check find, and when.
+fn checked() -> MutexGuard<'static, BTreeMap<PathBuf, (Instant, Result<(), String>)>> {
+    static CHECKED: Mutex<BTreeMap<PathBuf, (Instant, Result<(), String>)>> =
+        Mutex::new(BTreeMap::new());
+    CHECKED.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Whether a variable is one that sets up a Rally, a Marshal or a Postgres.
