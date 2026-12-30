@@ -11,7 +11,7 @@ main() {
     *) stop "the only option is --delete-data, which also deletes $data." ;;
   esac
   [ "${1:-}" != --delete-data ] || nothing_unsaved
-  if [ -x "$programs/app/bin/rally" ] && [ -d "$data" ]; then
+  if [ -x "$programs/app/bin/rally" ] && [ -d "$data/parts" ]; then
     # First, or its background parts would be left running with nothing to stop them.
     "$programs/app/bin/rally" stop || stop "Rally didn't stop, so nothing was removed. See above for why."
   fi
@@ -40,7 +40,33 @@ main() {
     rm -rf "${data:?}"
     echo "Deleted $data."
   else
-    stop "$data doesn't look like Rally's folder, so it was left alone."
+    unfinished
+  fi
+}
+
+# Setup never finished here, so the folder could be someone's own that RALLY_HOME names. Only the files Rally writes
+# before that go, by name, and then the folders they leave empty.
+unfinished() {
+  if [ -d "$data/keys" ] && [ ! -L "$data/keys" ]; then
+    for key in claude .claude.new other .other.new; do
+      # Rally's are plain files that only you can read.
+      find "$data/keys/$key" -prune -type f -perm 600 -exec rm -f {} \; 2>/dev/null || true
+    done
+  fi
+  rm -f "$data/setup-unfinished"
+  if grep -qs " Rally: " "$data/sessions/tmux.conf"; then
+    rm -f "$data/sessions/tmux.conf"
+    [ -s "$data/sessions/lock" ] || rm -f "$data/sessions/lock"
+  fi
+  rmdir "$data/keys" "$data/sessions" 2>/dev/null || true
+  if rmdir "$data" 2>/dev/null; then
+    echo "Deleted $data."
+  else
+    echo "Rally was never set up in $data, so what isn't Rally's for certain was left there:"
+    ls -A "$data"
+    for key in claude .claude.new other .other.new; do
+      [ ! -e "$data/keys/$key" ] || echo "$data/keys/$key could be an API key you gave Rally. If it is, delete it."
+    done
   fi
 }
 
