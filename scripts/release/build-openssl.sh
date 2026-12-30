@@ -7,6 +7,7 @@ set -euo pipefail
 
 version=3.5.10
 sha256=809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03
+export SOURCE_DATE_EPOCH=1796135111 # When 3.5.10 was packed. OpenSSL writes it in as its build date, so that every build gives the same bytes.
 
 out=${1:?usage: build-openssl.sh <out-dir> [work-dir]}
 work=${2:-$(mktemp -d)}

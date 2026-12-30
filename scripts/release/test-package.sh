@@ -60,6 +60,12 @@ for shell in zsh fish; do
   left=$(find "$HOME/for-$shell" -type f -exec grep -ls "Rally's installer" {} + || true)
   [ -z "$left" ] || fail "removing it left its line in $left"
 done
+# A rally.fish of the person's own stays as it is, through both.
+mkdir -p "$HOME/for-own/.config/fish/conf.d"
+echo "# mine" >"$HOME/for-own/.config/fish/conf.d/rally.fish"
+env HOME="$HOME/for-own" SHELL="$(command -v fish)" sh /p/install.sh "$archive" | grep -q "a file of your own" || fail "it didn't say that a rally.fish was left alone"
+env HOME="$HOME/for-own" sh "$HOME/for-own/.local/share/rally/uninstall.sh" >/dev/null
+[ "$(cat "$HOME/for-own/.config/fish/conf.d/rally.fish")" = "# mine" ] || fail "a rally.fish that isn't ours was changed"
 new_shell 'command -v rally' | grep -q "$HOME/.local/bin/rally" || fail "a new terminal doesn't find rally"
 
 mkdir -p "$HOME/.claude/projects/p" "$HOME/app"
@@ -205,6 +211,11 @@ wait_for "the second start" sh -c "[ \$(grep -c -- --resume '$HOME/started') = 2
 rally rallies | grep -q '"First"' || fail "the ledger forgot the rally"
 refused "Rally is running" "$archive" || fail "it replaced a running Rally"
 
+# Looking in another folder than the one that's running, it removes nothing.
+mkdir "$HOME/another"
+! said=$(RALLY_HOME=$HOME/another sh "$HOME/.local/share/rally/uninstall.sh" 2>&1) && [[ $said == *"RALLY_HOME='$HOME/.rally' sh "* ]] || fail "it would leave a Rally running: $said"
+rally status | grep -q 'NOT OK' && fail "a refused removal stopped something"
+rmdir "$HOME/another"
 # Removed while it runs: it stops first, and keeps the data.
 sh "$HOME/.local/share/rally/uninstall.sh"
 tmux_outer kill-server 2>/dev/null || true
@@ -221,8 +232,14 @@ git -C "$copy" add unsaved
 git -C "$copy" -c user.name=n -c user.email=n@localhost commit -q -m unsaved
 unsaved || fail "--delete-data would lose a commit that is on no branch"
 git -C "$copy" branch kept
-sh "$HOME/.local/share/rally/uninstall.sh" --delete-data
-[ ! -e "$HOME/.rally" ] || fail "--delete-data left the data"
+echo .env >>"$(git -C "$copy" rev-parse --git-common-dir)/info/exclude"
+echo secret >"$copy/.env"
+unsaved || fail "--delete-data would lose a file that Git ignores"
+# On another disk, say, with a link to it.
+mv "$HOME/.rally" "$HOME/real-rally"
+ln -s real-rally "$HOME/.rally"
+sh "$HOME/.local/share/rally/uninstall.sh" --delete-data --with-ignored-files
+[ ! -e "$HOME/real-rally" ] && [ ! -L "$HOME/.rally" ] || fail "--delete-data left the data"
 
 # From the start again, with an agent Rally knows nothing about.
 sh /p/install.sh "$archive" >/dev/null
