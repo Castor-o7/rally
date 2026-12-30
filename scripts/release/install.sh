@@ -76,7 +76,7 @@ main() {
       add_to_path
       next="Open a new terminal, go to your project's folder and type: rally" ;;
   esac
-  command -v claude >/dev/null || echo "Rally works through Claude Code, which isn't installed yet: https://claude.com/claude-code"
+  echo "Rally works with the coding agent you already use, and asks which one when it first starts."
   command -v git >/dev/null || echo "Rally also needs git, which isn't installed yet."
   echo "$next"
   echo "To remove it: sh $programs/uninstall.sh"
