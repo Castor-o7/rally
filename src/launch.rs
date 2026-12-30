@@ -238,6 +238,7 @@ pub fn begin(
         Some((name, projects)) => open_rally(name, projects, &names)?,
         None => json!("not asked for"),
     };
+    worktree(home, &project, WATCHMAN)?;
     let mut started = Vec::new();
     for name in &names {
         if ensure(home, &tmux, &project, name)? {
@@ -247,7 +248,10 @@ pub fn begin(
     let windows = show(home, &tmux, &settings, &names)?;
     Ok(json!({
         "rally": opened,
-        "teams": names,
+        "teams": names
+            .iter()
+            .map(|name| json!({"team": name, "address": address(home, name)}))
+            .collect::<Vec<_>>(),
         "started": started,
         "windows_opened": windows,
         "to_see_one": "the person types `rally attach <team>` in a terminal",
@@ -259,7 +263,10 @@ pub fn status(home: &Home) -> Result<Value, String> {
     let sessions = Tmux::new(home)?.sessions()?;
     let agents: Vec<Value> = sessions
         .iter()
-        .map(|s| json!({"name": s.name, "ok": !s.dead, "on_a_screen": s.shown}))
+        .map(|s| {
+            json!({"name": s.name, "ok": !s.dead, "on_a_screen": s.shown,
+                   "address": address(home, &s.name)})
+        })
         .collect();
     let parts: Vec<Value> = parts::health(home)
         .into_iter()
@@ -367,7 +374,12 @@ fn ensure(home: &Home, tmux: &Tmux, project: &Path, who: &str) -> Result<bool, S
     };
     let role = ours.join(format!("{who}.md"));
     let settings = Settings::load(home)?.unwrap_or_default();
-    write(&role, &role_text(who, project, settings.teams)?)?;
+    let check = home.worktrees()?.join(slug(project)).join(WATCHMAN);
+    if who == WATCHMAN {
+        // Named to Claude Code now, and made a worktree at `begin`: there may be no repository yet.
+        std::fs::create_dir_all(&check)
+            .map_err(|why| format!("can't make {}: {why}", check.display()))?;
+    }
     let wiring = parts::wiring(home, who)?;
 
     let id_file = ours.join(format!("{who}.id"));
@@ -380,6 +392,11 @@ fn ensure(home: &Home, tmux: &Tmux, project: &Path, who: &str) -> Result<bool, S
         None => ("--session-id", uuid::Uuid::new_v4().to_string(), FIRST_LINE),
     };
     write(&id_file, &id)?;
+    let watchman = address(home, WATCHMAN).unwrap_or_default();
+    write(
+        &role,
+        &role_text(who, project, settings.teams, &check, &watchman)?,
+    )?;
 
     let mut run = tmux.command();
     run.args([
@@ -410,6 +427,9 @@ fn ensure(home: &Home, tmux: &Tmux, project: &Path, who: &str) -> Result<bool, S
     }
     if let Some(settings) = wiring.settings {
         run.arg("--settings").arg(settings);
+    }
+    if who == WATCHMAN {
+        run.arg("--add-dir").arg(&check);
     }
     run.args(["--name", who, which, &id])
         .arg("--append-system-prompt-file")
@@ -466,7 +486,13 @@ fn show(
 }
 
 /// A role file with its slots filled in. One left over is a mistake in the file.
-fn role_text(who: &str, project: &Path, teams: u8) -> Result<String, String> {
+fn role_text(
+    who: &str,
+    project: &Path,
+    teams: u8,
+    check: &Path,
+    watchman: &str,
+) -> Result<String, String> {
     let kind = team_number(who).map_or(who, |_| "team");
     let text = ROLES
         .iter()
@@ -487,8 +513,23 @@ fn role_text(who: &str, project: &Path, teams: u8) -> Result<String, String> {
         .replace("{{TEAM}}", who)
         .replace("{{TEAMS}}", &teams.to_string())
         .replace("{{PROJECT_DIR}}", &project.display().to_string())
+        .replace("{{CHECK_DIR}}", &check.display().to_string())
+        .replace("{{WATCHMAN_ADDRESS}}", watchman)
         .replace("{{HEAD}}", head)
         .replace("{{EVIDENCE}}", evidence))
+}
+
+/// Where Marshal delivers to `who`: the id its Claude Code session was started with. `None`: it
+/// has never been started in the project now being worked on.
+pub fn address(home: &Home, who: &str) -> Option<String> {
+    let project = running(home).ok()??;
+    let file = home
+        .sessions()
+        .ok()?
+        .join(slug(&project))
+        .join(format!("{who}.id"));
+    let id = std::fs::read_to_string(file).ok()?.trim().to_owned();
+    (!id.is_empty()).then_some(id)
 }
 
 /// Whether Claude Code has saved a conversation with this id. Without one, resuming would fail.
@@ -811,11 +852,12 @@ mod tests {
     #[test]
     fn every_role_s_slots_are_filled() {
         for who in [WATCHMAN, LAMPLIGHTER, "team-3"] {
-            let text = role_text(who, Path::new("/nowhere/app"), 4).unwrap();
+            let text =
+                role_text(who, Path::new("/nowhere/app"), 4, Path::new("/w"), "an-id").unwrap();
             assert!(!text.contains("{{"), "{who}: a slot is left in {text}");
         }
-        assert!(role_text("team-0", Path::new("/"), 4).is_err());
-        assert!(role_text("cook", Path::new("/"), 4).is_err());
+        assert!(role_text("team-0", Path::new("/"), 4, Path::new("/w"), "").is_err());
+        assert!(role_text("cook", Path::new("/"), 4, Path::new("/w"), "").is_err());
     }
 
     #[test]

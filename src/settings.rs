@@ -7,6 +7,56 @@ use crate::home::Home;
 
 pub const MAX_TEAMS: u8 = 12;
 
+/// The `rally` commands every agent may run without asking, once the person says yes. `inbox done`
+/// isn't among them: ticking an item off is the person's.
+const EVERY_AGENT: &[&str] = &[
+    "amend",
+    "assign",
+    "brief",
+    "check",
+    "claim",
+    "head",
+    "inbox",
+    "inbox add",
+    "merge",
+    "new-story",
+    "next",
+    "release",
+    "send-back",
+    "show",
+    "status",
+    "submit",
+    "verify",
+    "waiting",
+];
+
+/// What the agent called `who` may run without asking, once the person says yes. Everything else
+/// still asks, such as `stop`, `setup`, `restore` and `pair`.
+pub fn allowed_commands(who: &str) -> Vec<&'static str> {
+    let own: &[&str] = match who {
+        crate::launch::WATCHMAN => &["begin", "close-rally"],
+        crate::launch::LAMPLIGHTER => &["restart"],
+        _ => &[],
+    };
+    EVERY_AGENT.iter().chain(own).copied().collect()
+}
+
+/// [`allowed_commands`] as Claude Code's permission rules. A command with commands of its own is
+/// allowed only as it stands, so `rally inbox` doesn't bring `rally inbox done` with it.
+pub fn allowed_rules(who: &str) -> Vec<String> {
+    allowed_commands(who)
+        .into_iter()
+        .flat_map(|command| {
+            let alone = format!("Bash(rally {command})");
+            if command == "inbox" {
+                vec![alone]
+            } else {
+                vec![alone, format!("Bash(rally {command} *)")]
+            }
+        })
+        .collect()
+}
+
 /// Where the Lamplighter's session is.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -25,7 +75,7 @@ pub struct Settings {
     pub teams: u8,
     /// `auto`, `none`, or a terminal app's name: see `terminal.rs`.
     pub terminal: String,
-    /// The person's own yes to agents running `rally` commands without asking each time.
+    /// The person's own yes to agents running the commands in [`allowed_commands`] without asking.
     pub allow_rally_commands: bool,
     /// What a newer Rally wrote and this one doesn't know, kept as it was.
     #[serde(flatten)]
@@ -103,6 +153,36 @@ mod tests {
         read.save(&home).unwrap();
         let text = std::fs::read_to_string(home.settings_file()).unwrap();
         assert!(text.contains("\"later\""), "{text}");
+    }
+
+    #[test]
+    fn a_yes_covers_only_each_role_s_own_list() {
+        let may = |who: &str, command: &str| allowed_commands(who).contains(&command);
+        assert!(may("watchman", "begin") && !may("team-1", "begin"));
+        assert!(may("lamplighter", "restart") && !may("watchman", "restart"));
+        for who in ["watchman", "lamplighter", "team-1"] {
+            assert!(may(who, "submit") && may(who, "inbox add"));
+            for asks in [
+                "stop",
+                "setup",
+                "restore",
+                "serve",
+                "pair",
+                "revoke",
+                "designate",
+                "adopt-head",
+                "inbox done",
+            ] {
+                assert!(!may(who, asks), "{who} may {asks}");
+            }
+            let rules = allowed_rules(who);
+            assert!(rules.contains(&"Bash(rally inbox)".to_owned()));
+            assert!(!rules.contains(&"Bash(rally inbox *)".to_owned()));
+            assert!(
+                !rules.iter().any(|rule| rule.starts_with("Bash(rally *")),
+                "{rules:?}"
+            );
+        }
     }
 
     #[test]
