@@ -1,4 +1,4 @@
-//! The first-run questions (RAL-275): the agent's key, where the Lamplighter runs, how many teams,
+//! The first-run questions (RAL-275): the agent (RAL-290), its key, where the Lamplighter runs, how many teams,
 //! and whether agents may run the everyday `rally` commands without asking. Enter takes each
 //! default. It writes the settings file, and the key's own file (RAL-291), and starts nothing.
 
@@ -9,10 +9,11 @@ use std::time::{Duration, Instant};
 
 use rustix::termios::{LocalModes, OptionalActions, SpecialCodeIndex, tcgetattr, tcsetattr};
 
-use crate::agent::Agent;
+use crate::agent::{self, Agent};
 use crate::home::Home;
 use crate::key::{self, Key};
-use crate::settings::{Lamplighter, MAX_TEAMS, Settings};
+use crate::settings::{AgentChoice, Lamplighter, MAX_TEAMS, Settings};
+use crate::terminal;
 
 /// How long a tool may take to answer before Rally goes on without its answer.
 const TOOL_WAIT: Duration = Duration::from_secs(15);
@@ -65,10 +66,13 @@ pub fn run(home: &Home, current: Option<Settings>) -> Result<Option<Settings>, S
     let mut out = std::io::stdout();
     let first = current.is_none();
     let current = current.or_else(|| unfinished(home)).unwrap_or_default();
-    check_tools(&chosen(&current), &run_tool)?;
+    check_git(&run_tool)?;
     let answers = ask(
         current,
-        &|agent| WayIn::now(home, agent),
+        &Here {
+            runs: &|agent| runs(agent, &run_tool),
+            way_in: &|agent| WayIn::now(home, agent),
+        },
         &mut std::io::stdin().lock(),
         &mut out,
         &Hidden::begin,
@@ -229,19 +233,20 @@ enum Ran {
 }
 type RunTool<'a> = &'a dyn Fn(&str, &[&str]) -> Result<Ran, std::io::Error>;
 
-/// Refuses, saying what to do, when the agent or git is missing.
-fn check_tools(agent: &Agent, run: RunTool) -> Result<(), String> {
-    let (name, program) = (agent.name(), agent.program());
-    if let Some(from) = agent.install_from()
-        && !matches!(
-            run(program, &["--version"]),
+/// Whether the agent is here to be started.
+fn runs(agent: &Agent, run: RunTool) -> bool {
+    match agent {
+        Agent::Claude => matches!(
+            run(agent.program(), &["--version"]),
             Ok(Ran::Finished { ok: true, .. })
-        )
-    {
-        return Err(format!(
-            "`{program}` doesn't run here. Install {name} from {from}, then type `rally` to carry on."
-        ));
+        ),
+        // Not every program knows `--version`, so an unknown one isn't run to find out.
+        Agent::Other(_) => terminal::find(agent.program()).is_some(),
     }
+}
+
+/// Refuses, saying what to do, when git is missing.
+fn check_git(run: RunTool) -> Result<(), String> {
     // On a Mac without Apple's command line tools, `git` is there but fails.
     if !matches!(
         run("git", &["--version"]),
@@ -294,6 +299,12 @@ const KEPT_IN: &str =
     "It's kept in a file only your account can read, and nothing shows as you type.";
 const TAKEN: &str = "Key taken. It hasn't been tried yet.";
 
+/// What the questions need to know about this computer.
+struct Here<'a> {
+    runs: &'a dyn Fn(&Agent) -> bool,
+    way_in: &'a dyn Fn(&Agent) -> WayIn,
+}
+
 /// The person at the terminal, and how far through the questions they are.
 struct Asking<'a> {
     input: &'a mut dyn BufRead,
@@ -302,12 +313,12 @@ struct Asking<'a> {
     asked: usize,
 }
 
-const QUESTIONS: usize = 4;
+const QUESTIONS: usize = 5;
 
 /// The questions, in order. Stopping at one keeps the answers to those before it.
 fn ask(
     current: Settings,
-    way_in: &dyn Fn(&Agent) -> WayIn,
+    here: &Here,
     input: &mut dyn BufRead,
     out: &mut dyn Write,
     hide: &dyn Fn() -> Result<Hidden, String>,
@@ -330,21 +341,19 @@ fn ask(
         hide,
         asked: 0,
     };
-    answers.finished = asking.all(&mut answers, way_in)?.is_some();
+    answers.finished = asking.all(&mut answers, here)?.is_some();
     Ok(answers)
 }
 
 impl Asking<'_> {
     /// `None`: they stopped.
-    fn all(
-        &mut self,
-        answers: &mut Answers,
-        way_in: &dyn Fn(&Agent) -> WayIn,
-    ) -> Result<Option<()>, String> {
+    fn all(&mut self, answers: &mut Answers, here: &Here) -> Result<Option<()>, String> {
         let settings = &mut answers.settings;
-        let agent = chosen(settings);
+        let Some(agent) = self.agent(settings, here)? else {
+            return Ok(None);
+        };
         let name = agent.name();
-        let way_in = way_in(&agent);
+        let way_in = (here.way_in)(&agent);
         let taken = match agent {
             Agent::Claude => self.key(&agent, way_in)?,
             Agent::Other(_) => self.others_key(settings, way_in)?,
@@ -397,6 +406,13 @@ impl Asking<'_> {
         };
         settings.teams = teams;
 
+        if matches!(agent, Agent::Other(_)) {
+            self.say_question(
+                "Agents record their work with `rally` commands. Whether yours asks you before each one is\n\
+                 up to its own settings, so there's nothing to choose here.\n",
+            )?;
+            return Ok(Some(()));
+        }
         let shown = if settings.allow_rally_commands {
             "yes"
         } else {
@@ -421,6 +437,108 @@ impl Asking<'_> {
         };
         settings.allow_rally_commands = allow;
         Ok(Some(()))
+    }
+
+    /// Which agent, and for another one its command. Kept in `settings` once it can be started.
+    fn agent(&mut self, settings: &mut Settings, here: &Here) -> Result<Option<Agent>, String> {
+        self.say_question(
+            "Which agent do you use?\n\
+             \x20 1  Claude Code\n\
+             \x20 2  Codex (not ready yet)\n\
+             \x20 3  Another one, started by a command you give",
+        )?;
+        let shown = match settings.agent {
+            AgentChoice::Claude | AgentChoice::Codex => "1",
+            AgentChoice::Other => "3",
+        };
+        let choice = loop {
+            say(self.out, &format!("Enter = {shown} > "))?;
+            let Some(typed) = self.line()? else {
+                return Ok(None);
+            };
+            match if typed.is_empty() { shown } else { &typed } {
+                "1" => break AgentChoice::Claude,
+                "2" => say(
+                    self.out,
+                    "Rally doesn't work with Codex yet. Please choose 1 or 3.\n",
+                )?,
+                "3" => break AgentChoice::Other,
+                _ => say(self.out, "Please type 1 or 3.\n")?,
+            }
+        };
+        say(self.out, "\n")?;
+        if choice == AgentChoice::Claude {
+            let agent = Agent::Claude;
+            if !(here.runs)(&agent) {
+                return Err(format!(
+                    "`{}` doesn't run here. Install {} from {}, then type `rally` to carry on.",
+                    agent.program(),
+                    agent.name(),
+                    agent.install_from().unwrap_or_default()
+                ));
+            }
+            settings.agent = choice;
+            return Ok(Some(agent));
+        }
+
+        say(
+            self.out,
+            "What command starts it? Put {start} where it takes its first message, and Rally fills it in.\n\
+             For example: my-agent --prompt {start}\n",
+        )?;
+        let now = agent::as_typed(&settings.agent_command);
+        let command = loop {
+            say(
+                self.out,
+                &if now.is_empty() {
+                    "> ".to_owned()
+                } else {
+                    format!("Enter = {now} > ")
+                },
+            )?;
+            let Some(typed) = self.line()? else {
+                return Ok(None);
+            };
+            match agent::words(if typed.is_empty() { &now } else { &typed }) {
+                Err(why) => say(self.out, &format!("That can't be used: {why}.\n"))?,
+                Ok(words) if words.first().is_none_or(String::is_empty) => {
+                    say(self.out, "Please type the command you'd start it with.\n")?;
+                }
+                Ok(words) if (here.runs)(&Agent::Other(words.clone())) => break words,
+                Ok(words) => say(
+                    self.out,
+                    &format!(
+                        "`{}` doesn't run here. Check the spelling, or install it first.\n",
+                        words[0]
+                    ),
+                )?,
+            }
+        };
+        say(
+            self.out,
+            "\nWith this agent, Rally can:\n\
+             \x20 - open a session for the Watchman, the Lamplighter and each team\n\
+             \x20 - record their work and show it on the dashboard\n\
+             Rally can't:\n\
+             \x20 - wake it. When the dashboard shows something new, tell the Watchman yourself\n\
+             \x20 - continue an earlier conversation. After a stop, each session starts afresh and reads\n\
+             \x20   where things stand\n\
+             \x20 - tell whether it's signed in\n\n",
+        )?;
+        if !command
+            .iter()
+            .skip(1)
+            .any(|word| word.contains(agent::START))
+        {
+            say(
+                self.out,
+                "Your command has no {start}, so Rally can't give it its first message, and each session\n\
+                 will wait for you. `rally status` shows the line to paste into each one.\n\n",
+            )?;
+        }
+        settings.agent = choice;
+        settings.agent_command = command.clone();
+        Ok(Some(Agent::Other(command)))
     }
 
     /// One hidden prompt, with no question in the open before it: a key would be pasted there.
@@ -538,6 +656,14 @@ impl Asking<'_> {
             say(self.out, "\n")?;
             return Ok(Some(key));
         }
+    }
+
+    /// What they typed, trimmed. `None`: they stopped.
+    fn line(&mut self) -> Result<Option<String>, String> {
+        let mut line = String::new();
+        let got = self.input.read_line(&mut line).map_err(cant_read)?;
+        let typed = line.trim();
+        Ok((got != 0 && !matches!(typed, "q" | "quit")).then(|| typed.to_owned()))
     }
 
     fn say_question(&mut self, question: &str) -> Result<(), String> {
@@ -660,7 +786,10 @@ mod tests {
         let mut out = Vec::new();
         let got = ask(
             current.unwrap_or_default(),
-            &|_| way_in,
+            &Here {
+                runs: &|agent| agent.program() != "missing",
+                way_in: &|_| way_in,
+            },
             &mut typed.as_bytes(),
             &mut out,
             &|| Ok(Hidden(None)),
@@ -677,18 +806,18 @@ mod tests {
 
     #[test]
     fn enter_each_time_is_the_defaults_and_grants_nothing() {
-        let (got, out) = asked_with(None, SIGNED_IN, "\n\n\n\n");
+        let (got, out) = asked_with(None, SIGNED_IN, "\n\n\n\n\n");
         assert!(got.finished && got.key.is_none());
         assert_eq!(got.settings, Settings::default());
         assert!(!got.settings.allow_rally_commands);
         assert_eq!(out.matches("Enter = ").count(), QUESTIONS, "{out}");
-        assert!(out.contains("4 of 4. ") && out.contains("4 short questions"));
+        assert!(out.contains("5 of 5. ") && out.contains("5 short questions"));
         assert!(out.contains("all of them use your Claude plan"), "{out}");
     }
 
     #[test]
     fn answers_are_kept_and_an_unusable_one_is_asked_again() {
-        let (got, out) = asked(None, "\nattic\nBackground\n0\n13\nsix\n 6 \nmaybe\nY\n");
+        let (got, out) = asked(None, "\n\nattic\nBackground\n0\n13\nsix\n 6 \nmaybe\nY\n");
         assert_eq!(
             (got.lamplighter, got.teams, got.allow_rally_commands),
             (Lamplighter::Background, 6, true)
@@ -707,23 +836,34 @@ mod tests {
             ..Settings::default()
         };
         current.other.insert("later".to_owned(), 1.into());
-        let (got, out) = asked(Some(current.clone()), "\n\n\n\n");
+        let (got, out) = asked(Some(current.clone()), "\n\n\n\n\n");
         assert_eq!(got, current);
         for shown in ["background", "2", "yes"] {
             assert!(out.contains(&format!("Enter = {shown} >")), "{out}");
         }
         // And the permission can be taken back.
-        let (got, _) = asked(Some(current), "\n\n\nno\n");
+        let (got, _) = asked(Some(current), "\n\n\n\nno\n");
         assert!(!got.allow_rally_commands);
     }
 
     #[test]
     fn stopping_at_any_question_keeps_the_answers_before_it() {
-        for typed in ["q\n", "", "\u{3}", "\nq\n", "\n", "\n\nquit\n", "\n\n\n"] {
+        for typed in [
+            "q\n",
+            "",
+            "\n",
+            "\n\u{3}",
+            "\nq\n",
+            "\n\nq\n",
+            "\n\n\nquit\n",
+            "\n\n\n\n",
+            "3\n",
+            "3\nq\n",
+        ] {
             let (got, _) = asked_with(None, SIGNED_IN, typed);
             assert!(!got.finished, "{typed:?}");
         }
-        let (got, _) = asked_with(None, SIGNED_IN, "\nbackground\n3\n");
+        let (got, _) = asked_with(None, SIGNED_IN, "\n\nbackground\n3\n");
         let settings = got.settings;
         assert_eq!(
             (settings.lamplighter, settings.teams),
@@ -739,7 +879,7 @@ mod tests {
 
     #[test]
     fn a_key_is_taken_or_skipped_and_never_said_back() {
-        let (got, out) = asked_with(None, SIGNED_IN, &format!("a key\n {MADE_UP} \n\n\n\n"));
+        let (got, out) = asked_with(None, SIGNED_IN, &format!("\na key\n {MADE_UP} \n\n\n\n"));
         assert!(got.finished);
         assert_eq!(got.key.unwrap().reveal(), MADE_UP);
         assert!(!out.contains(MADE_UP) && !out.contains("a key\n"), "{out}");
@@ -766,7 +906,7 @@ mod tests {
             (kept, "already has an API key for", "keep it"),
             (in_shell, "in ANTHROPIC_API_KEY", "no key"),
         ] {
-            let (_, out) = asked_with(None, way_in, "\n");
+            let (_, out) = asked_with(None, way_in, "\n\n");
             assert!(out.contains(says), "{out}");
             assert!(out.contains(&format!("Enter = {enter} >")), "{out}");
             assert!(way_in == shut || !way_in.shut(), "{way_in:?}");
@@ -776,24 +916,71 @@ mod tests {
     #[test]
     fn another_agent_says_which_variable_its_key_goes_in() {
         let other = Settings {
-            agent: crate::settings::AgentChoice::Other,
+            agent: AgentChoice::Other,
             agent_command: vec!["my-agent".to_owned()],
             ..Settings::default()
         };
         let asked = |current: &Settings, typed: &str| {
             asked_with(Some(current.clone()), WayIn::default(), typed)
         };
-        let (got, out) = asked(&other, &format!("{MADE_UP}\nMY_KEY\n{MADE_UP}\n\n\n\n"));
+        let (got, out) = asked(&other, &format!("\n\n{MADE_UP}\nMY_KEY\n{MADE_UP}\n\n\n"));
         assert!(got.finished && out.contains("it has shown on this screen"));
         assert!(!out.contains(MADE_UP), "{out}");
         assert_eq!(got.key.unwrap().reveal(), MADE_UP);
         let chose = got.settings;
         assert_eq!(chose.agent_key_variable.as_deref(), Some("MY_KEY"));
         // Asked again, Enter keeps it and `no` ends it.
-        let (got, _) = asked(&chose, "\n\n\n\n\n");
+        let (got, _) = asked(&chose, "\n\n\n\n\n\n");
         assert!(got.finished && got.settings == chose);
-        let (got, _) = asked(&chose, "no\n\n\n\n");
+        let (got, _) = asked(&chose, "\n\nno\n\n\n");
         assert!(got.finished && got.settings == other);
+    }
+
+    #[test]
+    fn the_agent_is_claude_code_or_a_command_that_runs() {
+        let typed = "2\n4\n3\n\nmissing -x\nmy-agent 'a b\nMy-Agent -m \"a b\"\n\n\n\n";
+        let (got, out) = asked_with(None, WayIn::default(), typed);
+        assert!(got.finished && got.key.is_none(), "{out}");
+        assert_eq!(got.settings.agent, AgentChoice::Other);
+        assert_eq!(got.settings.agent_command, ["My-Agent", "-m", "a b"]);
+        for says in [
+            "Rally doesn't work with Codex yet. Please choose 1 or 3.",
+            "Please type 1 or 3.",
+            "Please type the command",
+            "`missing` doesn't run here. Check the spelling",
+            "a quote in it is never closed",
+            "Rally can't:",
+            "`rally status` shows the line to paste",
+            "nothing to choose here",
+        ] {
+            assert_eq!(out.matches(says).count(), 1, "{says}: {out}");
+        }
+        // Asked again, Enter keeps it, and 1 goes back to Claude Code with the command remembered.
+        let (again, out) = asked_with(Some(got.settings.clone()), WayIn::default(), "\n\n\n\n\n");
+        assert!(again.finished && again.settings == got.settings, "{out}");
+        assert!(out.contains("Enter = My-Agent -m \"a b\" > "), "{out}");
+        let (back, _) = asked_with(Some(got.settings), SIGNED_IN, "1\n\n\n\n\n");
+        assert_eq!(back.settings.agent(), Ok(Agent::Claude));
+
+        let with_start = "3\nmy-agent {start}\n\n\n\n";
+        let (_, out) = asked_with(None, WayIn::default(), with_start);
+        assert!(!out.contains("has no {start}"), "{out}");
+    }
+
+    #[test]
+    fn a_missing_claude_code_ends_setup_with_where_to_get_it() {
+        let got = ask(
+            Settings::default(),
+            &Here {
+                runs: &|_| false,
+                way_in: &|_| SIGNED_IN,
+            },
+            &mut "\n".as_bytes(),
+            &mut Vec::new(),
+            &|| Ok(Hidden(None)),
+        );
+        let why = got.err().unwrap();
+        assert!(why.contains("Install Claude Code from https://"), "{why}");
     }
 
     /// Runs `check` where each tool is there or not, and the sign-in check prints `auth`.
@@ -819,11 +1006,10 @@ mod tests {
 
     #[test]
     fn a_missing_tool_says_what_to_do_and_a_sign_in_is_read() {
-        let check = |run: RunTool| check_tools(&Agent::Claude, run);
-        assert_eq!(tools((true, true), None, check), Ok(()));
-        let why = tools((false, true), None, check).unwrap_err();
-        assert!(why.contains("Install Claude Code from"), "{why}");
-        let why = tools((true, false), None, check).unwrap_err();
+        let claude = |run: RunTool| runs(&Agent::Claude, run);
+        assert!(tools((true, true), None, claude) && !tools((false, true), None, claude));
+        assert_eq!(tools((true, true), None, check_git), Ok(()));
+        let why = tools((true, false), None, check_git).unwrap_err();
         assert!(why.contains("needs git"), "{why}");
         for (printed, is) in [
             (Some(r#"{"loggedIn": true}"#), Some(true)),

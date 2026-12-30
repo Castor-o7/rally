@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 /// Writes down who it is, where it runs, and its arguments, then waits as a session would.
 const CLAUDE: &str = r#"#!/bin/sh
-echo "$RALLY_AGENT|$PWD|$*|${CLAUDE_CODE_SESSION_ID:-}${RALLY_DB:-}" >> "$STAND_IN_LOG"
+echo "$RALLY_AGENT|$PWD|$*|${CLAUDE_CODE_SESSION_ID:-}${RALLY_DB:-}|${MY_AGENT_KEY:-}" >> "$STAND_IN_LOG"
 last=
 for word in "$@"; do
   [ "$last" = --session-id ] && [ ! -e "$CLAUDE_CONFIG_DIR/untrusted" ] && : > "$CLAUDE_CONFIG_DIR/projects/p/$word.jsonl"
@@ -377,7 +377,15 @@ fn another_agent_runs_every_role_from_its_own_command() {
     std::fs::rename(trial.path("bin/claude"), &program).unwrap();
     std::fs::write(
         trial.path("h/settings.json"),
-        r#"{"teams": 1, "terminal": "none", "agent": "other", "agent_command": ["my-agent", "--say", "{start}"]}"#,
+        r#"{"teams": 1, "terminal": "none", "agent": "other", "agent_command": ["my-agent", "--say", "{start}"], "agent_key_variable": "MY_AGENT_KEY"}"#,
+    )
+    .unwrap();
+    let key = "sk-made-up-0123456789";
+    std::fs::create_dir_all(trial.path("h/keys")).unwrap();
+    std::fs::write(trial.path("h/keys/other"), key).unwrap();
+    std::fs::set_permissions(
+        trial.path("h/keys/other"),
+        std::fs::Permissions::from_mode(0o600),
     )
     .unwrap();
     trial.type_rally("one", "app");
@@ -393,7 +401,22 @@ fn another_agent_runs_every_role_from_its_own_command() {
         assert!(role.ends_with(&format!("/{}.md", start[0])), "{start:?}");
         let role = std::fs::read_to_string(role).unwrap();
         assert!(role.contains("## No messages here"), "{role}");
-        assert_eq!(start[3], "", "{start:?}");
+        assert_eq!((start[3].as_str(), start[4].as_str()), ("", key));
+    }
+    // It has its key, and tmux, whose command lines others can read, doesn't.
+    for what in [
+        &["list-panes", "-a", "-F", "#{pane_start_command}"][..],
+        &["show-environment", "-t", "=team-1"],
+        &["show-environment", "-g"],
+    ] {
+        let out = Command::new("tmux")
+            .arg("-S")
+            .arg(trial.path("h/sessions/tmux.sock"))
+            .args(what)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", said(&out));
+        assert!(!said(&out).contains(key), "{what:?}");
     }
     // No address to write to, and a stop and start begins afresh with the same words.
     let status = said(&trial.rally(&["status", "--json"]));

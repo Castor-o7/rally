@@ -305,6 +305,19 @@ pub fn words(typed: &str) -> Result<Vec<String>, String> {
     Ok(words)
 }
 
+/// The words as they could be typed, for [`words`] to read back.
+pub fn as_typed(words: &[String]) -> String {
+    let plain = |c: char| !c.is_whitespace() && !matches!(c, '"' | '\'' | '\\');
+    let typed = words.iter().map(|word| {
+        if !word.is_empty() && word.chars().all(plain) {
+            word.clone()
+        } else {
+            format!("\"{}\"", word.replace('\\', r"\\").replace('"', "\\\""))
+        }
+    });
+    typed.collect::<Vec<_>>().join(" ")
+}
+
 fn first_message(role: &Path) -> String {
     format!("Read {} and do what it says.", role.display())
 }
@@ -448,7 +461,9 @@ mod tests {
             ),
             ("  ", &[]),
         ] {
-            assert_eq!(words(typed).unwrap(), wanted, "{typed}");
+            let got = words(typed).unwrap();
+            assert_eq!(got, wanted, "{typed}");
+            assert_eq!(words(&as_typed(&got)).unwrap(), wanted, "{typed}");
         }
         for bad in ["a 'b", "a \"b", "a \\"] {
             assert!(words(bad).is_err(), "{bad}");

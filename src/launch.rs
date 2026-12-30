@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
-use crate::agent::{self, Start};
+use crate::agent::{self, Agent, Start};
 use crate::home::{HOME_ENV, Home};
 use crate::settings::{Lamplighter, MAX_TEAMS, Settings};
 use crate::terminal::{self, Desktop};
@@ -481,6 +481,12 @@ fn ensure(home: &Home, tmux: &Tmux, project: &Path, who: &str) -> Result<bool, S
         if env.iter().all(|(set, _)| set != name) {
             run.args(["-u", name]);
         }
+    }
+    if let (Agent::Other(_), Some(variable)) = (&agent, &settings.agent_key_variable) {
+        // This reads the key and becomes the agent: on tmux's own command line others could see it.
+        let rally = std::env::current_exe().map_err(|why| why.to_string())?;
+        run.arg(rally)
+            .args(["with-key", agent.key_name(), variable, "--"]);
     }
     run.arg(program).args(agent.arguments(&Start {
         who,
