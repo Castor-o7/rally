@@ -190,6 +190,29 @@ fn one_start_does_it_all_and_the_data_stays() {
     assert_eq!(again.viewer, parts.viewer, "a listener keeps its port");
     let (_, said) = rally(&set.0, "team-1", &["show", "DEMO-1", "--field", "state"]);
     assert_eq!(said.trim(), "claimed");
+
+    // Asked for its status over and over, the service refuses to check its records each time. It answered, so
+    // it's well, and `rally status` says what it couldn't look at.
+    let mut refused = 0;
+    for _ in 0..15 {
+        let mut status = Command::new(env!("CARGO_BIN_EXE_rally"));
+        let out = status
+            .args(["status", "--json"])
+            .env("RALLY_HOME", &root)
+            .env_remove("RALLY_AGENT")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout).into_owned();
+        let status: serde_json::Value = serde_json::from_str(&said).unwrap();
+        let service = &status["parts"][2];
+        assert_eq!(
+            (&service["name"], &service["ok"]),
+            (&"service".into(), &true.into()),
+            "{said}"
+        );
+        refused += usize::from(service["detail"].as_str().unwrap().contains("too often"));
+    }
+    assert!(refused > 0, "it never reached the limit");
 }
 
 #[test]
