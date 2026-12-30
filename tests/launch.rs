@@ -405,6 +405,36 @@ fn another_agent_runs_every_role_from_its_own_command() {
     trial.wait_for(&["lamplighter 0", "watchman 1"]);
     let starts = trial.starts(5);
     assert_eq!(starts[0][2], starts[3][2]);
+    assert!(!said(&trial.rally(&["status"])).contains("paste"));
+
+    // Another choice reaches only the sessions started after it. With no place in the command for
+    // the first message, the person is told what to paste.
+    std::fs::write(
+        trial.path("h/settings.json"),
+        r#"{"teams": 1, "terminal": "none", "agent": "other", "agent_command": ["my-agent"]}"#,
+    )
+    .unwrap();
+    assert!(trial.rally(&["begin", "--teams-only"]).status.success());
+    trial.wait_for(&["lamplighter 0", "team-1 0", "watchman 1"]);
+    let status = said(&trial.rally(&["status"]));
+    let lines: Vec<&str> = status
+        .lines()
+        .filter(|l| l.contains("paste this"))
+        .collect();
+    assert!(
+        lines.len() == 1 && lines[0].ends_with("/team-1.md and do what it says."),
+        "{status}"
+    );
+    std::fs::write(
+        trial.path("h/settings.json"),
+        r#"{"teams": 1, "terminal": "none"}"#,
+    )
+    .unwrap();
+    let status = said(&trial.rally(&["status", "--json"]));
+    let status: serde_json::Value = serde_json::from_str(&status).unwrap();
+    for agent in status["agents"].as_array().unwrap() {
+        assert!(agent["address"].is_null(), "{status}");
+    }
 }
 
 /// Claude Code would ask about a folder that isn't a worktree of the project, and leave it out.

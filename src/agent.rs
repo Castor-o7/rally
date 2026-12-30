@@ -102,6 +102,16 @@ impl Agent {
         }
     }
 
+    /// The first message for the person to give it by hand, when its command has no place for one.
+    pub fn to_paste(&self, role: &Path) -> Option<String> {
+        match self {
+            Self::Other(command) if !command.iter().any(|word| word.contains(START)) => {
+                Some(first_message(role))
+            }
+            _ => None,
+        }
+    }
+
     /// Whether it asks, once for each project, if it may work there. The first session is then
     /// let ask before another is started out of sight.
     pub fn asks_to_trust(&self) -> bool {
@@ -161,7 +171,7 @@ impl Agent {
             }
             // The role is a file, so the first message names it: no other way suits every agent.
             Self::Other(command) => {
-                let line = format!("Read {} and do what it says.", start.role.display());
+                let line = first_message(start.role);
                 command
                     .iter()
                     .skip(1)
@@ -231,6 +241,10 @@ impl Agent {
             Self::Other(_) => Ok(Files::default()),
         }
     }
+}
+
+fn first_message(role: &Path) -> String {
+    format!("Read {} and do what it says.", role.display())
 }
 
 /// Whether a variable ties a program to the agent session it was started from, whichever agent that
