@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
-use crate::agent::{self, Start};
+use crate::agent::{self, Agent, Start};
 use crate::home::{HOME_ENV, Home};
 use crate::settings::{Lamplighter, MAX_TEAMS, Settings};
 use crate::terminal::{self, Desktop};
@@ -287,6 +287,7 @@ pub fn status(home: &Home) -> Result<Value, String> {
         .map(|s| {
             json!({"name": s.name, "ok": !s.dead, "on_a_screen": s.shown,
                    "last_active_ms": s.active,
+                   "to_paste": started_as(home, &s.name).to_paste,
                    "address": address(home, &s.name)})
         })
         .collect();
@@ -330,6 +331,12 @@ pub fn status_words(status: &Value) -> String {
             _ => how.to_owned(),
         };
         out += &format!("  {:<14}{how}\n", text(&agent["name"]));
+        if let Some(line) = agent["to_paste"].as_str() {
+            out += &format!(
+                "  {:<14}if it hasn't begun, paste this into it: {line}\n",
+                ""
+            );
+        }
     }
     let parts = rows("parts");
     // With Rally stopped, a list of parts that aren't running says nothing more.
@@ -444,6 +451,14 @@ fn ensure(home: &Home, tmux: &Tmux, project: &Path, who: &str) -> Result<bool, S
         text += NO_MESSAGES;
     }
     write(&role, &text)?;
+    let started = Started {
+        hears: agent.hears(),
+        to_paste: agent.to_paste(&role),
+    };
+    write(
+        &ours.join(format!("{who}.json")),
+        &serde_json::to_string(&started).map_err(|why| why.to_string())?,
+    )?;
 
     let mut run = tmux.command();
     run.args([
@@ -473,6 +488,12 @@ fn ensure(home: &Home, tmux: &Tmux, project: &Path, who: &str) -> Result<bool, S
         if env.iter().all(|(set, _)| set != name) {
             run.args(["-u", name]);
         }
+    }
+    if let (Agent::Other(_), Some(variable)) = (&agent, &settings.agent_key_variable) {
+        // This reads the key and becomes the agent: on tmux's own command line others could see it.
+        let rally = std::env::current_exe().map_err(|why| why.to_string())?;
+        run.arg(rally)
+            .args(["with-key", agent.key_name(), variable, "--"]);
     }
     run.arg(program).args(agent.arguments(&Start {
         who,
@@ -570,8 +591,7 @@ fn role_text(
 /// Where Marshal delivers to `who`: the id its session was started with. `None`: it
 /// has never been started in the project now being worked on, or its agent can't be sent messages.
 pub fn address(home: &Home, who: &str) -> Option<String> {
-    let settings = Settings::load(home).ok()?.unwrap_or_default();
-    if !settings.agent().is_ok_and(|agent| agent.hears()) {
+    if !started_as(home, who).hears {
         return None;
     }
     let project = running(home).ok()??;
@@ -594,6 +614,30 @@ pub fn address_of_then(home: &Home, who: &str, at_ms: i64) -> Option<String> {
         return None;
     }
     address(home, who)
+}
+
+/// How a session was started, in `<agent>.json` beside its role. The settings may have changed since.
+#[derive(Serialize, Deserialize)]
+struct Started {
+    /// Whether it can be sent messages.
+    hears: bool,
+    /// The first message, when the person has to give it by hand.
+    to_paste: Option<String>,
+}
+
+fn started_as(home: &Home, who: &str) -> Started {
+    let read = || {
+        let file = home
+            .sessions()
+            .ok()?
+            .join(slug(&running(home).ok()??))
+            .join(format!("{who}.json"));
+        serde_json::from_str(&std::fs::read_to_string(file).ok()?).ok()
+    };
+    read().unwrap_or(Started {
+        hears: true,
+        to_paste: None,
+    })
 }
 
 // ---- The project ----
