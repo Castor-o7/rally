@@ -253,11 +253,26 @@ fn rally_starts_reattaches_begins_and_stops() {
 
     // The Watchman opens the teams, each in a worktree of its own; twice opens nothing more.
     for _ in 0..2 {
-        let begun = trial.rally(&["begin", "--teams-only"]);
+        // As the Watchman, whose session has every variable that the teams' must have of their own.
+        let mut begin = trial.command(env!("CARGO_BIN_EXE_rally"), "app");
+        let begun = begin
+            .args(["begin", "--teams-only"])
+            .env("RALLY_AGENT", "watchman")
+            .env("RALLY_NAME", "watchman")
+            .env("RALLY_TEAM", "watchman")
+            .env(
+                "RALLY_CONFIG",
+                trial.path("h/parts/pairing/agent-watchman.json"),
+            )
+            .output()
+            .unwrap();
         assert!(begun.status.success(), "{}", said(&begun));
     }
     trial.wait_for(&["lamplighter 0", "team-1 0", "team-2 0", "watchman 1"]);
     let starts = trial.starts(4);
+    let mut teams = [&starts[2][0], &starts[3][0]];
+    teams.sort();
+    assert_eq!(teams, ["team-1", "team-2"], "{starts:?}");
     let copies = trial.path("h/worktrees");
     assert!(
         starts[2..].iter().all(|start| is_in(&start[1], &copies)),
