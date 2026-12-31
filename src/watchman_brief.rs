@@ -12,7 +12,7 @@
 use serde_json::{Value, json};
 
 use crate::designation::{self, OperatorKey, Watch};
-use crate::ledger::{Change, Ledger, StandingKind, State};
+use crate::ledger::{Change, Ledger, State};
 use crate::views::UNTRUSTED_TEXT;
 
 /// The most rows in each list.
@@ -439,11 +439,7 @@ pub fn brief(ledger: &Ledger, hashes: &[String], key: Option<&OperatorKey>, now_
         .values()
         .filter(|s| s.ended.is_none())
         .map(|s| {
-            let what = match s.standing {
-                StandingKind::Hold => "hold",
-                StandingKind::Condition => "condition",
-                StandingKind::Grant => "grant",
-            };
+            let what = crate::role::kind_word(s);
             (
                 s.seq,
                 json!({"seq": s.seq, "what": what, "note": cut(&s.note),

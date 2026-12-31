@@ -310,10 +310,26 @@ role and what the ledger holds. Rally keeps one conversation for each role, so c
 starts a new one each time. Setup doesn't ask about roles, and `rally setup --yes` keeps `agents`. Setup asks for a key
 only for the agent in `agent`. `rally key` asks whose key it is when the roles use more than one agent that takes a key.
 
+**What each role keeps on record.** An agent can't read another agent's conversation, so what matters is written down as the
+work goes. `rally role watchman`, `rally role lamplighter` and `rally role team-1` show it to the user and to the agent alike:
+the user's standing instructions in their own words, with dates; what the role is doing, with when that was written; and what
+came in since. The role files tell each agent to keep it up, and whether it does is up to the agent. These are ordinary
+records:
+
+- An instruction is a `rally grant` with the scope `instruction`, ended with `rally end-standing`. It is an agent's note of what
+  the user said. It approves nothing, and no list calls it a grant.
+- What a role is doing is the note of its `rally team-state`.
+- An instruction belongs to the role, so it also shows when Rally is started in another project. It then names the project it
+  was given in, by its folder's name: "29 December, in shop". This may change.
+
+0.1.1 and 0.2.0 can read and write the same ledger. They list an instruction as a grant with the scope
+`instruction in <project>`, and show the Watchman and the Lamplighter among the teams with that note.
+
 **Where one agent is still assumed.** These are in the code today:
 
-- `agent` in `settings.json` is `claude` when it's absent, and `rally setup --yes` writes that without asking when no
-  agent was chosen. In setup's first question, Enter alone takes Claude Code when nothing was chosen before.
+- `agent` in `settings.json` means `claude` when it's absent, since 0.1.0 could leave it out. For someone new nothing is
+  assumed: setup's first question takes no Enter until an agent was chosen, and `rally setup --yes` refuses without
+  `--agent <name>`.
 - `rally init` writes to the `AGENTS.md` and `CLAUDE.md` it finds, and makes a `CLAUDE.md` when there is neither.
 - `rally session-start --hook` reads only the hook input and folders of Claude Code.
 
@@ -357,7 +373,7 @@ content security policy allows no inline script. See [docs/web.md](docs/web.md).
 
 ## Configuration
 
-`rally setup` asks the questions again (`rally setup --yes` takes the defaults and keeps the agents), and `rally key` adds,
+`rally setup` asks the questions again (`rally setup --yes` takes the defaults and keeps the agents; the first time it needs `--agent <name>`), and `rally key` adds,
 replaces or removes an API key. Sessions read the answers when they start, so `rally stop` and then `rally` puts either
 change in every session.
 
@@ -395,7 +411,7 @@ Ledger commands print JSON. `rally <command> --help` gives the arguments.
 | Plan | `new-story`, `ready`, `assign`, `withdraw`, `leg`, `roadmap`, `levi` |
 | Run a rally | `open-rally`, `close-rally`, `rallies`, `rally-session`, `rally-project`, `rally-leg`, `event`, `batch`, `broadcast` |
 | Say what is blocked | `block`, `unblock`, `blockers`, `inbox`, `team-state`, `hold`, `condition`, `grant`, `end-standing` |
-| Query | `show`, `brief`, `teams`, `track-record`, `record`, `records`, `past`, `verifications`, `handover`, `stalls`, `roster` |
+| Query | `show`, `brief`, `role`, `teams`, `track-record`, `record`, `records`, `past`, `verifications`, `handover`, `stalls`, `roster` |
 | Correct | `correct`, `annotate` |
 | Check Git and CI | `gate`, `rebased`, `wait-green` |
 | Look after the ledger | `check`, `backup`, `restore`, `replay-check`, `adopt-head` |

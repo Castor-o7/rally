@@ -186,6 +186,44 @@ fn one_start_does_it_all_and_the_data_stays() {
     let (_, said) = rally(&set.0, "team-1", &["show", "DEMO-1", "--field", "state"]);
     assert_eq!(said.trim(), "claimed");
 
+    // RAL-353: what the person said and what's in hand, for the person and for whichever agent has the role next.
+    for args in [
+        &[
+            "grant",
+            "--team",
+            "watchman",
+            "--scope",
+            "instruction",
+            "--direct",
+            "--note",
+            "ask me before a release",
+        ][..],
+        &[
+            "team-state",
+            "watchman",
+            "working",
+            "--note",
+            "checking DEMO-1",
+        ],
+    ] {
+        let (ok, said) = rally(&set.0, "watchman", args);
+        assert!(ok, "{said}");
+    }
+    let (ok, said) = rally(&set.0, "team-1", &["role", "watchman"]);
+    let lines: Vec<&str> = said.trim().lines().collect();
+    // No agent was chosen in this home, so none is named.
+    assert!(ok && lines[0] == "The Watchman", "{said}");
+    assert!(
+        lines[3].starts_with("- ") && lines[3].ends_with(": \"ask me before a release\""),
+        "{said}"
+    );
+    assert!(
+        lines[4].starts_with("Now, as of ") && lines[4].ends_with(": checking DEMO-1"),
+        "{said}"
+    );
+    let (ok, said) = rally(&set.0, "team-1", &["role", "teams"]);
+    assert!(!ok && said.contains("name one, such as team-1"), "{said}");
+
     // Asked for its status over and over, the service refuses to check its records each time. It answered, so
     // it's well, and `rally status` says what it couldn't look at.
     let mut refused = 0;
@@ -1070,12 +1108,20 @@ fn stopping_setup_says_so_and_keeps_the_answers_and_a_key_can_be_changed() {
     let scratch = Scratch::new();
     let root = scratch.root("one");
     let home = Home::at(&root);
+    // Before an agent is chosen there's nothing to keep, and the next time none is taken for theirs (RAL-369).
+    let turns = ["number > ", "\\n", "number > ", "q\\n"];
+    let shown = typed(&scratch, &root, &turns, &[]);
+    assert!(
+        shown.contains("Rally hasn't started. Type `rally`"),
+        "{shown}"
+    );
+    assert!(!root.join("setup-unfinished").exists());
     // Ctrl+D, q, and Ctrl+C where typing is hidden.
     for (turns, args) in [
         (
             &[
-                "1 > ",
-                "\\n",
+                "number > ",
+                "1\\n",
                 "no key > ",
                 "\\n",
                 "window > ",
@@ -1161,8 +1207,8 @@ fn an_agents_key_is_found_in_its_own_file_only() {
     let set = Stop(scratch.set("one"));
     let key = format!("{MADE_UP}\\n");
     let turns = [
-        "1 > ",
-        "\\n",
+        "number > ",
+        "1\\n",
         "no key > ",
         &key,
         "window > ",
