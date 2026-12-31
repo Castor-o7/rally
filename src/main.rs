@@ -4139,11 +4139,11 @@ fn wake_pass(
     // (RAL-86).
     rally::retry::keep_or_exit(
         state_file,
-        std::fs::write(state_file, serde_json::to_string_pretty(&state)?),
+        rally::access::write_keeping(state_file, serde_json::to_string_pretty(&state)?.as_bytes()),
     )?;
-    std::fs::write(
-        state_file.with_file_name("wake-status.json"),
-        serde_json::to_string_pretty(&report)?,
+    rally::access::write_keeping(
+        &state_file.with_file_name("wake-status.json"),
+        serde_json::to_string_pretty(&report)?.as_bytes(),
     )?;
     Ok(serde_json::to_string_pretty(&report)?)
 }

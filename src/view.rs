@@ -157,7 +157,8 @@ pub fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
             .map_err(|e| format!("can't make {}: {e}", parent.display()))?;
     }
     let text = serde_json::to_vec_pretty(value).map_err(|e| e.to_string())?;
-    std::fs::write(path, text).map_err(|e| format!("can't write {}: {e}", path.display()))
+    crate::access::write_keeping(path, &text)
+        .map_err(|e| format!("can't write {}: {e}", path.display()))
 }
 
 /// Whether something answers at `bind`.

@@ -303,7 +303,8 @@ pub fn run_for(
     let mut done = Vec::new();
     for (path, text, outcome) in plans {
         if outcome != Outcome::Unchanged {
-            std::fs::write(&path, text)
+            // The person's own file: whole or not at all, with the permissions it has.
+            crate::access::write_keeping(&path, text.as_bytes())
                 .map_err(|e| format!("{} can't be written: {e}", path.display()))?;
         }
         done.push((path, outcome));
@@ -466,6 +467,69 @@ mod tests {
         .unwrap();
         assert_eq!(done.len(), 2);
         assert!(root.join("AGENTS.md").exists() && root.join("docs/X.md").exists());
+    }
+
+    /// RAL-321: a person's own file is replaced whole, and is otherwise as they left it.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_keeps_its_permissions_and_a_link_to_it() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = repo();
+        let (claude, agents) = (dir.path().join("CLAUDE.md"), dir.path().join("AGENTS.md"));
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().mode() & 0o777;
+        let set = |mode| {
+            std::fs::set_permissions(&agents, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        std::fs::write(&agents, "Agents.\n").unwrap();
+        std::os::unix::fs::symlink("AGENTS.md", &claude).unwrap();
+        for wanted in [0o664, 0o640, 0o755] {
+            std::fs::write(&agents, "Agents.\n").unwrap();
+            set(wanted);
+            let before = std::fs::metadata(&agents).unwrap().ino();
+            run(dir.path(), &[PathBuf::from("CLAUDE.md")]).unwrap();
+            let text = read(&agents);
+            assert!(
+                text.starts_with("Agents.\n") && text.contains(END),
+                "{text}"
+            );
+            assert_eq!(mode(&agents), wanted);
+            assert!(claude.symlink_metadata().unwrap().is_symlink());
+            let after = std::fs::metadata(&agents).unwrap().ino();
+            assert_ne!(before, after, "it was written over, not replaced");
+        }
+
+        // One with a second name stays one file.
+        std::fs::write(&agents, "Agents.\n").unwrap();
+        std::fs::hard_link(&agents, dir.path().join("other.md")).unwrap();
+        run(dir.path(), &[PathBuf::from("AGENTS.md")]).unwrap();
+        assert_eq!(read(&dir.path().join("other.md")), read(&agents));
+
+        // One the person made read-only stays as it is. (Root may write it anyway.)
+        std::fs::write(&agents, "Agents.\n").unwrap();
+        set(0o444);
+        if std::fs::OpenOptions::new()
+            .write(true)
+            .open(&agents)
+            .is_err()
+        {
+            let error = run(dir.path(), &[PathBuf::from("AGENTS.md")]).unwrap_err();
+            assert!(error.contains("can't be written"), "{error}");
+            assert_eq!(read(&agents), "Agents.\n");
+        }
+        let mut names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        names.sort();
+        assert_eq!(names, [".git", "AGENTS.md", "CLAUDE.md", "other.md"]);
+
+        // A new file gets the permissions any new file gets.
+        std::fs::write(dir.path().join("plain"), "").unwrap();
+        run(dir.path(), &[PathBuf::from("NEW.md")]).unwrap();
+        assert_eq!(
+            mode(&dir.path().join("NEW.md")),
+            mode(&dir.path().join("plain"))
+        );
     }
 
     #[test]
