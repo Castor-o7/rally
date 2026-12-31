@@ -27,13 +27,12 @@ With Rally, agents have a method of reporting their current working state, and w
 - **A coding agent.** Rally works best with Claude Code, whose sessions it can wake and resume. It can start another
   agent by its own command, but you tell the Watchman yourself when something is new.
 - **`git`,** and a project with at least one commit. If yours isn't a git repository, the Watchman offers to set it up.
+  Say no if the folder isn't one project but holds several: [start in one of them](#every-day) instead.
 
 Each team is a session of your agent, and so are the Watchman and the Lamplighter, on your plan or your API key. More
 teams use it up faster.
 
 ## Install
-
-**The first download, 0.1.0, isn't out yet.** Once it is, this line installs it.
 
 **For now, use Rally only on a computer where nobody else has an account.** Another account on it could read Rally's
 messages, send your agents messages of its own, and answer in your name. The next version is meant to fix that.
@@ -83,8 +82,9 @@ an address works for one minute.
 | `rally restore` | list the ledger's backups |
 | `rally restore --from <name>` | go back to one of them |
 
-**One project at a time.** Typed in another folder, `rally` opens the project it's already working on, and says so. To
-change projects, type `rally stop`, then `rally` in the other folder.
+**One project at a time, for now.** If you keep many projects in one folder, such as `~/src`, type `rally` in the folder
+of the one you want to work on. Typed in another folder, `rally` opens the project it's already working on, and says so.
+To change projects, type `rally stop`, then `rally` in the other folder. What it recorded for each is kept.
 
 **Closing a window stops nothing.** The agents go on working, and using your plan, until you type `rally stop`. After a
 stop, or when the computer has restarted, `rally` starts it again with everything it recorded.
@@ -105,7 +105,7 @@ that Git ignores, such as a `.env`, and tells you what to do.
 ## How it works
 
 - **Two agents look after things.** The Watchman plans with you and checks finished work. The Lamplighter keeps Rally
-  itself running.
+  and your computer running well, so the teams don't run out of memory or disk space.
 - **The ledger records every claim, submission and check,** says how each is known, and can show that it hasn't been
   rewritten.
 - **Whoever did the work never verifies it.** Someone else reads it first, at an exact commit.

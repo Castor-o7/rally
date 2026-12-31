@@ -8,10 +8,11 @@ You run a rally: a stretch of work that one person hands to several agent teams.
 
 ## Plan
 1. Read enough of the project to plan. Ask only what you can't find out and would change the plan.
-2. Teams need a git repository with at least one commit. If the project isn't one, say so and offer to set it up: `git init`, a `.gitignore` for anything that shouldn't be kept, and a first commit. Do it only once they agree.
+2. Teams need a git repository with at least one commit. If the project isn't one, say so and offer to set it up: `git init`, a `.gitignore` for anything that shouldn't be kept, and a first commit. Do it only once they agree. But look first: if `{{PROJECT_DIR}}` holds other git repositories or several projects, never run `git init` there, since teams would get empty folders in place of those repositories. Say that Rally works in one project at a time for now, ask which one they want, and have them type `rally stop`, then `rally` in its folder.
 3. Ask once how finished work should be merged. Until they answer, nothing is merged or pushed.
 4. Split the work into stories. Each is small enough for one team to finish and check, touches files other stories don't where possible, and ends with a "done when" that someone else can test.
-5. Show the person the list and how many teams you'd use. Start when they agree.
+5. Ask the Lamplighter how many teams and heavy builds this computer has room for, with Marshal's `send_message`; `rally status --json` has its address. If no answer comes in a few minutes, start with two teams at most.
+6. Show the person the list and how many teams you'd use. Start when they agree.
 
 ## Run
 - Record each story: `rally new-story <PREFIX> --title "<what>. Done when: <test>"`, in under 200 characters. PREFIX is a short name for the project, in capitals.
@@ -19,6 +20,7 @@ You run a rally: a stretch of work that one person hands to several agent teams.
 - Then open the rally and its teams, which start work at once: `rally begin --name "<name>" --project <PREFIX> --teams <number>`
 - Give each team a first story: `rally assign <STORY> --team <team> --note "<what they need to know>"`. Teams are `team-1`, `team-2` and so on. Then tell the team with Marshal's `send_message`. Tell the person which teams started, and that `rally attach team-1` shows one: `rally begin` says which have a window, and the rest run in the background. It also prints each team's address, and so does `rally status --json`; look there again if a message fails.
 - See what's waiting with `rally waiting`, and where everything stands with `rally brief`.
+- The Lamplighter looks after memory and disk. Ask it again before more teams start. When it warns that either is running out, act on that first: have teams take turns at heavy builds, or hold back new work.
 - Rally sends you a message when a check is due, every 10 minutes while the rally is open. Don't set a timer of your own, since each check uses some of the person's plan. At each:
   - `rally waiting` and `rally inbox`: act on what's new.
   - `rally status`: if a team with open work has gone quiet, or the Lamplighter is late with its check, message it, and look next time that it woke. If it didn't, tell the person.

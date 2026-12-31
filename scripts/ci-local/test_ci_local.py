@@ -30,6 +30,8 @@ atexit.register(shutil.rmtree, _SCRATCH, True)
 os.environ["CI_LOCAL_ROOT"] = os.path.join(_SCRATCH, "ci")
 os.environ["CI_LOCAL_SLOTS_FILE"] = os.path.join(_SCRATCH, "slots")
 os.environ["CI_LOCAL_TARGET_CAP_FILE"] = os.path.join(_SCRATCH, "target-cap")
+os.environ["CI_LOCAL_LANES_FILE"] = os.path.join(_SCRATCH, "lanes")
+os.environ["CI_LOCAL_FIRST_FILE"] = os.path.join(_SCRATCH, "first")
 os.environ.pop("CI_LOCAL_HEARTBEAT", None)      # RAL-259: under the scratch ROOT, never the live one
 import ci_local  # noqa: E402
 
@@ -127,7 +129,8 @@ class LiveRootFenceTests(unittest.TestCase):
     """RAL-248: the tests run against a scratch root, never the live runner's."""
 
     def test_the_root_and_the_files_are_scratch(self):
-        for path in (ci_local.ROOT, ci_local.SLOTS_FILE, ci_local.TARGET_CAP_FILE):
+        for path in (ci_local.ROOT, ci_local.SLOTS_FILE, ci_local.TARGET_CAP_FILE,
+                     ci_local.LANES_FILE, ci_local.FIRST_FILE):
             self.assertTrue(str(path).startswith(_SCRATCH), path)
 
 
@@ -776,6 +779,27 @@ class TokenAlarmTests(unittest.TestCase):
 class MachineTests(unittest.TestCase):
     def test_mem_available(self):
         self.assertEqual(ci_local.mem_available_kb("MemTotal: 1 kB\nMemAvailable:   22156000 kB\n"), 22156000)
+
+    def test_another_fits_only_with_its_whole_cap_and_a_fifth_left(self):
+        self.assertEqual(ci_local.mem_kb("10G"), 10 * 1024 * 1024)
+        self.assertEqual(ci_local.mem_kb("512M"), 512 * 1024)
+        self.assertGreater(ci_local.mem_kb("80%"), 1 << 40)
+        self.assertEqual(ci_local.mem_total_kb("MemTotal:   30 kB\n"), 30)
+        gb = 1024 * 1024
+        for available, play, fits in ((16, False, True), (15.9, False, False), (30, True, False)):
+            with mock.patch.object(ci_local, "mem_available_kb", lambda: int(available * gb)), \
+                    mock.patch.object(ci_local, "mem_total_kb", lambda: 30 * gb), \
+                    mock.patch.object(ci_local, "playing", lambda: play):
+                self.assertEqual(ci_local.another_fits("10G"), fits, (available, play))
+
+    def test_lanes_are_bounded_and_default_to_one(self):
+        with tempfile.TemporaryDirectory(dir=_SCRATCH) as d:
+            with mock.patch.object(ci_local, "LANES_FILE", Path(d) / "lanes"):
+                self.assertEqual(ci_local.lane_count("rally", "check"), 1)
+                for text, lanes in (("rally/check 0", 1), ("rally/check 99", ci_local.MAX_LANES),
+                                    ("rally/check two", 1), ("marshal/check 2", 1)):
+                    (Path(d) / "lanes").write_text(text)
+                    self.assertEqual(ci_local.lane_count("rally", "check"), lanes, text)
 
     def test_playing_sees_the_game_window_not_tests_or_the_editor(self):
         play = "/usr/bin/godot --path /home/user/Documents/GitHub/Discoteque-play "
@@ -1526,6 +1550,66 @@ class QueueTests(unittest.TestCase):
         # Another job, or another repository, has its own directory and isn't held up.
         with ci_local.TARGETS.turn("marshal", "conformance"), ci_local.TARGETS.turn("rally", "check"):
             pass
+
+    def _files(self, lanes="", first=""):
+        """The two files an operator sets, as scratch ones, and memory and play as `self.fits` says."""
+        tmp = tempfile.TemporaryDirectory(dir=_SCRATCH)
+        self.addCleanup(tmp.cleanup)
+        self.lanes, self.first, self.fits = Path(tmp.name) / "lanes", Path(tmp.name) / "first", True
+        self.lanes.write_text(lanes)
+        self.first.write_text(first)
+        for name, value in (("LANES_FILE", self.lanes), ("FIRST_FILE", self.first),
+                            ("another_fits", lambda mem: self.fits)):
+            patch = mock.patch.object(ci_local, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def test_the_order_file_goes_before_main_and_can_change_while_they_wait(self):
+        self._files(first="rally 8\nmarshal 9 # wanted\nnonsense\nmarshal 7\n")
+        holder = ci_local.TARGETS.turn("marshal", "check")
+        holder.__enter__()
+        got, threads = self._waiters([("pr-8", "pull/8", 1, None), ("pr-7", "pull/7", 2, None),
+                                      ("pr-9", "pull/9", 3, None), ("pr-6", "pull/6", 4, None),
+                                      ("main", "main", 5, None)], holder)
+        self.first.write_text("marshal 9\nmarshal 6\n")
+        holder.__exit__(None, None, None)
+        for t in threads:
+            t.join(10)
+        self.assertEqual(got, ["pr-9", "pr-6", "main", "pr-8", "pr-7"])
+
+    def test_a_job_with_two_lanes_has_two_runs_at_once_in_two_directories(self):
+        self._files(lanes="# side by side\nmarshal/check 2\n")
+        turn = lambda job="check": ci_local.TARGETS.turn("marshal", job)
+        one, two = turn(), turn()
+        one.__enter__(), two.__enter__()
+        self.assertEqual((one.lane, two.lane), (1, 2))
+        env = lambda lane: ci_local.job_env("marshal", ci_local.Job("check", run="x"), Path("/t"), {},
+                                            lane=lane)["CARGO_TARGET_DIR"]
+        self.assertEqual([env(1), env(2)],
+                         [str(ci_local.ROOT / "target/marshal" / d) for d in ("check", "check+2")])
+        got, threads = self._waiters([("third", "pull/3", 1, None)], one)
+        time.sleep(0.05)
+        self.assertEqual(got, [], "two lanes, not three")
+        one.__exit__(None, None, None)
+        threads[0].join(10)
+        self.assertEqual(got, ["third"])
+        two.__exit__(None, None, None)
+        with turn("conformance") as a:
+            self.assertEqual(a.lane, 1)
+            self.assertEqual(ci_local.lane_count("marshal", "conformance"), 1, "only the job named")
+
+    def test_a_second_run_waits_until_it_fits_and_the_first_never_does(self):
+        self._files(lanes="marshal/check 2\n")
+        self.fits = False
+        one = ci_local.TARGETS.turn("marshal", "check")
+        one.__enter__()     # alone, it's the slot's own memory floor that decides
+        got, threads = self._waiters([("second", "pull/3", 1, None)], one)
+        time.sleep(1.2)
+        self.assertEqual(got, [])
+        self.fits = True
+        threads[0].join(10)
+        self.assertEqual(got, ["second"], "while the first still runs")
+        one.__exit__(None, None, None)
 
     def test_a_dropped_head_leaves_the_queue_and_depth_is_said_per_change(self):
         holder = ci_local.TARGETS.turn("marshal", "check")

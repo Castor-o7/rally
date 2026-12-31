@@ -15,6 +15,7 @@ def listen(name):
     host, port = os.environ[name].rsplit(":", 1)
     s = socket.create_server((host, int(port))); return s
 a, b = listen("MARSHAL_BIND"), listen("MARSHAL_HOOK_BIND")
+print("marshal-daemon listening on", os.environ["MARSHAL_BIND"], flush=True)
 print(sorted(k for k in os.environ if k.startswith(("RALLY_", "MARSHAL_", "MYKO_", "PG"))), flush=True)
 time.sleep(3600)
 "#;
@@ -275,6 +276,76 @@ fn two_rallies_on_one_machine_never_meet() {
         "stopping one leaves the other: {:?}",
         two.0.health()
     );
+}
+
+/// RAL-325: a port is chosen while it's free, and another program can take it before the part does.
+#[test]
+fn a_port_taken_just_before_a_part_starts_is_swapped_for_another() {
+    for (part, setting) in [
+        ("messages", "MARSHAL_BIND"),
+        ("messages", "MARSHAL_HOOK_BIND"),
+        ("service", "--bind"),
+        ("viewer", "--bind"),
+    ] {
+        let mut scratch = Scratch::new();
+        // In front of the real program: says where it was told to listen, and waits until that's taken.
+        let real = match part {
+            "messages" => scratch.programs.marshal_daemon.clone(),
+            _ => scratch.programs.rally.clone(),
+        };
+        let (at, go) = (scratch.root("at"), scratch.root("go"));
+        let front = scratch.root("front");
+        let which = match part {
+            "messages" => format!("at=${setting}"),
+            "service" => {
+                "case \" $* \" in *' serve '*) all=$*; at=${all#*--bind }; at=${at%% *};; esac"
+                    .to_owned()
+            }
+            _ => "case \" $* \" in *' web '*) all=$*; at=${all#*--bind }; at=${at%% *};; esac"
+                .to_owned(),
+        };
+        let text = format!(
+            "#!/bin/sh\nat=\n{which}\nif [ -n \"$at\" ] && [ ! -e '{at}' ]; then\n  echo \"$at\" >'{at}.new'; mv '{at}.new' '{at}'\n  \
+             while [ ! -e '{go}' ]; do sleep 0.02; done\nfi\nexec '{real}' \"$@\"\n",
+            at = at.display(),
+            go = go.display(),
+            real = real.display()
+        );
+        std::fs::write(&front, text).unwrap();
+        std::fs::set_permissions(&front, std::fs::Permissions::from_mode(0o755)).unwrap();
+        match part {
+            "messages" => scratch.programs.marshal_daemon = front,
+            _ => scratch.programs.rally = front,
+        }
+        let set = Stop(scratch.set("one"));
+        let taken = std::thread::scope(|s| {
+            let start = s.spawn(|| set.0.start());
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while !at.exists() {
+                assert!(
+                    std::time::Instant::now() < until && !start.is_finished(),
+                    "{part} never started"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            let first = std::fs::read_to_string(&at).unwrap().trim().to_owned();
+            let taken = std::net::TcpListener::bind(&first).unwrap();
+            std::fs::write(&go, "").unwrap();
+            start.join().unwrap().unwrap();
+            taken
+        });
+        let first = taken.local_addr().unwrap().to_string();
+        assert!(all_ok(&set.0), "{part}: {:?}", set.0.health());
+        let now = ports(&scratch.root("one"));
+        assert!(
+            now.as_object()
+                .unwrap()
+                .values()
+                .all(|port| *port != first.as_str()),
+            "{part}: {first} is another program's, in {now}"
+        );
+        assert!(rally(&set.0, "team-1", &["ready", "DEMO-1"]).0, "{part}");
+    }
 }
 
 #[test]
@@ -829,6 +900,61 @@ fn the_watchman_hears_when_its_check_is_due() {
     let second = sent_after(60, Some(&first));
     assert_ne!(second.message, first.message);
     assert!(again.heard().contains("Your check is due"));
+}
+
+/// The kernel stopping a program is the one shortage a test can stage without causing it: what's kept says one fewer
+/// than the kernel's own count.
+#[test]
+fn the_lamplighter_hears_that_memory_ran_short() {
+    if no_real_marshal() || !cfg!(target_os = "linux") {
+        return;
+    }
+    let scratch = Scratch::new();
+    let root = scratch.root("one");
+    let home = Home::at(&root);
+    let set = Stop(scratch.set("one"));
+    set.0.start().unwrap();
+    let marshal = format!("ws://{}", ports(&root)["messages"].as_str().unwrap());
+    let id = "e2e00328-0000-4000-8000-000000000328";
+    let lamplighter = Listening::start(&scratch, &set.0, &root, "lamplighter", id);
+    let open = [
+        "open-rally",
+        "--name=one",
+        "--project=DEMO",
+        "--team=team-1",
+    ];
+    let (ok, why) = rally(&set.0, "watchman", &open);
+    assert!(ok, "{why}");
+    let look = || {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap();
+        rally::checks::look(&home, &marshal, now.as_millis() as i64).unwrap()
+    };
+    look();
+    let file = root.join("parts/checks.json");
+    let mut kept: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    let count = kept["room"]["killed"]["count"].as_u64().unwrap();
+    if count == 0 {
+        return; // None since this computer started, so there's no fewer to say.
+    }
+    kept["room"]["killed"]["count"] = (count - 1).into();
+    std::fs::write(&file, kept.to_string()).unwrap();
+    // Its session takes a moment to join, and until then it's told at a later look.
+    let told = (0..30).any(|_| {
+        let kept = serde_json::to_value(look()).unwrap();
+        let told = !kept["room"]["killed"]["told_ms"].is_null();
+        if !told {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
+        told
+    });
+    assert!(told, "{:?}", look());
+    look();
+    let heard = lamplighter.heard();
+    let news = "for lack of memory in the last";
+    assert_eq!(heard.matches(news).count(), 1, "{heard}");
 }
 
 /// Sends one request to the viewer at `at`, and gives its status and all it answered.

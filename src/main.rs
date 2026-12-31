@@ -281,7 +281,8 @@ enum Command {
     // With the Rally that `rally` starts, it opens that Rally's own viewer, and starts none of its own
     // (RAL-306). With a pairing of its own, it starts one when none runs, and again when the build or
     // the settings differ (RAL-82).
-    #[command(after_help = "\
+    // `viewer` and `dashboard` are what people try first (RAL-334): they work, and no help lists them.
+    #[command(aliases = ["viewer", "dashboard"], after_help = "\
 The advanced options are remembered, so next time `rally view` alone is enough. The dashboard keeps \
 running after this command ends.")]
     View {
@@ -1619,12 +1620,19 @@ fn launcher(command: Option<&Command>, with_db: bool) -> Option<Result<(), Strin
                 // Not being able to keep it is no reason to hide the status.
                 let _ = last_check::note(home, &status, now_ms);
             }
+            let project = status["project"].as_str().map(Path::new);
+            let room = rally::room::measure(home.root(), project);
             if *json {
                 status["last_check"] = json!(last);
+                status["computer"] = room.json();
                 println!("{status:#}");
             } else {
                 print!("{}", launch::status_words(&status));
-                print!("{}", last_check::words(last.as_ref(), now_ms));
+                print!(
+                    "{}{}",
+                    room.words(),
+                    last_check::words(last.as_ref(), now_ms)
+                );
             }
             Ok(())
         }),

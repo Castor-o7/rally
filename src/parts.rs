@@ -375,9 +375,9 @@ impl<'a> Set<'a> {
             let ports = written.ports.clone();
             match name {
                 "database" => self.start_database(written)?,
-                "messages" => self.start_messages(written)?,
-                "service" => self.start_service(written)?,
-                "viewer" => self.start_viewer(written)?,
+                "messages" => self.on_a_free_port(written, name, Self::start_messages)?,
+                "service" => self.on_a_free_port(written, name, Self::start_service)?,
+                "viewer" => self.on_a_free_port(written, name, Self::start_viewer)?,
                 "digest" => self.start_digest(written)?,
                 "checks" => self.start_checks(written)?,
                 _ => self.start_backups(written)?,
@@ -392,6 +392,44 @@ impl<'a> Set<'a> {
             }
         }
         Ok(started)
+    }
+
+    /// Starts a part that listens. Its port was free when it was chosen, but another program can take it before the
+    /// part does (RAL-325). Then the part is started again, and [`Set::choose_port`] says on which port.
+    fn on_a_free_port(
+        &self,
+        written: &mut Written,
+        name: &str,
+        start: fn(&Self, &mut Written) -> Result<(), String>,
+    ) -> Result<(), String> {
+        for _ in 0..2 {
+            match start(self, written) {
+                Err(why) if port_taken(&why) => self.end(written, name)?,
+                done => return done,
+            }
+        }
+        start(self, written)
+    }
+
+    /// Keeps a listener's port while it's free, and else takes another, unless agents are running that were told
+    /// the one it has.
+    fn choose_port(&self, written: &mut Written, listener: &str) -> Result<(), String> {
+        let kept = written.ports.get(listener).copied();
+        choose_port(written, listener)?;
+        // The service's address is in each agent's pairing, which is written again when it moves.
+        if let Some(port) = kept
+            && written.ports.get(listener) != Some(&port)
+            && ["messages", "hooks"].contains(&listener)
+            && crate::launch::agents_run(&Home::at(&self.root))
+        {
+            written.ports.insert(listener.to_owned(), port);
+            return Err(format!(
+                "another program has taken port {port}, which your running agents use for their messages. Close that \
+                 program and type `rally`. Or type `rally stop` and then `rally`: the agents start again with \
+                 another port, and carry on where they were"
+            ));
+        }
+        Ok(())
     }
 
     /// Ends the parts, the database last. Only processes [`Set::start`] started. All data stays.
@@ -486,12 +524,12 @@ impl<'a> Set<'a> {
         };
         self.end(&mut written, "viewer")?;
         if settings == saved {
-            self.start_viewer(&mut written)?;
+            self.on_a_free_port(&mut written, "viewer", Self::start_viewer)?;
         } else {
             // Tried first, and remembered only if the viewer starts with them.
             if let Err(why) = self.run_viewer(&mut written, &settings) {
                 self.end(&mut written, "viewer")?;
-                self.start_viewer(&mut written)?;
+                self.on_a_free_port(&mut written, "viewer", Self::start_viewer)?;
                 return Err(format!(
                     "the dashboard can't start with that, so it goes on without it: {why}"
                 ));
@@ -912,7 +950,9 @@ impl<'a> Set<'a> {
                 ));
             }
             let why = match self.ask(written, name) {
-                Ok(_) => return Ok(()),
+                // Another program on its port may answer too, while the part is still finding that it can't (RAL-325).
+                Ok(_) if says_it_listens(name, &since(&path, from)) => return Ok(()),
+                Ok(_) => "it hasn't said that it listens".to_owned(),
                 Err(why) => why,
             };
             if Instant::now() > deadline {
@@ -1042,8 +1082,8 @@ impl<'a> Set<'a> {
             .socket_dir
             .clone()
             .ok_or("the database hasn't been started yet")?;
-        choose_port(written, "messages")?;
-        choose_port(written, "hooks")?;
+        self.choose_port(written, "messages")?;
+        self.choose_port(written, "hooks")?;
         let own = self.dir.join("marshal");
         let config = own.join("config/marshal");
         private_dir(&config)?;
@@ -1062,11 +1102,28 @@ impl<'a> Set<'a> {
                 "MYKO_POSTGRES_URL",
                 format!("host={} user=rally dbname=marshal", sockets.display()),
             );
-        self.launch(written, "messages", &mut command)
+        let log = self.log("messages");
+        let from = std::fs::metadata(&log).map_or(0, |found| found.len());
+        self.launch(written, "messages", &mut command)?;
+        // Marshal goes on without its hooks when their port was taken, and whoever took it may answer there. It says
+        // so as it starts to listen, so a moment is enough.
+        let until = Instant::now() + Duration::from_millis(300);
+        while Instant::now() < until {
+            let said = since(&log, from);
+            if let Some(line) = said.lines().find(|line| line.contains(HOOKS_LOST)) {
+                self.end(written, "messages")?;
+                return Err(format!(
+                    "the messages couldn't listen for the agents' hooks: {}",
+                    line.trim()
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Ok(())
     }
 
     fn start_service(&self, written: &mut Written) -> Result<(), String> {
-        choose_port(written, "service")?;
+        self.choose_port(written, "service")?;
         let at = address(written, "service")?;
         let ledger = self.dir.join("ledger");
         let state = StateDir::open(&ledger).map_err(|e| e.to_string())?;
@@ -1111,7 +1168,7 @@ impl<'a> Set<'a> {
     }
 
     fn start_viewer(&self, written: &mut Written) -> Result<(), String> {
-        choose_port(written, "viewer")?;
+        self.choose_port(written, "viewer")?;
         let pairings = self.pairings();
         // Theirs to fill in. Without a file, the viewer shows the projects Rally itself was made with.
         let projects = pairings.join("projects.json");
@@ -1136,7 +1193,8 @@ impl<'a> Set<'a> {
             home: settings.home.clone(),
             ..Default::default()
         };
-        if own == settings {
+        // Nor are the settings why, if its port was taken.
+        if own == settings || port_taken(&why) {
             return Err(why);
         }
         self.end(written, "viewer")?;
@@ -1627,6 +1685,31 @@ fn address(written: &Written, listener: &str) -> Result<String, String> {
     Ok(format!("127.0.0.1:{port}"))
 }
 
+/// Whether a part's own words since its start say that it has its port. One with no port has nothing to say.
+fn says_it_listens(name: &str, said: &str) -> bool {
+    match name {
+        "messages" => said.contains("marshal-daemon listening on"),
+        "service" | "viewer" => said.contains("\"listening\":"),
+        _ => true,
+    }
+}
+
+/// What Marshal logs when it can't listen for hooks.
+const HOOKS_LOST: &str = "[hook] listener exited";
+
+/// What was added to a log after its first `from` bytes.
+fn since(log: &Path, from: u64) -> String {
+    let bytes = std::fs::read(log).unwrap_or_default();
+    // Emptied since, by [`keep_small`]: all of it is newer.
+    let from = if from > bytes.len() as u64 { 0 } else { from };
+    String::from_utf8_lossy(bytes.get(from as usize..).unwrap_or_default()).into_owned()
+}
+
+/// Whether a part that couldn't start said that its port was taken: the system's own words for it.
+fn port_taken(why: &str) -> bool {
+    why.contains("Address already in use")
+}
+
 /// Keeps a listener's port while it's free, since running agents know it, and else takes another.
 fn choose_port(written: &mut Written, listener: &str) -> Result<(), String> {
     let free = |port: u16| TcpListener::bind((Ipv4Addr::LOCALHOST, port));
@@ -1816,10 +1899,7 @@ fn keep_small(log: &Path, most: u64) -> std::io::Result<()> {
 
 /// The last lines a part wrote since `from`, for an error.
 fn tail(log: &Path, from: u64) -> String {
-    let bytes = std::fs::read(log).unwrap_or_default();
-    // Emptied since, by [`keep_small`]: all of it is newer.
-    let from = if from > bytes.len() as u64 { 0 } else { from };
-    let text = String::from_utf8_lossy(bytes.get(from as usize..).unwrap_or_default()).into_owned();
+    let text = since(log, from);
     let lines: Vec<&str> = text
         .lines()
         .filter(|line| !line.trim().is_empty())
