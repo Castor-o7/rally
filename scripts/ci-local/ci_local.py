@@ -790,7 +790,9 @@ def wait_or_stop(proc: subprocess.Popen, unit: str, drop: "Drop | None", every: 
     """Waits for a run to end, and returns its exit code. If its head is dropped meanwhile (its pull
     request moved on, or closed), the run's scope is stopped and `Stopped` raised (RAL-288). A run
     that passed before the stop reached it keeps its result, and one that can't be stopped is waited
-    for, as before."""
+    for, as before. A drop that spares what's running (main's, RAL-361) stops nothing here."""
+    if drop is not None and drop.spares_running:
+        drop = None
     asked = False
     while True:
         try:
@@ -1158,11 +1160,14 @@ def prune_targets(root: Path, repos: dict[str, str], remove: bool = False,
 
 class Drop(threading.Event):
     """Set when a head isn't wanted any more (RAL-247): its pull request moved to a newer head, or
-    closed. Its queued jobs never start, and its running ones are stopped (RAL-288). `reason` says which, for the statuses it closes."""
+    closed. Its queued jobs never start, and its running ones are stopped (RAL-288). `reason` says which, for the statuses it closes.
+    With `spares_running`, for main's heads (RAL-361), a job already running finishes: were it stopped, main
+    could go a whole day of merges without one finished check."""
 
-    def __init__(self):
+    def __init__(self, spares_running: bool = False):
         super().__init__()
         self.reason = ""
+        self.spares_running = spares_running
 
     def drop(self, reason: str) -> bool:
         """Drops it, once; False if it already was."""
@@ -1844,7 +1849,7 @@ def serve(repos: dict[str, str], gh: GitHub, state: State, once: bool = False,
         try:
             ok = run_commit(name, full, sha, gh, stop, ref=ref, drop=drop, order=order,
                             track=tracker(key, ref, found_at))
-            if drop.is_set():
+            if drop.is_set() and not ok:
                 state.mark(key, f"dropped: {drop.reason}")
             else:
                 state.mark(key, "predates-local-ci" if ok is None else "passed" if ok else "failed")
@@ -1912,20 +1917,22 @@ def serve(repos: dict[str, str], gh: GitHub, state: State, once: bool = False,
                     limited = False
                 alarm.answered()
                 # RAL-247: a pull request that moved to a newer head, or closed, drops its older
-                # head's jobs: queued ones never start, running ones are stopped (RAL-288). A
-                # commit that's still some head here
-                # (main's too, or another pull request's) is kept.
+                # head's jobs: queued ones never start, running ones are stopped (RAL-288). When main
+                # moves, its older heads' queued jobs go too, and a running one finishes (RAL-361). A
+                # commit that's still some head here (main's too, or another pull request's) is kept.
                 now_at = {h["ref"]: h["sha"] for h in heads}
                 current = set(now_at.values())
                 for key, (rname, ref, drop) in list(running.items()):
                     sha = key.split("@", 1)[1]
-                    if rname != name or not ref.startswith("pull/") or sha in current:
+                    if rname != name or sha in current:
                         continue
                     newer = now_at.get(ref)
                     reason = (f"superseded by {newer[:12]}" if newer
                               else f"{ref} is no longer open")
                     if drop.drop(reason):
-                        log(f"{key} ({ref}): dropped, {reason}")
+                        spared = drop.spares_running and any(k[0] == key for k in list(working))
+                        log(f"{key} ({ref}): dropped, {reason}"
+                            + ("; what's running finishes" if spared else ""))
                 for h in heads:
                     key = f"{name}@{h['sha']}"
                     if key in running or state.done(key):
@@ -1942,7 +1949,7 @@ def serve(repos: dict[str, str], gh: GitHub, state: State, once: bool = False,
                         log(f"{key} ({h['ref']}): a fork's, skipped")
                         continue
                     log(f"{key} ({h['ref']}): queued")
-                    drop = Drop()
+                    drop = Drop(spares_running=h["ref"] == "main")
                     running[key] = (name, h["ref"], drop)
                     found_at = clock()
                     queued[(key, QUEUED_HEAD)] = (h["ref"], found_at)
