@@ -25,6 +25,7 @@ use crate::access::{Pairing, StateDir, write_private};
 use crate::agent::{Agent, Files, Marshal};
 use crate::home::{HOME_ENV, Home};
 use crate::launch::WATCHMAN;
+use crate::own_marshal::{self, CONFIG_ENV, OwnMarshal};
 use crate::settings::Settings;
 use crate::{backup, client, view};
 
@@ -51,9 +52,14 @@ const CHECKED_FOR: Duration = Duration::from_secs(60);
 /// How many days' backups are kept.
 const BACKUPS: usize = 7;
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
-/// Our Marshal listens on this computer only and asks for no token. A client sends the first one it finds, so it's
-/// given this rather than left to read a token of the person's own Marshal.
-const NO_TOKEN: &str = "none";
+/// For a program that looks for a token by itself: Rally's own reads ours from its file. The variable comes before
+/// everything else, so with this a token of the person's own Marshal is never sent to ours.
+const NOT_A_TOKEN: &str = "none";
+/// A Marshal that 0.1.0 started takes messages from anyone on this computer. The agents that were opened with it
+/// can't use one that asks for a token, so it's left as it is until they're closed with it.
+pub const OPEN_MARSHAL: &str = "Rally's messages were started by an older Rally, and other accounts on this \
+                                computer can use them. Your agents go on as before, and nothing is lost. To close \
+                                that off: `rally stop`, then `rally`";
 const SOCKET_NAME: &str = ".s.PGSQL.5432";
 /// Marshal's own default, and not a line for each connection: Rally's parts make several a minute. A web page
 /// reaching for Marshal is a warning, and still said.
@@ -130,6 +136,8 @@ pub struct PartHealth {
     pub ok: bool,
     /// A sentence for a person.
     pub detail: String,
+    /// For the dashboard, when it hasn't simply stopped: what's wrong and what to do, with no path in it.
+    pub shown: Option<[&'static str; 2]>,
 }
 
 /// What [`start`] left running.
@@ -182,6 +190,8 @@ struct Written {
     /// The loopback port of each listener, kept so that running agents still find it after a restart.
     ports: BTreeMap<String, u16>,
     processes: BTreeMap<String, Process>,
+    /// Whether the messages part was started to ask for a token. 0.1.0 wrote nothing here.
+    messages_ask: bool,
     /// What the person should read about this start. Never written.
     #[serde(skip)]
     notes: Vec<String>,
@@ -224,6 +234,13 @@ pub fn home_of(config: &Path) -> Option<Home> {
 /// How each part is, quickly, starting nothing.
 pub fn health(home: &Home) -> Vec<PartHealth> {
     Set::new(home, &Programs::default()).health()
+}
+
+/// Refuses while a Marshal that 0.1.0 started, which asks for no token, still runs.
+pub fn no_open_marshal(home: &Home) -> Result<(), String> {
+    let programs = Programs::default();
+    let set = Set::new(home, &programs);
+    set.not_an_open_marshal(&set.read()?)
 }
 
 /// Stops only what [`start`] started. Every record stays.
@@ -360,16 +377,45 @@ impl<'a> Set<'a> {
         })
     }
 
+    fn marshal(&self) -> OwnMarshal {
+        OwnMarshal::of(&Home::at(&self.root))
+    }
+
+    /// Refuses while a Marshal that 0.1.0 started still runs.
+    fn not_an_open_marshal(&self, written: &Written) -> Result<(), String> {
+        if !written.messages_ask && written.processes.get("messages").is_some_and(alive) {
+            return Err(OPEN_MARSHAL.to_owned());
+        }
+        Ok(())
+    }
+
+    /// Refuses while a Marshal runs that the open sessions can use and this Rally can't: one that 0.1.0 started,
+    /// or one whose token has changed or can't be read. Starting another would leave those sessions unheard.
+    fn no_marshal_to_lose(&self, written: &Written) -> Result<(), String> {
+        self.not_an_open_marshal(written)?;
+        if !written.processes.get("messages").is_some_and(alive) {
+            return Ok(());
+        }
+        match self.marshal().takes_hooks(&address(written, "hooks")?) {
+            Err(why) if own_marshal::shown(&why).is_some() => Err(why),
+            _ => Ok(()),
+        }
+    }
+
     /// Starts those of `names` that aren't running, and gives them.
     fn bring_up(
         &self,
         written: &mut Written,
         names: &[&'static str],
     ) -> Result<Vec<&'static str>, String> {
+        self.no_marshal_to_lose(written)?;
         let mut started = Vec::new();
         for &name in names {
             if self.running(written, name)? {
                 continue;
+            }
+            if name == "messages" && self.marshal().has_token() {
+                self.marshal().token()?;
             }
             self.end(written, name)?;
             let ports = written.ports.clone();
@@ -469,6 +515,7 @@ impl<'a> Set<'a> {
             private_dir(&self.dir)?;
             let _lock = self.lock()?;
             let mut written = self.read()?;
+            self.no_marshal_to_lose(&written)?;
             // Marshal and the service keep connections to the database, so they start again with it.
             let ended: &[&str] = if part == "database" {
                 &["digest", "service", "messages", "database"]
@@ -522,6 +569,14 @@ impl<'a> Set<'a> {
         let Some(why) = why else {
             return Ok((settings, Vec::new()));
         };
+        if let Err(why) = self.not_an_open_marshal(&written) {
+            // The one that runs still works. A new one couldn't reach that Marshal.
+            return if answers && !again {
+                Ok((saved, vec![why]))
+            } else {
+                Err(why)
+            };
+        }
         self.end(&mut written, "viewer")?;
         if settings == saved {
             self.on_a_free_port(&mut written, "viewer", Self::start_viewer)?;
@@ -589,6 +644,10 @@ impl<'a> Set<'a> {
                 PartHealth {
                     name: (*name).to_owned(),
                     ok: answer.is_ok(),
+                    shown: answer
+                        .as_ref()
+                        .err()
+                        .and_then(|why| own_marshal::shown(why)),
                     detail: answer.unwrap_or_else(|why| why),
                 }
             })
@@ -614,7 +673,10 @@ impl<'a> Set<'a> {
             ));
         }
         let written = self.read()?;
+        self.not_an_open_marshal(&written)?;
         let service = address(&written, "service")?;
+        // Without it the agent would hear nothing.
+        self.marshal().token()?;
         // A pairing each: the service limits how fast one may write, so agents sharing one would hold each other
         // up.
         let pairing = self.agent_pairing(who);
@@ -623,19 +685,15 @@ impl<'a> Set<'a> {
             let _lock = self.lock()?;
             pair(&state, who, Pairs::Writer, &service, &pairing)?;
         }
-        let daemon = format!("ws://{}", address(&written, "messages")?);
-        let hooks_at = format!("http://{}", address(&written, "hooks")?);
+        let daemon = messages_at(&written)?;
+        let hooks_at = format!("https://{}", address(&written, "hooks")?);
         let shim = self.programs.marshal_shim.display().to_string();
 
         let dir = self.dir.join("agents");
         private_dir(&dir)?;
         let marshal = Marshal {
             shim: &shim,
-            // The shim reads `marshal/daemon-address` in this folder before the person's own, and
-            // before the environment.
-            config: &self.dir.join("marshal/config"),
-            daemon: &daemon,
-            token: NO_TOKEN,
+            hooks: &hooks_at,
         };
         let files = agent.write_files(
             &Home::at(&self.root),
@@ -658,10 +716,12 @@ impl<'a> Set<'a> {
             ("RALLY_NAME", who.to_owned()),
             ("RALLY_TEAM", who.to_owned()),
             ("RALLY_MARSHAL_ADDRESS", daemon.clone()),
-            // Hooks the person already has read these too, so in this session they reach our Marshal.
+            (CONFIG_ENV, self.marshal().config().display().to_string()),
+            // Hooks the person already has read these too, so in this session they don't reach their own Marshal.
+            // The token itself never goes here: these are on tmux's command line.
             ("MARSHAL_BASE_URL", hooks_at),
             ("MARSHAL_DAEMON_ADDRESS", daemon),
-            ("MARSHAL_TOKEN", NO_TOKEN.to_owned()),
+            ("MARSHAL_TOKEN", NOT_A_TOKEN.to_owned()),
             ("PATH", path.to_string_lossy().into_owned()),
         ];
         let mut unset = vec!["RALLY_DB".to_owned(), "RALLY_HEAD_FILE".to_owned()];
@@ -770,12 +830,10 @@ impl<'a> Set<'a> {
                 Ok("answers on its private socket".into())
             }
             "messages" => {
-                for listener in ["messages", "hooks"] {
-                    let at = address(written, listener)?;
-                    if !view::answering(&at) {
-                        return Err(format!("nothing answers at {at}"));
-                    }
-                }
+                self.not_an_open_marshal(written)?;
+                let marshal = self.marshal();
+                marshal.takes_hooks(&address(written, "hooks")?)?;
+                marshal.takes_messages(&address(written, "messages")?)?;
                 Ok(format!("answers at {}", address(written, "messages")?))
             }
             "service" => {
@@ -1084,19 +1142,33 @@ impl<'a> Set<'a> {
             .ok_or("the database hasn't been started yet")?;
         self.choose_port(written, "messages")?;
         self.choose_port(written, "hooks")?;
+        // Marshal's own, behind the other two. Its usual one is fixed, so another Marshal here would have it.
+        self.choose_port(written, "messages-inner")?;
         let own = self.dir.join("marshal");
-        let config = own.join("config/marshal");
-        private_dir(&config)?;
+        let marshal = self.marshal();
+        private_dir(&marshal.file(""))?;
         let at = address(written, "messages")?;
-        write_text(&config.join("daemon-address"), &format!("ws://{at}\n"))?;
+        write_text(
+            &marshal.file("daemon-address"),
+            &format!("{}\n", messages_at(written)?),
+        )?;
+        // Marshal makes its certificate as it starts, and writes the fingerprint there.
+        link(
+            Path::new("../../state/tls/fingerprint"),
+            &marshal.file(marshal_tls::PIN_FILE),
+        )?;
+        written.messages_ask = true;
         let mut command = Command::new(&self.programs.marshal_daemon);
         clean(&mut command)
+            // Asks for the token, on a connection no other account can listen in on.
+            .arg("--tls")
             .env("MARSHAL_BIND", at)
+            .env("MARSHAL_MYKO_BIND", address(written, "messages-inner")?)
             .env("MARSHAL_HOOK_BIND", address(written, "hooks")?)
             .env("MARSHAL_LAUNCH_SERVICE", "off")
             .env("MARSHAL_STATE_DIR", own.join("state"))
             .env("RUST_LOG", MARSHAL_LOG)
-            .env("XDG_CONFIG_HOME", own.join("config"))
+            .env("XDG_CONFIG_HOME", marshal.config())
             .env("XDG_STATE_HOME", own.join("state"))
             .env(
                 "MYKO_POSTGRES_URL",
@@ -1157,17 +1229,17 @@ impl<'a> Set<'a> {
                 "--submit-diffs",
                 "--rally-rooms",
                 "--answers",
-            ])
-            .env(
-                "RALLY_MARSHAL_ADDRESS",
-                format!("ws://{}", address(written, "messages")?),
-            )
-            .env("MARSHAL_TOKEN", NO_TOKEN)
-            .env("XDG_CONFIG_HOME", self.dir.join("marshal/config"));
+            ]);
+        self.reach_marshal(written, &mut command)?;
         self.launch(written, "service", &mut command)
     }
 
     fn start_viewer(&self, written: &mut Written) -> Result<(), String> {
+        // Never the port it had, and it isn't a second lock on the same door. While Rally was stopped, any account
+        // could answer there and leave a page open in the person's browser. On the same port that page would count as
+        // Rally's own, and read everything through the person's own browser, which `own_account` lets in.
+        let before = written.ports.remove("viewer");
+        let _held = before.map(|port| TcpListener::bind((Ipv4Addr::LOCALHOST, port)));
         self.choose_port(written, "viewer")?;
         let pairings = self.pairings();
         // Theirs to fill in. Without a file, the viewer shows the projects Rally itself was made with.
@@ -1222,13 +1294,8 @@ impl<'a> Set<'a> {
         clean(&mut command)
             .arg("--config")
             .arg(view::viewer_pairing(&self.pairing()))
-            .args(settings.web_args())
-            .env(
-                "RALLY_MARSHAL_ADDRESS",
-                format!("ws://{}", address(written, "messages")?),
-            )
-            .env("MARSHAL_TOKEN", NO_TOKEN)
-            .env("XDG_CONFIG_HOME", self.dir.join("marshal/config"));
+            .args(settings.web_args());
+        self.reach_marshal(written, &mut command)?;
         self.launch(written, "viewer", &mut command)?;
         let running = view::Running {
             pid: written.processes["viewer"].pid,
@@ -1517,13 +1584,18 @@ impl<'a> Set<'a> {
     fn with_marshal(&self, written: &Written, command: &mut Command) -> Result<(), String> {
         command
             .env(HOME_ENV, &self.root)
-            .env("RALLY_STATE_DIR", &self.dir)
-            .env(
-                "RALLY_MARSHAL_ADDRESS",
-                format!("ws://{}", address(written, "messages")?),
-            )
-            .env("MARSHAL_TOKEN", NO_TOKEN)
-            .env("XDG_CONFIG_HOME", self.dir.join("marshal/config"));
+            .env("RALLY_STATE_DIR", &self.dir);
+        self.reach_marshal(written, command)
+    }
+
+    /// Points a part at our own Marshal. It reads the token itself.
+    fn reach_marshal(&self, written: &Written, command: &mut Command) -> Result<(), String> {
+        let marshal = self.marshal();
+        command
+            .env("RALLY_MARSHAL_ADDRESS", messages_at(written)?)
+            .env(CONFIG_ENV, marshal.config())
+            .env("MARSHAL_TOKEN", NOT_A_TOKEN)
+            .env("XDG_CONFIG_HOME", marshal.config());
         Ok(())
     }
 }
@@ -1674,6 +1746,20 @@ fn clean(command: &mut Command) -> &mut Command {
         }
     }
     command
+}
+
+/// Where our Marshal takes messages, as its clients are told.
+fn messages_at(written: &Written) -> Result<String, String> {
+    Ok(format!("wss://{}", address(written, "messages")?))
+}
+
+/// Makes `path` a link to `to`, in place of what was there.
+fn link(to: &Path, path: &Path) -> Result<(), String> {
+    let new = path.with_extension("new");
+    let _ = std::fs::remove_file(&new);
+    std::os::unix::fs::symlink(to, &new)
+        .and_then(|()| std::fs::rename(&new, path))
+        .map_err(|e| format!("can't make {}: {e}", path.display()))
 }
 
 /// The address a listener has, or will have.

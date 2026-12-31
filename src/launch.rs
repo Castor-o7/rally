@@ -179,6 +179,7 @@ pub fn start(home: &Home) -> Result<(), String> {
             // Before the viewer, whose first look comes before any session is there.
             write(&start_file(home)?, &now_ms().to_string())?;
         }
+        no_older_sessions(home, &tmux)?;
         let found = parts::start(home)?;
         save_running(home, &project)?;
         ensure(home, &tmux, &project, WATCHMAN)?;
@@ -194,18 +195,7 @@ pub fn start(home: &Home) -> Result<(), String> {
             project.display()
         );
     }
-    // Before the Watchman's screen covers it.
-    if project != here || !notes.is_empty() {
-        print!("Press Enter to go on. ");
-        let _ = std::io::stdout().flush();
-        let _ = std::io::stdin().read_line(&mut String::new());
-    }
     let app = window_app(&settings)?;
-    // Once for each start, and through `rally view`, which signs the browser in: the address alone
-    // would ask for a key.
-    if !(new && app.is_some() && open_dashboard(home)) {
-        println!("`rally view` opens the dashboard.");
-    }
     if settings.lamplighter == Place::Background || app.is_none() {
         println!("The Lamplighter runs out of sight: `rally attach lamplighter` shows it.");
     }
@@ -231,6 +221,27 @@ pub fn start(home: &Home) -> Result<(), String> {
                 }
             }
         });
+    }
+    // Once for each start, and after the Lamplighter's, so that the dashboard doesn't call it stopped meanwhile.
+    let dashboard = if new && app.is_some() {
+        open_dashboard(home)
+    } else {
+        None
+    };
+    if dashboard.is_none() {
+        println!("`rally view` opens the dashboard.");
+    }
+    // Before the Watchman's screen covers it.
+    let code = dashboard.flatten();
+    if let Some(code) = &code {
+        println!(
+            "\nYour dashboard is open in your browser. If it asks for a code, paste this one:\n\n  {code}\n"
+        );
+    }
+    if code.is_some() || project != here || !notes.is_empty() {
+        print!("Press Enter to go on to the Watchman. ");
+        let _ = std::io::stdout().flush();
+        let _ = std::io::stdin().read_line(&mut String::new());
     }
     let shown = attach(home, WATCHMAN);
     if first && ended_before_it_began(home)? {
@@ -416,6 +427,7 @@ pub fn begin(
         Some(project) if !tmux.sessions()?.is_empty() => project,
         _ => return Err("Rally isn't running. The person starts it by typing `rally`.".to_owned()),
     };
+    no_older_sessions(home, &tmux)?;
     let count = teams.unwrap_or(settings.teams);
     if !(1..=MAX_TEAMS).contains(&count) {
         return Err(format!("the number of teams must be 1 to {MAX_TEAMS}"));
@@ -490,6 +502,39 @@ pub fn all_stopped_at(home: &Home) -> Result<Vec<(String, prompts::Mark)>, Strin
         .collect())
 }
 
+/// `rally restart`.
+pub fn restart(home: &Home, part: Option<&str>) -> Result<(), String> {
+    // A name it doesn't know is said first, and that Rally isn't running last.
+    if part.is_some_and(|part| parts::NAMES.contains(&part)) {
+        no_older_sessions(home, &Tmux::new(home)?)?;
+    }
+    parts::restart(home, part)
+}
+
+/// Refuses while a session that 0.1.0 opened still runs. It has no token, so from a Marshal that asks for one it
+/// would hear nothing, and never be told why.
+fn no_older_sessions(home: &Home, tmux: &Tmux) -> Result<(), String> {
+    parts::no_open_marshal(home)?;
+    let older: Vec<String> = tmux
+        .sessions()?
+        .into_iter()
+        .filter(|session| !session.dead)
+        .map(|session| session.name)
+        .filter(|who| {
+            let started = started_as(home, who);
+            started.hears && !started.has_token
+        })
+        .collect();
+    if older.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "{} started with an older Rally, and can't get messages from this one. Nothing was changed. `rally stop`, \
+         then `rally`, starts them again, and each carries on with its conversation",
+        older.join(", ")
+    ))
+}
+
 /// What is running, for `rally status`.
 pub fn status(home: &Home) -> Result<Value, String> {
     let sessions = Tmux::new(home)?.sessions()?;
@@ -508,7 +553,7 @@ pub fn status(home: &Home) -> Result<Value, String> {
         .collect();
     let parts: Vec<Value> = parts::health(home)
         .into_iter()
-        .map(|part| json!({"name": part.name, "ok": part.ok, "detail": part.detail}))
+        .map(|part| json!({"name": part.name, "ok": part.ok, "detail": part.detail, "shown": part.shown}))
         .collect();
     let mut not_started = serde_json::Map::new();
     for who in [WATCHMAN, LAMPLIGHTER] {
@@ -570,13 +615,13 @@ pub fn status_words(status: &Value) -> String {
             agent["on_a_screen"] == json!(true),
         ) {
             (false, _) if team_number(&text(&agent["name"])).is_some() => format!(
-                "stopped with an error; `rally begin --teams-only --teams {teams}` starts it again"
+                "ended with an error; `rally begin --teams-only --teams {teams}` starts it again"
             ),
             (false, _) if agent["never_began"] == json!(true) => {
                 "closed before it began; type `rally`, and choose Yes if Claude Code asks and you trust the folder"
                     .to_owned()
             }
-            (false, _) => "stopped with an error; `rally` starts it again".to_owned(),
+            (false, _) => "ended with an error; `rally` starts it again".to_owned(),
             (true, true) => "running, on a screen".to_owned(),
             (true, false) => "running, hidden".to_owned(),
         };
@@ -592,7 +637,7 @@ pub fn status_words(status: &Value) -> String {
                 format!("{how}; its session hasn't begun")
             } else {
                 format!(
-                    "{how}, stopped at a question for you {}",
+                    "{how}, waiting for your answer: it asked {}",
                     ago(now_ms() - at)
                 )
             }
@@ -614,8 +659,9 @@ pub fn status_words(status: &Value) -> String {
     }
     let waiting: Vec<String> = rows("stopped_with_rally").iter().map(text).collect();
     if let Some(count) = highest(&waiting) {
+        let them = if waiting.len() == 1 { "it" } else { "them" };
         out += &format!(
-            "  {} stopped with Rally: ask the Watchman to start them again (`rally begin --teams-only --teams {count}`)\n",
+            "  {} stopped when Rally did: ask the Watchman to start {them} again (`rally begin --teams-only --teams {count}`)\n",
             waiting.join(", ")
         );
     }
@@ -815,6 +861,7 @@ fn ensure(home: &Home, tmux: &Tmux, project: &Path, who: &str) -> Result<bool, S
             to_paste: agent.to_paste(&role),
             at_ms,
             given,
+            has_token: true,
         };
         write(
             &ours.join(format!("{who}.json")),
@@ -949,6 +996,9 @@ struct Started {
     /// The role its conversation was last given. 0.1.0 didn't keep it.
     #[serde(default)]
     given: Option<Given>,
+    /// Whether it gives Marshal our token. One that 0.1.0 opened doesn't.
+    #[serde(default)]
+    has_token: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -973,6 +1023,7 @@ fn started_as(home: &Home, who: &str) -> Started {
         to_paste: None,
         at_ms: 0,
         given: None,
+        has_token: false,
     })
 }
 
@@ -1190,12 +1241,21 @@ pub fn dashboard(
     }
 }
 
-fn open_dashboard(home: &Home) -> bool {
-    let view = rally(home).map(|mut run| {
-        run.arg("view").stdin(Stdio::null());
-        run.output().is_ok_and(|out| out.status.success())
-    });
-    view.unwrap_or(false)
+/// Opens the dashboard in the browser. `None`: it couldn't. Inside, the code to paste, unless a browser is signed in
+/// already.
+fn open_dashboard(home: &Home) -> Option<Option<String>> {
+    let out = rally(home)
+        .ok()?
+        .arg("view")
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    let done: Value = serde_json::from_slice(&out.stdout).ok()?;
+    if done["opened"] != json!(true) {
+        return None;
+    }
+    let code = done["code"].as_str().map(str::to_owned);
+    Some(code.filter(|_| done["signed_in"] != json!(true)))
 }
 
 /// This same program, on this Rally: as the agent whose session this is, or as the person,
@@ -1390,6 +1450,36 @@ pub fn at_a_terminal() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn status_says_why_each_team_stopped() {
+        let words = |gone: Value| {
+            status_words(&json!({
+                "running": true,
+                "agents": [
+                    {"name": "team-1", "ok": false},
+                    {"name": "team-2", "ok": true, "on_a_screen": false,
+                     "waiting_for_you": {"kind": "permission_prompt", "at_ms": now_ms()}},
+                ],
+                "stopped_with_rally": gone,
+            }))
+        };
+        let one = words(json!(["team-3"]));
+        for wanted in [
+            "team-1        ended with an error; `rally begin --teams-only --teams 2` starts it again\n",
+            "team-2        running, hidden, waiting for your answer: it asked just now\n",
+            "team-3 stopped when Rally did: ask the Watchman to start it again (`rally begin --teams-only --teams 3`)\n",
+        ] {
+            assert!(one.contains(wanted), "{wanted}{one}");
+        }
+        let two = words(json!(["team-3", "team-4"]));
+        assert!(
+            two.contains(
+                "team-3, team-4 stopped when Rally did: ask the Watchman to start them again"
+            ),
+            "{two}"
+        );
+    }
 
     /// RAL-289: `team-1` of the project worked on now never gets what another project's `team-1` asked for.
     #[test]

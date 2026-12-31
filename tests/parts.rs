@@ -6,19 +6,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use rally::home::Home;
+use rally::own_marshal::OwnMarshal;
 use rally::parts::{NAMES, Programs, Set};
 
-/// Listens where `marshal-daemon` would, and says which Postgres it was given.
-const STAND_IN: &str = r#"#!/usr/bin/env python3
-import os, socket, time
-def listen(name):
-    host, port = os.environ[name].rsplit(":", 1)
-    s = socket.create_server((host, int(port))); return s
-a, b = listen("MARSHAL_BIND"), listen("MARSHAL_HOOK_BIND")
-print("marshal-daemon listening on", os.environ["MARSHAL_BIND"], flush=True)
-print(sorted(k for k in os.environ if k.startswith(("RALLY_", "MARSHAL_", "MYKO_", "PG"))), flush=True)
-time.sleep(3600)
-"#;
+const STAND_IN: &str = include_str!("stand_in_marshal.py");
 
 struct Scratch {
     dir: tempfile::TempDir,
@@ -188,7 +179,10 @@ fn one_start_does_it_all_and_the_data_stays() {
 
     let again = set.0.start().unwrap();
     assert_eq!(again.started, NAMES);
-    assert_eq!(again.viewer, parts.viewer, "a listener keeps its port");
+    assert_ne!(
+        again.viewer, parts.viewer,
+        "a page another account left open on the old port would read this Rally through the person's own browser"
+    );
     let (_, said) = rally(&set.0, "team-1", &["show", "DEMO-1", "--field", "state"]);
     assert_eq!(said.trim(), "claimed");
 
@@ -284,6 +278,7 @@ fn a_port_taken_just_before_a_part_starts_is_swapped_for_another() {
     for (part, setting) in [
         ("messages", "MARSHAL_BIND"),
         ("messages", "MARSHAL_HOOK_BIND"),
+        ("messages", "MARSHAL_MYKO_BIND"),
         ("service", "--bind"),
         ("viewer", "--bind"),
     ] {
@@ -413,12 +408,19 @@ fn an_agent_gets_this_marshal_and_only_the_permission_it_was_given() {
         serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
     };
     let mcp = read(wiring.files.mcp_config.unwrap());
-    let shim = &mcp["mcpServers"]["marshal"]["env"];
+    let server = &mcp["mcpServers"]["marshal"];
+    assert_eq!(server["args"][0], rally::own_marshal::SHIM_COMMAND);
     // The shim reads this file before the person's own `~/.config/marshal/daemon-address`.
-    let file = Path::new(shim["XDG_CONFIG_HOME"].as_str().unwrap()).join("marshal/daemon-address");
-    let address = std::fs::read_to_string(file).unwrap();
-    assert_eq!(address.trim(), env["MARSHAL_DAEMON_ADDRESS"]);
-    assert_eq!(address.trim(), env["RALLY_MARSHAL_ADDRESS"]);
+    let marshal = OwnMarshal::of(&Home::at(scratch.root("one")));
+    let address = marshal.address().unwrap();
+    assert!(address.starts_with("wss://"), "{address}");
+    assert_eq!(address, env["MARSHAL_DAEMON_ADDRESS"]);
+    assert_eq!(address, env["RALLY_MARSHAL_ADDRESS"]);
+    let token = marshal.token().unwrap();
+    assert!(
+        env.values().all(|value| !value.contains(&token)),
+        "tmux gets these on its command line"
+    );
     let denied = rally::key::denied_rules(&Home::at(scratch.root("one")));
     let settings = read(wiring.files.settings.unwrap());
     assert_eq!(settings["permissions"], serde_json::json!({"deny": denied}));
@@ -485,6 +487,9 @@ impl Listening {
                 .unwrap();
         let server = &mcp["mcpServers"]["marshal"];
         let mut command = Command::new(server["command"].as_str().unwrap());
+        for arg in server["args"].as_array().unwrap() {
+            command.arg(arg.as_str().unwrap());
+        }
         let (env, unset) = (wiring.env, wiring.unset);
         for name in &unset {
             command.env_remove(name);
@@ -495,6 +500,7 @@ impl Listening {
         }
         let mut shim = command
             .env("CLAUDE_CODE_SESSION_ID", id)
+            .env("HOME", someone_with_a_marshal(scratch))
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -525,6 +531,7 @@ impl Listening {
         let mut wait = wait
             .envs(env)
             .env("CLAUDE_CODE_SESSION_ID", id)
+            .env("HOME", someone_with_a_marshal(scratch))
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -555,6 +562,403 @@ impl Listening {
         let _ = self.shim.wait();
         String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into_owned()
     }
+}
+
+/// The home of someone who uses a Marshal of their own, with a pairing that's no good for ours.
+fn someone_with_a_marshal(scratch: &Scratch) -> PathBuf {
+    let home = scratch.root("person");
+    let theirs = home.join(".config/marshal");
+    std::fs::create_dir_all(&theirs).unwrap();
+    let pin = "ab".repeat(32);
+    let code = Command::new("python3")
+        .args(["-c", "import base64,sys;print(base64.urlsafe_b64encode(sys.argv[1].encode()).decode().rstrip('='))"])
+        .arg(serde_json::json!({"address": "127.0.0.1:9", "hooks": "127.0.0.1:9", "fingerprint": pin,
+                                "token": "theirs", "name": "theirs"}).to_string())
+        .output()
+        .unwrap();
+    let code = String::from_utf8(code.stdout).unwrap();
+    for (name, text) in [
+        ("pairing", format!("marshal-pairing-v1:{code}")),
+        ("daemon-address", "wss://127.0.0.1:9\n".to_owned()),
+        ("tls-pin", format!("{pin}\n")),
+    ] {
+        std::fs::write(theirs.join(name), text).unwrap();
+    }
+    home
+}
+
+/// An agent's program, started as its files from `wiring` say, by someone with a Marshal of their own.
+fn as_agent(scratch: &Scratch, set: &Set, who: &str, id: &str, what: AsAgent) -> Command {
+    let wiring = set
+        .wiring(&rally::agent::Agent::Claude, who, false)
+        .unwrap();
+    let read = |path: Option<PathBuf>| -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(path.unwrap()).unwrap()).unwrap()
+    };
+    let mut command = match what {
+        AsAgent::Tools => {
+            let server = read(wiring.files.mcp_config)["mcpServers"]["marshal"].clone();
+            let mut command = Command::new(server["command"].as_str().unwrap());
+            for arg in server["args"].as_array().unwrap() {
+                command.arg(arg.as_str().unwrap());
+            }
+            for (name, value) in server["env"].as_object().unwrap() {
+                command.env(name, value.as_str().unwrap());
+            }
+            command
+        }
+        AsAgent::Hook(event) => {
+            let hooks = read(wiring.files.settings)["hooks"][event][0]["hooks"][0].clone();
+            let mut command = Command::new("sh");
+            command.arg("-c").arg(hooks["command"].as_str().unwrap());
+            command
+        }
+        AsAgent::Rally(args) => {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_rally"));
+            command.args(args);
+            command
+        }
+    };
+    for name in wiring.unset {
+        command.env_remove(name);
+    }
+    command
+        .envs(wiring.env)
+        .env("CLAUDE_CODE_SESSION_ID", id)
+        .env("HOME", someone_with_a_marshal(scratch))
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    command
+}
+
+enum AsAgent<'a> {
+    Tools,
+    Hook(&'a str),
+    Rally(&'a [&'a str]),
+}
+
+/// What a program that's given `input` says, once it ends.
+fn told(mut command: Command, input: &str) -> String {
+    use std::io::Write;
+    let mut child = command.spawn().unwrap();
+    let _ = child.stdin.take().unwrap().write_all(input.as_bytes());
+    let out = child.wait_with_output().unwrap();
+    String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into_owned()
+}
+
+/// An agent's Marshal tools, as Claude Code keeps them.
+struct Tools {
+    child: std::process::Child,
+    said: std::sync::mpsc::Receiver<serde_json::Value>,
+}
+
+impl Tools {
+    fn start(mut command: Command) -> Self {
+        use std::io::BufRead;
+        let mut child = command.stderr(std::process::Stdio::null()).spawn().unwrap();
+        let from = std::io::BufReader::new(child.stdout.take().unwrap());
+        let (to, said) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in from.lines().map_while(Result::ok) {
+                let _ = to.send(serde_json::from_str(&line).unwrap_or_default());
+            }
+        });
+        let mut tools = Self { child, said };
+        tools.ask(
+            "initialize",
+            serde_json::json!({"protocolVersion": "2025-06-18", "capabilities": {},
+                               "clientInfo": {"name": "rally-e2e", "version": "0"}}),
+        );
+        tools
+    }
+
+    fn ask(&mut self, method: &str, params: serde_json::Value) -> serde_json::Value {
+        use std::io::Write;
+        let to = self.child.stdin.as_mut().unwrap();
+        let ask =
+            serde_json::json!({"jsonrpc": "2.0", "id": method, "method": method, "params": params});
+        writeln!(to, "{ask}").unwrap();
+        loop {
+            let limit = std::time::Duration::from_secs(40);
+            let said = self
+                .said
+                .recv_timeout(limit)
+                .expect("no answer from the tools");
+            if said["id"] == method {
+                return said;
+            }
+        }
+    }
+
+    /// Sends once the other session has joined.
+    fn send(&mut self, to: &str, body: &str) {
+        let mut last = serde_json::Value::Null;
+        for _ in 0..20 {
+            last = self.ask(
+                "tools/call",
+                serde_json::json!({"name": "send_message", "arguments": {"to": to, "body": body}}),
+            );
+            if last["result"]["content"][0]["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("message_id"))
+            {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+        panic!("it couldn't send: {last}");
+    }
+}
+
+impl Drop for Tools {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// The ports a process listens on.
+fn listens_on(pid: &str) -> Vec<String> {
+    let out = Command::new("ss").arg("-ltnpH").output().unwrap();
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|line| line.contains(&format!("pid={pid},")))
+        .map(|line| line.split_whitespace().nth(3).unwrap().to_owned())
+        .collect()
+}
+
+/// The first line a caller with no token gets, over plain HTTP.
+fn asked_plainly(at: &str, request: &str) -> String {
+    use std::io::{Read, Write};
+    let mut to = std::net::TcpStream::connect(at).unwrap();
+    to.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .unwrap();
+    let _ = write!(
+        to,
+        "{request}\r\nHost: {at}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+    );
+    let mut got = Vec::new();
+    let _ = to.read_to_end(&mut got);
+    let got = String::from_utf8_lossy(&got).into_owned();
+    got.lines().next().unwrap_or_default().to_owned()
+}
+
+fn detail(set: &Set, name: &str) -> (bool, String) {
+    let health = set.health();
+    let part = health.iter().find(|part| part.name == name).unwrap();
+    (part.ok, part.detail.clone())
+}
+
+/// Every way in to our Marshal asks for a token that's only in its own file.
+#[test]
+fn no_one_gets_in_to_marshal_without_the_token_and_it_shows_nowhere() {
+    let scratch = Scratch::new();
+    let root = scratch.root("one");
+    let set = Stop(scratch.set("one"));
+    set.0.start().unwrap();
+    let own = OwnMarshal::of(&Home::at(&root));
+    let token = own.token().unwrap();
+    for who in ["watchman", "team-1"] {
+        set.0
+            .wiring(&rally::agent::Agent::Claude, who, true)
+            .unwrap();
+    }
+    assert_eq!(holding(&root, &token), [own.file("local-token")]);
+    let processes = pids(&root);
+    for (name, process) in processes.as_object().unwrap() {
+        for of in ["cmdline", "environ"] {
+            let text = std::fs::read(format!("/proc/{}/{of}", process["pid"])).unwrap();
+            let text = String::from_utf8_lossy(&text).into_owned();
+            assert!(!text.contains(&token), "{name}'s {of} has it");
+        }
+    }
+
+    // Someone with a token of their own, and what anyone may know: the ports, and the certificate.
+    let other = Home::at(scratch.root("other"));
+    let theirs = OwnMarshal::of(&other);
+    std::fs::create_dir_all(theirs.file("")).unwrap();
+    std::fs::write(theirs.file("local-token"), "made-up\n").unwrap();
+    std::fs::copy(own.file("tls-pin"), theirs.file("tls-pin")).unwrap();
+    let at = |name: &str| ports(&root)[name].as_str().unwrap().to_owned();
+    own.takes_messages(&at("messages")).unwrap();
+    own.takes_hooks(&at("hooks")).unwrap();
+    for refused in [
+        theirs.takes_messages(&at("messages")),
+        theirs.takes_hooks(&at("hooks")),
+    ] {
+        let why = refused.unwrap_err();
+        assert!(why.contains("refused Rally's token"), "{why}");
+    }
+    // The two it shows and the two behind them.
+    let listening = listens_on(&processes["messages"]["pid"].to_string());
+    let real = std::env::var_os("RALLY_TEST_MARSHAL_BIN").is_some();
+    assert_eq!(listening.len(), if real { 4 } else { 3 }, "{listening:?}");
+    for at in listening {
+        for request in [
+            "GET /myko HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade",
+            "POST /hook/prompt-submit HTTP/1.1",
+        ] {
+            let said = asked_plainly(&at, request);
+            assert!(
+                ["", "HTTP/1.1 401 ", "HTTP/1.1 404 ", "HTTP/1.1 405 "]
+                    .iter()
+                    .any(|no| if no.is_empty() {
+                        !said.starts_with("HTTP")
+                    } else {
+                        said.starts_with(no)
+                    }),
+                "{at} answered {request:?} with {said:?}"
+            );
+        }
+    }
+}
+
+/// What went wrong is said apart, and nothing is started, or left, open instead.
+#[test]
+fn a_token_that_cant_be_used_is_said_in_plain_words() {
+    let scratch = Scratch::new();
+    let root = scratch.root("one");
+    let set = Stop(scratch.set("one"));
+    set.0.start().unwrap();
+    let file = OwnMarshal::of(&Home::at(&root)).file("local-token");
+    let kept = std::fs::read_to_string(&file).unwrap();
+    let mode = |mode| {
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let before = pids(&root);
+
+    mode(0o000);
+    let (ok, why) = detail(&set.0, "messages");
+    assert!(
+        !ok && why.starts_with("Rally can't read its Marshal token"),
+        "{why}"
+    );
+    assert_eq!(set.0.start().unwrap_err(), why);
+    let agent = rally::agent::Agent::Claude;
+    assert_eq!(set.0.wiring(&agent, "team-1", false).unwrap_err(), why);
+    assert_eq!(pids(&root), before, "the agents it let in still use it");
+    mode(0o600);
+    assert!(detail(&set.0, "messages").0);
+
+    std::fs::write(&file, "another\n").unwrap();
+    let (ok, why) = detail(&set.0, "messages");
+    assert!(!ok && why.contains("refused Rally's token"), "{why}");
+    assert_eq!(set.0.start().unwrap_err(), why);
+    assert_eq!(set.0.restart("messages").unwrap_err(), why);
+    assert_eq!(
+        pids(&root),
+        before,
+        "agents with the old token still use it"
+    );
+    std::fs::write(&file, &kept).unwrap();
+
+    set.0.stop().unwrap();
+    mode(0o000);
+    let why = set.0.start().unwrap_err();
+    assert!(
+        why.starts_with("Rally can't read its Marshal token"),
+        "{why}"
+    );
+    assert!(pids(&root)["messages"].is_null());
+    mode(0o600);
+    set.0.start().unwrap();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), kept);
+}
+
+/// 0.1.0's Marshal asked for no token, and agents that were opened with it have none.
+#[test]
+fn a_marshal_an_older_rally_started_is_left_alone_until_a_stop() {
+    let scratch = Scratch::new();
+    let root = scratch.root("one");
+    let set = Stop(scratch.set("one"));
+    set.0.start().unwrap();
+    // As 0.1.0 wrote it.
+    let file = root.join("parts/parts.json");
+    let mut written: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    written.as_object_mut().unwrap().remove("messages_ask");
+    std::fs::write(&file, written.to_string()).unwrap();
+    let before = pids(&root);
+
+    let said = rally::parts::OPEN_MARSHAL;
+    assert_eq!(detail(&set.0, "messages"), (false, said.to_owned()));
+    assert_eq!(set.0.start().unwrap_err(), said);
+    for part in ["messages", "viewer", "database"] {
+        assert_eq!(set.0.restart(part).unwrap_err(), said);
+    }
+    let agent = rally::agent::Agent::Claude;
+    assert_eq!(set.0.wiring(&agent, "team-1", false).unwrap_err(), said);
+    let none = rally::view::Settings::default();
+    let (_, notes) = set.0.dashboard(&none, false).unwrap();
+    assert!(notes.is_empty(), "it's as it was: {notes:?}");
+    assert_eq!(set.0.dashboard(&none, true).unwrap_err(), said);
+    assert_eq!(pids(&root), before);
+
+    set.0.stop().unwrap();
+    set.0.start().unwrap();
+    assert!(all_ok(&set.0), "{:?}", set.0.health());
+}
+
+/// Needs the real Marshal: a message each way by an agent's tools, its hooks and `rally`, for someone whose own
+/// Marshal Rally's must not be mixed up with, and one that waits in Postgres through a restart.
+#[test]
+fn agents_hear_each_other_and_a_restart_loses_nothing() {
+    if no_real_marshal() {
+        return;
+    }
+    let scratch = Scratch::new();
+    let root = scratch.root("one");
+    let set = Stop(scratch.set("one"));
+    set.0.start().unwrap();
+    let ids = [
+        "e2e00011-0000-4000-8000-000000000001",
+        "e2e00011-0000-4000-8000-000000000002",
+    ];
+    let [watchman, team] = ids;
+    let agent = |who: &str, id: &str, what: AsAgent| as_agent(&scratch, &set.0, who, id, what);
+    let event = |id: &str, name: &str| {
+        serde_json::json!({"session_id": id, "hook_event_name": name, "cwd": scratch.dir.path(),
+                           "source": "startup", "prompt": "go on"})
+        .to_string()
+    };
+    let mut tools = [("watchman", watchman), ("team-1", team)].map(|(who, id)| {
+        told(
+            agent(who, id, AsAgent::Hook("SessionStart")),
+            &event(id, "SessionStart"),
+        );
+        Tools::start(agent(who, id, AsAgent::Tools))
+    });
+    let hears = |who: &str, id: &str| {
+        told(
+            agent(who, id, AsAgent::Hook("UserPromptSubmit")),
+            &event(id, "UserPromptSubmit"),
+        )
+    };
+
+    tools[0].send(team, "from the watchman's tools");
+    let heard = hears("team-1", team);
+    assert!(heard.contains("from the watchman's tools"), "{heard}");
+    tools[1].send(watchman, "from the team's tools");
+    let heard = hears("watchman", watchman);
+    assert!(heard.contains("from the team's tools"), "{heard}");
+    let roster = told(agent("team-1", team, AsAgent::Rally(&["roster"])), "");
+    assert!(
+        roster.contains(watchman) && roster.contains(team),
+        "{roster}"
+    );
+
+    let own = OwnMarshal::of(&Home::at(&root));
+    let (token, pin) = (own.token().unwrap(), own.pin().unwrap());
+    tools[0].send(team, "sent before the restart");
+    set.0.restart("messages").unwrap();
+    assert_eq!((own.token().unwrap(), own.pin().unwrap()), (token, pin));
+    let heard = hears("team-1", team);
+    assert!(heard.contains("sent before the restart"), "{heard}");
+    // The tools that were open all along find it again.
+    tools[1].send(watchman, "sent after the restart");
+    let heard = hears("watchman", watchman);
+    assert!(heard.contains("sent after the restart"), "{heard}");
 }
 
 fn no_real_marshal() -> bool {
@@ -857,13 +1261,12 @@ fn the_watchman_hears_when_its_check_is_due() {
     let home = Home::at(&root);
     let set = Stop(scratch.set("one"));
     set.0.start().unwrap();
-    let marshal = format!("ws://{}", ports(&root)["messages"].as_str().unwrap());
     let look = |minutes: i64| {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_millis() as i64;
-        rally::checks::look(&home, &marshal, now + minutes * 60_000).unwrap()
+        rally::checks::look(&home, now + minutes * 60_000).unwrap()
     };
     // Its session takes a moment to join.
     let sent_after = |minutes: i64, before: Option<&rally::checks::Last>| {
@@ -914,7 +1317,6 @@ fn the_lamplighter_hears_that_memory_ran_short() {
     let home = Home::at(&root);
     let set = Stop(scratch.set("one"));
     set.0.start().unwrap();
-    let marshal = format!("ws://{}", ports(&root)["messages"].as_str().unwrap());
     let id = "e2e00328-0000-4000-8000-000000000328";
     let lamplighter = Listening::start(&scratch, &set.0, &root, "lamplighter", id);
     let open = [
@@ -929,7 +1331,7 @@ fn the_lamplighter_hears_that_memory_ran_short() {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap();
-        rally::checks::look(&home, &marshal, now.as_millis() as i64).unwrap()
+        rally::checks::look(&home, now.as_millis() as i64).unwrap()
     };
     look();
     let file = root.join("parts/checks.json");

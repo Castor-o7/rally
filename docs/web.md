@@ -106,6 +106,11 @@ in a private file beside the key (`web-key.sessions`), and read back at start, s
 works. A session lasts 14 days from its sign-in, checked on every request and at start, and only the newest 32 are
 kept. Sessions made under another key are dropped at start, and `--new-key` removes the file.
 
+`rally view` opens the browser at the bare address instead, and prints a code to paste into the page. The address would
+be on the browser's command line, which any account on the computer can read. A code to paste lasts 10 minutes. The
+viewer gives one only when asked for it by a header, `X-Rally-To-Paste`, which older viewers ignore. `rally view
+--no-open` and `rally web --login` still print the address, whose code lasts a minute.
+
 It needs `gh` signed in to read roadmap files, and reads them every 5 minutes. The ledger and roster are read
 every 30 seconds.
 
@@ -478,11 +483,15 @@ why.
 ## What protects it
 
 - **Loopback only.** It refuses any other address. Viewing from a phone is RAL-34, with its own review.
+- **Only your own account, on Linux.** The kernel lists which account owns each local connection, and the viewer closes
+  any that isn't its own account's. Cookies go to every port of 127.0.0.1, so another account can be sent one; it can't
+  use it. A viewer that `rally` started also takes a new port at each start, since a page another account left open on
+  the old one would count as the viewer's. On a system without such a list, every account can connect.
 - **Only a signed-in browser.** Every request needs a session cookie, HttpOnly and SameSite=Strict, so a script
   can't read it and another site's request doesn't carry it. Without one, the answer is 401 and nothing else.
 - **The key never travels in a URL.** It's 32 random bytes in a file only your account can read (a key file
   others can read is refused). `rally web --login` sends it over loopback in a header, never in its arguments,
-  for a one-time code: single use, a minute long, held only in memory. A session is a random value, not the
+  for a one-time code: single use, a minute long (10 for one to paste), held only in memory. A session is a random value, not the
   key, and holds only while the key it was made under is still in the file. No response or printed line
   carries the key, and keys, codes and sessions are compared in constant time.
 - **Only pressing Sign in spends a code.** `GET /?code=…` answers a page with one form, which posts the code
@@ -520,8 +529,8 @@ why.
 - Any program running as your account can read the key file, and so sign in, and so tick an inbox item off as the
   operator; the record says it was ticked in the viewer and names the machine's credential, so it's declared, not
   proof it was him (the operator's choice, 2026-11-13: see [inbox.md](inbox.md)). Other accounts on the machine
-  can't. A one-time code does appear in the address you open, so in that browser's history and briefly in the
-  arguments the browser starts with, but it's spent once used and dead after a minute.
+  can't. A code in an address you open yourself, from `--no-open` or `--login`, is in that browser's history, and in the
+  arguments the browser starts with if you give it there. It's spent once used and dead after a minute.
 - Before it's reachable beyond this machine, it needs an adversarial review by someone other than its author,
   as RAL-29 says. RAL-34, viewing from a phone, depends on that.
 - Agents' text can still mislead a reader: it can't run, but it can say anything.

@@ -27,6 +27,8 @@ use myko::client::MykoClient;
 use myko::prelude::Gettable as _;
 use serde_json::{Value, json};
 
+use crate::own_marshal::OwnMarshal;
+
 /// The name `RALLY_ROSTER_FROM` gives this source: not a command, but Rally reading Marshal's daemon.
 pub const SOURCE: &str = "marshal";
 
@@ -238,13 +240,33 @@ pub fn send(command: &str, to: &str, body: &str) -> Sent {
 
 /// [`send`], through the daemon at `address`.
 pub fn send_from(address: &str, command: &str, to: &str, body: &str) -> Sent {
+    send_through(OwnMarshal::from_env().as_ref(), address, command, to, body)
+}
+
+/// [`send`], through Rally's `own` Marshal.
+pub fn send_by(own: &OwnMarshal, command: &str, to: &str, body: &str) -> Sent {
+    match own.address() {
+        Ok(address) => send_through(Some(own), &address, command, to, body),
+        Err(why) => Sent::NotHere(why),
+    }
+}
+
+fn send_through(
+    own: Option<&OwnMarshal>,
+    address: &str,
+    command: &str,
+    to: &str,
+    body: &str,
+) -> Sent {
     let state_dir = std::env::var_os("RALLY_STATE_DIR")
         .map(PathBuf::from)
         .or_else(|| {
             std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state/rally"))
         })
         .unwrap_or_else(|| PathBuf::from("/"));
-    send_at(
+    let dial = Dial::prepare_with(own, address, SEND_LIMIT);
+    send_on(
+        dial,
         address,
         &service_id(command),
         &state_dir.to_string_lossy(),
@@ -254,9 +276,10 @@ pub fn send_from(address: &str, command: &str, to: &str, body: &str) -> Sent {
     )
 }
 
-/// Whether session `to` hasn't read `message` yet, by the daemon at `address`.
-pub fn unread_at(address: &str, message: &str, to: &str, limit: Duration) -> Result<bool, String> {
-    let dial = Dial::prepare(address, limit)?;
+/// Whether session `to` hasn't read `message` yet, by Rally's `own` Marshal.
+pub fn unread(own: &OwnMarshal, message: &str, to: &str, limit: Duration) -> Result<bool, String> {
+    let address = &own.address()?;
+    let dial = Dial::prepare_with(Some(own), address, limit)?;
     marshal_entities::link();
     let until = Instant::now() + limit;
     let client = MykoClient::new_with_auto_reconnect(false);
@@ -286,7 +309,20 @@ pub fn unread_at(address: &str, message: &str, to: &str, limit: Duration) -> Res
 
 /// [`send`] to the daemon at `address`, as the session `id` started in `cwd`, within `limit`.
 pub fn send_at(address: &str, id: &str, cwd: &str, to: &str, body: &str, limit: Duration) -> Sent {
-    let dial = match Dial::prepare(address, limit) {
+    let dial = Dial::prepare(address, limit);
+    send_on(dial, address, id, cwd, to, body, limit)
+}
+
+fn send_on(
+    dial: Result<Dial, String>,
+    address: &str,
+    id: &str,
+    cwd: &str,
+    to: &str,
+    body: &str,
+    limit: Duration,
+) -> Sent {
+    let dial = match dial {
         Ok(dial) => dial,
         Err(why) => return Sent::NotHere(why),
     };
@@ -961,7 +997,23 @@ impl Dial {
     /// first connection is the real one, so the daemon's TLS front logs nothing for a probe, and
     /// [`Self::explain`] says why when it fails. `Err` says what's missing, naming what to fix.
     fn prepare(address: &str, limit: Duration) -> Result<Self, String> {
-        Self::prepare_from(address, limit, &marshal_tls::Sources::system())
+        Self::prepare_with(OwnMarshal::from_env().as_ref(), address, limit)
+    }
+
+    /// With `own`, the Marshal Rally started: it's asked first whether it takes the token, since a refusal
+    /// through the tunnel only looks like no answer. A Marshal that asks for none is never settled for.
+    fn prepare_with(
+        own: Option<&OwnMarshal>,
+        address: &str,
+        limit: Duration,
+    ) -> Result<Self, String> {
+        let Some(own) = own else {
+            return Self::prepare_from(address, limit, &marshal_tls::Sources::system());
+        };
+        let (authority, _) = marshal_tls::split_wss(address)
+            .ok_or_else(|| format!("{address} isn't an address of Rally's own Marshal"))?;
+        own.takes_messages(&authority)?;
+        own.with_sources(|sources| Self::prepare_from(address, limit, sources))?
     }
 
     fn prepare_from(

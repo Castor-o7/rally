@@ -13,3 +13,7 @@ h1 { margin: 0; font-size: 34px; font-weight: 400; }
 p { margin: 0; max-width: 340px; color: var(--dim); }
 button { padding: 11px 24px; border: 0; border-radius: 10px; background: var(--light); color: var(--on); font: inherit; font-size: 16px; cursor: pointer; }
 button:focus-visible { outline: 2px solid var(--ink); outline-offset: 3px; }
+.paste { display: flex; flex-direction: column; align-items: center; gap: 14px; }
+label { font-size: 17px; }
+input[type="text"] { width: min(420px, 80vw); box-sizing: border-box; padding: 11px 14px; border: 1px solid var(--dim); border-radius: 10px; background: transparent; color: var(--ink); font: 15px monospace; text-align: center; }
+input[type="text"]:focus-visible { outline: 2px solid var(--light); outline-offset: 2px; }

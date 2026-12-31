@@ -24,16 +24,13 @@ done
 exec sleep 300
 "#;
 
-/// Listens where Marshal would. tests/parts.rs tries the real one.
-const MARSHAL: &str = r#"#!/usr/bin/env python3
-import os, socket, time
-def listen(name):
-    host, port = os.environ[name].rsplit(":", 1)
-    return socket.create_server((host, int(port)))
-a, b = listen("MARSHAL_BIND"), listen("MARSHAL_HOOK_BIND")
-print("marshal-daemon listening on", os.environ["MARSHAL_BIND"], flush=True)
-time.sleep(600)
+/// A browser that only writes down what it was given.
+const BROWSER: &str = r#"#!/bin/sh
+echo "$*" >> "$STAND_IN_LOG.opened"
 "#;
+
+/// Listens where Marshal would. tests/parts.rs tries the real one.
+const MARSHAL: &str = include_str!("stand_in_marshal.py");
 
 struct Trial {
     dir: tempfile::TempDir,
@@ -50,6 +47,8 @@ impl Trial {
             ("claude", CLAUDE),
             ("marshal-daemon", MARSHAL),
             ("marshal-shim", MARSHAL),
+            ("xdg-open", BROWSER),
+            ("xterm", "#!/bin/sh\nexec sleep 300\n"),
         ] {
             let program = trial.path("bin").join(name);
             std::fs::write(&program, text).unwrap();
@@ -330,7 +329,7 @@ fn rally_starts_reattaches_begins_and_stops() {
     let until = Instant::now() + Duration::from_secs(20);
     let line = loop {
         let status = said(&trial.rally(&["status"]));
-        if let Some(line) = status.lines().find(|l| l.contains("stopped with an error")) {
+        if let Some(line) = status.lines().find(|l| l.contains("ended with an error")) {
             break line.to_owned();
         }
         assert!(Instant::now() < until, "{status}");
@@ -342,7 +341,7 @@ fn rally_starts_reattaches_begins_and_stops() {
     let words: Vec<&str> = typed.split(' ').skip(1).collect();
     assert!(trial.rally(&words).status.success());
     let status = said(&trial.rally(&["status"]));
-    assert!(!status.contains("stopped with an error"), "{status}");
+    assert!(!status.contains("ended with an error"), "{status}");
     assert!(!status.contains("team-3"), "{status}");
     assert_eq!(trial.starts(5).pop().unwrap()[0], "team-1");
 
@@ -461,15 +460,15 @@ fn after_a_stop_the_teams_come_back_and_a_changed_role_is_given_once() {
         trial.starts(before + 2);
         let status = said(&trial.rally(&["status"]));
         assert!(
-            status.contains("team-1, team-2 stopped with Rally")
-                && status.contains("`rally begin --teams-only --teams 2`"),
+            status.contains("team-1, team-2 stopped when Rally did")
+                && status.contains("start them again (`rally begin --teams-only --teams 2`)"),
             "{status}"
         );
         let begun = trial.rally(&["begin", "--teams-only", "--teams", "2"]);
         assert!(begun.status.success(), "{}", said(&begun));
         let starts = trial.starts(before + 4).split_off(before);
         assert!(
-            !said(&trial.rally(&["status"])).contains("stopped with Rally"),
+            !said(&trial.rally(&["status"])).contains("stopped when Rally did"),
             "they're back"
         );
         let stopped = trial.rally(&["stop"]);
@@ -550,7 +549,7 @@ fn after_a_stop_the_teams_come_back_and_a_changed_role_is_given_once() {
     trial.type_rally("six", "app");
     let last = trial.starts(20).split_off(18);
     assert!(!told(&last, "watchman").contains("team-1"), "{last:?}");
-    assert!(!said(&trial.rally(&["status"])).contains("stopped with Rally"));
+    assert!(!said(&trial.rally(&["status"])).contains("stopped when Rally did"));
 }
 
 /// Claude Code asks about a new folder in the Watchman's session, where the person is; until they
@@ -607,6 +606,16 @@ fn a_no_to_the_trust_question_says_what_to_do() {
         let rally = env!("CARGO_BIN_EXE_rally");
         typed(&format!("clear; {rally}; echo LEFT-{name}=$?"));
     };
+    let tmux = |args: &[&str]| {
+        let mut tmux = trial.command("tmux", "app");
+        tmux.arg("-S").arg(trial.path("h/sessions/tmux.sock"));
+        said(&tmux.args(args).output().unwrap())
+    };
+    let version = tmux(&["-V"]).trim().to_owned();
+    let sessions = || {
+        let format = "#{session_name} dead=#{pane_dead} status=[#{pane_dead_status}] signal=[#{pane_dead_signal}]";
+        tmux(&["list-panes", "-a", "-F", format])
+    };
     // Whether or not it calls a No an error.
     for status in ["1", "0"] {
         std::fs::write(trial.path("cc/no"), status).unwrap();
@@ -619,7 +628,18 @@ fn a_no_to_the_trust_question_says_what_to_do() {
             "1" => "closed before it began; type `rally`, and choose Yes",
             _ => "none of its agents. `rally` starts the agents",
         };
-        assert!(said.contains(wanted), "{said}");
+        // Ubuntu 24.04's tmux 3.4 sometimes keeps a session whose program ended with 0, dead and with no status: 14 of
+        // 300 on 2026-12-30, and none of 300 with 3.8 or with the 3.8b that Rally ships. What a person reads then is
+        // still right, so only there it's accepted.
+        let kept_by_3_4 = status == "0"
+            && version == "tmux 3.4"
+            && sessions().contains("watchman dead=1 status=[] signal=[]")
+            && said.contains("closed before it began; type `rally`, and choose Yes");
+        assert!(
+            said.contains(wanted) || kept_by_3_4,
+            "{said}\nThe sessions, by {version}:\n{}",
+            sessions()
+        );
         assert!(!said.contains("lamplighter   running"), "{said}");
     }
 
@@ -730,7 +750,10 @@ fn a_hidden_team_at_a_prompt_says_so() {
     let kinds = run("Notification", asked);
     assert!(kinds.split('|').any(|kind| kind == "permission_prompt"));
     let status = waits(true);
-    assert!(status.contains("stopped at a question for you"), "{status}");
+    assert!(
+        status.contains("waiting for your answer: it asked"),
+        "{status}"
+    );
     let mark = trial.path("h/parts/agents/team-1.waiting.json");
     let kept = std::fs::read_to_string(&mark).unwrap();
     assert!(!kept.contains("a-secret"), "{kept}");
@@ -1154,6 +1177,53 @@ fn an_agent_never_falls_back_to_the_person_s_own_pairing() {
     assert!(!said(&show(false)).contains("no pairing with its ledger"));
 }
 
+/// Whatever this account runs, tmux and the agents included, except Marshal's own shim, has no token to show.
+#[test]
+fn no_session_holds_marshal_s_token_and_an_older_one_isn_t_left_unheard() {
+    let trial = Trial::new();
+    trial.type_rally("one", "app");
+    trial.wait_for(&["lamplighter 0", "watchman 1"]);
+    let begin = || trial.rally(&["begin", "--teams-only", "--teams", "1"]);
+    assert!(begin().status.success(), "{}", said(&begin()));
+    trial.starts(3);
+    let own = rally::own_marshal::OwnMarshal::of(&rally::home::Home::at(trial.path("h")));
+    let token = own.token().unwrap();
+    let mut agents = 0;
+    for entry in std::fs::read_dir("/proc").unwrap().flatten() {
+        for of in ["cmdline", "environ"] {
+            // Another account's, or one that's gone.
+            let Ok(text) = std::fs::read(entry.path().join(of)) else {
+                continue;
+            };
+            let text = String::from_utf8_lossy(&text);
+            assert!(!text.contains(&token), "{}/{of}", entry.path().display());
+            agents += usize::from(of == "environ" && text.contains(own.config().to_str().unwrap()));
+        }
+    }
+    assert!(agents >= 3, "it looked at {agents} of Rally's processes");
+
+    // As if 0.1.0 had opened the Watchman, and its Marshal has gone since.
+    let found = Command::new("find")
+        .arg(trial.path("h/sessions"))
+        .args(["-name", "watchman.json"])
+        .output()
+        .unwrap();
+    let file = said(&found).trim().to_owned();
+    let mut started: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    started.as_object_mut().unwrap().remove("has_token");
+    std::fs::write(&file, started.to_string()).unwrap();
+    for refused in [begin(), trial.rally(&["restart", "messages"])] {
+        let words = said(&refused);
+        assert!(!refused.status.success(), "{words}");
+        assert!(
+            words.contains("watchman started with an older Rally"),
+            "{words}"
+        );
+        assert!(words.contains("`rally stop`, then `rally`"), "{words}");
+    }
+}
+
 #[test]
 fn begin_says_what_is_missing() {
     let trial = Trial::new();
@@ -1162,6 +1232,88 @@ fn begin_says_what_is_missing() {
         !out.status.success() && said(&out).contains("isn't running"),
         "{}",
         said(&out)
+    );
+}
+
+/// The code to sign in with is shown in the terminal, and never on the browser's command line.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_start_shows_the_dashboards_code_until_a_browser_is_signed_in() {
+    use std::io::{Read as _, Write as _};
+    let trial = Trial::new();
+    let settings = r#"{"teams": 2, "terminal": "xterm"}"#;
+    std::fs::write(trial.path("h/settings.json"), settings).unwrap();
+    let start = |terminal: &str| {
+        let folder = trial.path("app").display().to_string();
+        let begun = trial.outer(&[
+            "new-session",
+            "-d",
+            "-s",
+            terminal,
+            "-x",
+            "120",
+            "-y",
+            "40",
+            "-c",
+            &folder,
+            "env",
+            "DISPLAY=:9",
+            env!("CARGO_BIN_EXE_rally"),
+        ]);
+        assert!(begun.status.success(), "{}", said(&begun));
+    };
+    let screen = |name: &str| said(&trial.outer(&["capture-pane", "-p", "-J", "-t", name]));
+    let opened = || std::fs::read_to_string(trial.path("log.opened")).unwrap_or_default();
+
+    start("one");
+    let until = Instant::now() + Duration::from_secs(60);
+    while !screen("one").contains("Press Enter") {
+        assert!(Instant::now() < until, "{}", screen("one"));
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let shown = screen("one");
+    let code = shown
+        .lines()
+        .map(str::trim)
+        .find(|line| line.len() == 64 && line.chars().all(|c| c.is_ascii_hexdigit()))
+        .unwrap_or_else(|| panic!("no code: {shown}"))
+        .to_owned();
+    // The Lamplighter is there already, or the dashboard would say that it isn't running.
+    trial.wait_for(&["lamplighter 0", "watchman 0"]);
+    let given = opened();
+    let address = given.trim().strip_prefix("http://").unwrap();
+    let address = address
+        .strip_suffix('/')
+        .expect("the bare address")
+        .to_owned();
+    assert!(!given.contains("code"), "{given}");
+
+    let body = format!("code={code}");
+    let mut viewer = std::net::TcpStream::connect(&address).unwrap();
+    write!(
+        viewer,
+        "POST / HTTP/1.1\r\nHost: {address}\r\nOrigin: http://{address}\r\nContent-Length: {}\r\n\
+         Connection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    let mut reply = String::new();
+    viewer.read_to_string(&mut reply).unwrap();
+    assert!(reply.starts_with("HTTP/1.1 303"), "{reply}");
+    trial.outer(&["send-keys", "-t", "one", "Enter"]);
+    trial.wait_for(&["lamplighter 0", "watchman 1"]);
+
+    // The next start is on another port, opens the dashboard and asks for nothing.
+    assert!(trial.rally(&["stop"]).status.success());
+    trial.wait_for(&[]);
+    start("two");
+    trial.wait_for(&["lamplighter 0", "watchman 1"]);
+    let opened = opened();
+    let each: Vec<&str> = opened.lines().collect();
+    assert_eq!(each.len(), 2, "{opened}");
+    assert_ne!(
+        each[0], each[1],
+        "another account could have used the old port"
     );
 }
 

@@ -1,6 +1,6 @@
 [package]
 name = "rally"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 license = "AGPL-3.0-or-later"
 description = "A ledger of progress for a muster of agents."

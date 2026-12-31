@@ -43,7 +43,7 @@ const LANTERN: &str = include_str!("../web/lantern.html");
 const LANTERN_JS: &str = include_str!("../web/lantern.js");
 const LANTERN_CSS: &str = include_str!("../web/lantern.css");
 const SIGN_IN: &str = include_str!("../web/sign-in.html");
-const CODE_REFUSED: &str = include_str!("../web/code-refused.html");
+const PASTE_CODE: &str = include_str!("../web/paste-code.html");
 const SIGN_IN_CSS: &str = include_str!("../web/sign-in.css");
 
 /// A fingerprint of the page code this viewer serves (RAL-112): the first 16 hex digits of the
@@ -2414,7 +2414,7 @@ pub async fn serve(
         .with_state(app);
     listener.set_nonblocking(true)?;
     let listener = tokio::net::TcpListener::from_std(listener)?;
-    axum::serve(listener, router).await?;
+    axum::serve(crate::own_account::OwnOnly(listener), router).await?;
     Ok(())
 }
 
@@ -3096,6 +3096,10 @@ async fn guard(State(app): State<Arc<App>>, request: Request, next: Next) -> Res
     } else if request.uri().path() == "/sign-in.css" {
         // The one file served before signing in, since that page needs it. It's the same for everyone.
         page("text/css", SIGN_IN_CSS)
+    } else if matches!(request.uri().path(), "/" | "/board" | "/details")
+        && !signed_in(&app, request.headers())
+    {
+        paste_page("")
     } else if !signed_in(&app, request.headers()) {
         refused(
             StatusCode::UNAUTHORIZED,
@@ -3137,6 +3141,12 @@ const COOKIE: &str = "rally_view";
 
 /// Where `rally web --login` asks for a one-time code.
 pub const CODE_PATH: &str = "/api/code";
+
+/// The header that asks for a code to paste. A viewer that knows it says `to_paste`, and has the box.
+pub const TO_PASTE: &str = "x-rally-to-paste";
+
+/// How many times longer a code to paste works: 10 minutes, for someone's first start.
+const PASTED_LASTS: u32 = 10;
 
 /// The most codes held at once; the oldest go first.
 const MAX_HELD: usize = 64;
@@ -3206,8 +3216,18 @@ fn mint_code(app: &App, headers: &axum::http::HeaderMap) -> Response {
     if codes.len() >= MAX_HELD {
         codes.remove(0);
     }
-    codes.push((code.clone(), now + app.code_ttl));
-    Json(json!({"code": code, "expires_in_seconds": app.code_ttl.as_secs()})).into_response()
+    // One in an address can be on a command line, so it's kept short.
+    let to_paste = headers.contains_key(TO_PASTE);
+    let ttl = app.code_ttl * if to_paste { PASTED_LASTS } else { 1 };
+    codes.push((code.clone(), now + ttl));
+    let (key, at_ms) = (sha256_hex(&key), now_ms());
+    let sessions = app.sessions.lock().unwrap_or_else(|e| e.into_inner());
+    let signed_in = sessions.iter().any(|session| session.live(&key, at_ms));
+    Json(
+        json!({"code": code, "expires_in_seconds": ttl.as_secs(), "to_paste": to_paste,
+                "signed_in": signed_in}),
+    )
+    .into_response()
 }
 
 /// Marks the sign-in page's response, so `guard` gives it its own policy.
@@ -3238,17 +3258,27 @@ fn sign_in_page(offered: &str) -> Response {
         .into_response()
 }
 
-/// For a code that was used, has expired or is wrong: what to do, as a page like the one before it.
-fn code_refused() -> Response {
+/// For a browser that isn't signed in: a box for the code in the person's terminal, under why the last one failed.
+/// The code is pasted and never opened as an address, since any account on this computer can read the browser's
+/// command line.
+fn paste_page(refused: &str) -> Response {
     (
         StatusCode::UNAUTHORIZED,
         [(
             header::CONTENT_TYPE,
             HeaderValue::from_static("text/html; charset=utf-8"),
         )],
-        CODE_REFUSED,
+        axum::Extension(SignInPage),
+        PASTE_CODE.replace("{{REFUSED}}", refused),
     )
         .into_response()
+}
+
+/// For a code that was used, has expired or is wrong.
+fn code_refused() -> Response {
+    paste_page(
+        "<p role=\"alert\">That code didn't work. It was used already, is too old, or isn't whole.</p>\n",
+    )
 }
 
 /// The sign-in button's POST: a form body of `code=<code>`.
@@ -3264,7 +3294,12 @@ async fn sign_in_posted(app: &App, request: Request) -> Response {
     else {
         return (StatusCode::METHOD_NOT_ALLOWED, "this page is read-only").into_response();
     };
-    sign_in(app, offered)
+    // White space picked up with it, as a form sends it: a copy from a terminal can bring a line's end.
+    let mut code = offered.to_owned();
+    for space in ["%20", "%09", "%0A", "%0D", "%0a", "%0d"] {
+        code = code.replace(space, "+");
+    }
+    sign_in(app, code.trim_matches('+'))
 }
 
 /// Exchanges a one-time code for a session cookie, once, before it expires.
@@ -3309,7 +3344,9 @@ fn sign_in(app: &App, offered: &str) -> Response {
             );
         }
     }
-    let cookie = format!("{COOKIE}={session}; HttpOnly; SameSite=Strict; Path=/");
+    // With its age, so that closing the browser doesn't end it.
+    let age = SESSION_MAX_AGE_MS / 1000;
+    let cookie = format!("{COOKIE}={session}; HttpOnly; SameSite=Strict; Path=/; Max-Age={age}");
     match HeaderValue::from_str(&cookie) {
         Ok(cookie) => (
             StatusCode::SEE_OTHER,
@@ -3374,7 +3411,8 @@ fn load_sessions(file: &std::path::Path, key_file: &std::path::Path) -> Vec<Sess
         return Vec::new();
     };
     let now = now_ms();
-    let mut sessions: Vec<Session> = kept["sessions"]
+    // 0.1.0 kept its own under `sessions`. Another account could have seen those sign-ins' codes, so they end.
+    let mut sessions: Vec<Session> = kept["signed_in"]
         .as_array()
         .into_iter()
         .flatten()
@@ -3406,7 +3444,7 @@ fn save_sessions(file: &std::path::Path, sessions: &[Session]) -> Result<(), Str
                    "made_at_ms": session.made_at_ms})
         })
         .collect();
-    let text = serde_json::to_vec(&json!({"sessions": rows})).map_err(|e| e.to_string())?;
+    let text = serde_json::to_vec(&json!({"signed_in": rows})).map_err(|e| e.to_string())?;
     let mut temporary = file.as_os_str().to_os_string();
     temporary.push(".new");
     let temporary = std::path::PathBuf::from(temporary);
