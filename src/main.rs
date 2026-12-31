@@ -163,9 +163,12 @@ enum InboxAction {
 enum Command {
     /// Choose the agent, the number of teams and how Rally starts. It asks a few questions.
     Setup {
-        /// Take the usual answers and ask nothing.
+        /// Take the usual answers and ask nothing. It keeps the agent chosen before, or takes the one in --agent.
         #[arg(long)]
         yes: bool,
+        /// With --yes: the agent to use, claude or codex.
+        #[arg(long, requires = "yes")]
+        agent: Option<String>,
     },
     /// Add, replace or remove your agent's API key. It asks for the key, and shows nothing as you type.
     Key {
@@ -1598,8 +1601,10 @@ fn launcher(command: Option<&Command>, with_db: bool) -> Option<Result<(), Strin
         |act: &dyn Fn(&Home) -> Result<(), String>| Some(Home::from_env().and_then(|h| act(&h)));
     match command {
         None => run(&launch::start),
-        Some(Command::Setup { yes: true }) => run(&|home| setup::defaults(home).map(drop)),
-        Some(Command::Setup { yes: false }) => run(&|home| {
+        Some(Command::Setup { yes: true, agent }) => {
+            run(&|home| setup::defaults(home, agent.as_deref()).map(drop))
+        }
+        Some(Command::Setup { yes: false, .. }) => run(&|home| {
             if !launch::at_a_terminal() {
                 return Err("`rally setup` asks questions, so type it in a terminal; `rally setup --yes` takes the usual answers".to_owned());
             }

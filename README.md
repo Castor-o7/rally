@@ -315,8 +315,9 @@ Watchman and the Lamplighter among the teams with that note.
 
 **Where one agent is still assumed.** These are in the code today:
 
-- `agent` in `settings.json` is `claude` when it's absent, and `rally setup --yes` writes that without asking when no
-  agent was chosen. In setup's first question, Enter alone takes Claude Code when nothing was chosen before.
+- `agent` in `settings.json` means `claude` when it's absent, since 0.1.0 could leave it out. For someone new nothing is
+  assumed: setup's first question takes no Enter until an agent was chosen, and `rally setup --yes` refuses without
+  `--agent <name>`.
 - `rally init` writes to the `AGENTS.md` and `CLAUDE.md` it finds, and makes a `CLAUDE.md` when there is neither.
 - `rally session-start --hook` reads only the hook input and folders of Claude Code.
 
@@ -360,7 +361,7 @@ content security policy allows no inline script. See [docs/web.md](docs/web.md).
 
 ## Configuration
 
-`rally setup` asks the questions again (`rally setup --yes` takes the defaults and keeps the agents), and `rally key` adds,
+`rally setup` asks the questions again (`rally setup --yes` takes the defaults and keeps the agents; the first time it needs `--agent <name>`), and `rally key` adds,
 replaces or removes an API key. Sessions read the answers when they start, so `rally stop` and then `rally` puts either
 change in every session.
 

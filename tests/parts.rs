@@ -1108,12 +1108,20 @@ fn stopping_setup_says_so_and_keeps_the_answers_and_a_key_can_be_changed() {
     let scratch = Scratch::new();
     let root = scratch.root("one");
     let home = Home::at(&root);
+    // Before an agent is chosen there's nothing to keep, and the next time none is taken for theirs (RAL-369).
+    let turns = ["number > ", "\\n", "number > ", "q\\n"];
+    let shown = typed(&scratch, &root, &turns, &[]);
+    assert!(
+        shown.contains("Rally hasn't started. Type `rally`"),
+        "{shown}"
+    );
+    assert!(!root.join("setup-unfinished").exists());
     // Ctrl+D, q, and Ctrl+C where typing is hidden.
     for (turns, args) in [
         (
             &[
-                "1 > ",
-                "\\n",
+                "number > ",
+                "1\\n",
                 "no key > ",
                 "\\n",
                 "window > ",
@@ -1199,8 +1207,8 @@ fn an_agents_key_is_found_in_its_own_file_only() {
     let set = Stop(scratch.set("one"));
     let key = format!("{MADE_UP}\\n");
     let turns = [
-        "1 > ",
-        "\\n",
+        "number > ",
+        "1\\n",
         "no key > ",
         &key,
         "window > ",
