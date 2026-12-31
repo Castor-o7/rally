@@ -322,8 +322,8 @@ records:
 - An instruction belongs to the role, so it also shows when Rally is started in another project. It then names the project it
   was given in, by its folder's name: "29 December, in shop". This may change.
 
-0.1.1 can read and write the same ledger. It lists an instruction as a grant with the scope `instruction in <project>`, and shows the
-Watchman and the Lamplighter among the teams with that note.
+0.1.1 and 0.2.0 can read and write the same ledger. They list an instruction as a grant with the scope
+`instruction in <project>`, and show the Watchman and the Lamplighter among the teams with that note.
 
 **Where one agent is still assumed.** These are in the code today:
 
