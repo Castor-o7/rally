@@ -9,12 +9,13 @@
 <link rel="stylesheet" href="/sign-in.css">
 </head>
 <body>
+<main>
 <h1>Rally</h1>
 <form method="post" action="/">
 <input type="hidden" name="code" value="{{CODE}}">
-<button type="submit" autofocus>Open the dashboard</button>
+<button type="submit" class="primary" autofocus>Sign in</button>
 </form>
-<p>This signs in this browser. The link works once, for one minute: after that, type <code>rally view</code> in a
-terminal for a new one.</p>
+<p>Signs in this browser. The link is valid once, for one minute. Run <code>rally view</code> for a new one.</p>
+</main>
 </body>
 </html>

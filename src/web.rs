@@ -37,14 +37,23 @@ use crate::views::UNTRUSTED_TEXT;
 
 const INDEX: &str = include_str!("../web/index.html");
 const APP_JS: &str = include_str!("../web/app.js");
-const APP_CSS: &str = include_str!("../web/app.css");
+const APP_CSS: &str = concat!(
+    include_str!("../web/base.css"),
+    include_str!("../web/app.css")
+);
 /// The main screen (RAL-282). The tables above are its details page.
 const LANTERN: &str = include_str!("../web/lantern.html");
 const LANTERN_JS: &str = include_str!("../web/lantern.js");
-const LANTERN_CSS: &str = include_str!("../web/lantern.css");
+const LANTERN_CSS: &str = concat!(
+    include_str!("../web/base.css"),
+    include_str!("../web/lantern.css")
+);
 const SIGN_IN: &str = include_str!("../web/sign-in.html");
 const PASTE_CODE: &str = include_str!("../web/paste-code.html");
-const SIGN_IN_CSS: &str = include_str!("../web/sign-in.css");
+const SIGN_IN_CSS: &str = concat!(
+    include_str!("../web/base.css"),
+    include_str!("../web/sign-in.css")
+);
 
 /// A fingerprint of the page code this viewer serves (RAL-112): the first 16 hex digits of the
 /// SHA-256 of its index page, script and stylesheet. The page is stamped with it and every status
@@ -4988,7 +4997,7 @@ mod tests {
     /// RAL-90: Verified, the state a story ends in, is green, and In review amber, in both schemes.
     #[test]
     fn the_status_colours_follow_meaning() {
-        for (verified, in_review) in [("#1baf7a", "#eda100"), ("#199e70", "#c98500")] {
+        for (verified, in_review) in [("#00c734", "#e68d00"), ("#167b26", "#9a5a00")] {
             assert!(
                 APP_CSS.contains(&format!("--s-verified: {verified};")),
                 "{verified}"
