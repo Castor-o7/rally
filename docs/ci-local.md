@@ -241,6 +241,10 @@ later ones (RAL-247). Now:
 - **A merge drops main's older heads that are still queued** (RAL-361), with the same status. One already running finishes, so
   main isn't left without a finished check on a day of many merges. A merge commit passed over this way has no result of its
   own: the newest head's check covers its change, and `run` (below) checks one by hand if that head fails.
+- **A release's commit is never passed over** (RAL-376). A main head that a tag points at, or that changes the version in
+  the root `Cargo.toml` from its first parent's, keeps its queued jobs when main moves on, and the log says once
+  "kept though main moved on: a release". If the runner can't tell (the mirror can't be fetched), the head is kept too.
+  0.2.0's commit lost its check this way on 2026-12-31, a minute after it merged.
 - **Two of a repository's checks can run side by side** (RAL-333). A line `rally/check 2` in `~/.config/ci-local.lanes` gives
   that job two lanes, up to 4. Each has a target directory of its own, `check` and `check+2`, so two commits never build in
   one. A second run starts only when its whole memory cap fits with a fifth of the computer's memory left, and never while
