@@ -606,6 +606,16 @@ fn a_no_to_the_trust_question_says_what_to_do() {
         let rally = env!("CARGO_BIN_EXE_rally");
         typed(&format!("clear; {rally}; echo LEFT-{name}=$?"));
     };
+    let tmux = |args: &[&str]| {
+        let mut tmux = trial.command("tmux", "app");
+        tmux.arg("-S").arg(trial.path("h/sessions/tmux.sock"));
+        said(&tmux.args(args).output().unwrap())
+    };
+    let version = tmux(&["-V"]).trim().to_owned();
+    let sessions = || {
+        let format = "#{session_name} dead=#{pane_dead} status=[#{pane_dead_status}] signal=[#{pane_dead_signal}]";
+        tmux(&["list-panes", "-a", "-F", format])
+    };
     // Whether or not it calls a No an error.
     for status in ["1", "0"] {
         std::fs::write(trial.path("cc/no"), status).unwrap();
@@ -618,7 +628,18 @@ fn a_no_to_the_trust_question_says_what_to_do() {
             "1" => "closed before it began; type `rally`, and choose Yes",
             _ => "none of its agents. `rally` starts the agents",
         };
-        assert!(said.contains(wanted), "{said}");
+        // Ubuntu 24.04's tmux 3.4 sometimes keeps a session whose program ended with 0, dead and with no status: 14 of
+        // 300 on 2026-12-30, and none of 300 with 3.8 or with the 3.8b that Rally ships. What a person reads then is
+        // still right, so only there it's accepted.
+        let kept_by_3_4 = status == "0"
+            && version == "tmux 3.4"
+            && sessions().contains("watchman dead=1 status=[] signal=[]")
+            && said.contains("closed before it began; type `rally`, and choose Yes");
+        assert!(
+            said.contains(wanted) || kept_by_3_4,
+            "{said}\nThe sessions, by {version}:\n{}",
+            sessions()
+        );
         assert!(!said.contains("lamplighter   running"), "{said}");
     }
 
