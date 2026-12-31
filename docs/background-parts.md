@@ -18,9 +18,9 @@ the checks that are due, the warnings of short memory or disk, or word that a te
 says both parts are ok.
 
 Everything is in `~/.rally`, or the folder `RALLY_HOME` names, and only your account can open it. The database listens on
-no port, only on a socket there. The others listen on this computer alone, on ports that were free. They keep
-them, except the viewer, which takes a new one at each start. So
-Rally can run beside a Postgres, a Marshal or another Rally you already have, and touches none of them.
+no port, only on a socket there. The others listen on this computer alone, on ports that were free. They keep them
+while they stay free, except the viewer, which takes a new one at each start. So Rally can run beside a
+Postgres, a Marshal or another Rally you already have, and touches none of them.
 
 - `parts/`: the data, the pairings and `parts.json`, which says what's running
 - `logs/`: a log for each part. One that passes 5 MB is moved to `<part>.log.1`, in place of the one before, so each
@@ -97,7 +97,7 @@ Nothing changes until the backup is restored into a new database and checked the
 the list as `before-` and the time, so the same command goes back to it. If Rally can't read what you had, it's kept as a
 database beside the restored one instead. These are never deleted for you.
 
-Claude Code asks you before it does this, whatever you said to `rally setup`. Whether another agent asks is up to its own
-settings.
+`rally setup` never lets an agent do this unasked. Whether it asks you is then up to that agent's own settings, Claude
+Code's included.
 
 On a new computer, copy the backups into `~/.rally/backups`, or give `--from` the folder of one.

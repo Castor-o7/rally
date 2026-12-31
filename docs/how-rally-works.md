@@ -28,7 +28,7 @@ each such item says so:
   with who and why (RAL-20).
 - **Track records as plain facts.** Each team's stories verified, stories sent back and what was missing, and
   problems reported, as counts and dates with no points or ranking (RAL-21).
-- **Progress for planning.** Per roadmap in the service's projects list, which is empty in the Rally that `rally`
+- **Progress for planning.** Per roadmap in the viewer's projects list, which is empty in the Rally that `rally`
   starts: stories in each state, ready ones with nothing blocking them, the blockers holding up the most stories, and
   ticks with no Verified behind them, never comparing teams (RAL-23).
 - **An outage stays visible.** Rally has no fallback board of its own. Entries a team kept elsewhere while the service
@@ -39,9 +39,10 @@ each such item says so:
 - **An access-controlled service with the ledger in Postgres.** Pinned TLS and a token per machine; every route
   refuses an unauthorized read or write (RAL-13). The ledger is kept as [myko](https://github.com/ignition-is-go/myko)
   entities in Postgres, behind Rally's service (RAL-39). A program that can reach that database as its role can still
-  write to it directly, as `--db` does. The service refuses writes when the disk has less than a set amount free
-  (RAL-36): 5 GiB by default, 512 MiB in the Rally that `rally` starts. Other programs can still fill the disk. See
-  [docs/service.md](service.md) for setting it up and for what a record proves about who wrote it.
+  write to it directly, past Rally's checks. `--db` can't while the service runs: it's refused. The service
+  refuses writes when the disk has less than a set amount free (RAL-36): 5 GiB by default, 512 MiB in the Rally that
+  `rally` starts. Other programs can still fill the disk. See [docs/service.md](service.md) for setting it up and
+  for what a record proves about who wrote it.
 - **Reads that can't change anything, and a viewer.** The API's reads can't change the ledger (RAL-25), and the
   viewer shows each roadmap's progress, labelled with what a tick means there, never merged with what the ledger
   has verified (RAL-37). The viewer writes two things for the
@@ -147,9 +148,9 @@ with each other. Rally tracks their work. Marshal took over from Muster, which w
 | **Question it answers** | Can I reach this agent, and is it alive? | What is it working on, and how far along is it? |
 | **Owns** | Messages, wake-ups, identity, roster, whether a session can be woken | Claims, work states, evidence, check-ins, history |
 
-The ledger, the service, the viewer and the `rally` commands on stories run without Marshal, as in "Try it". Starting
-agents by typing `rally` needs it, and so do the digest, wake-ups and `rally broadcast`. Marshal never depends on
-Rally. Marshal has to work the same with Rally down.
+The ledger, the service and the `rally` commands on stories run without Marshal, as in "Try it", and so does the
+viewer. Starting agents by typing `rally` needs it, and so do the digest, wake-ups and `rally broadcast`. Marshal
+never depends on Rally. Marshal has to work the same with Rally down.
 
 ## Rally and Levi
 
@@ -158,7 +159,7 @@ repository, in `refs/levi/events`, so a task's status follows from git history. 
 work like this:
 
 - **Levi says what the work is**, and who has claimed it. The operator has ruled that claims live in Levi. A project not
-  on Levi keeps its claims in Rally, and today that is every project Rally tracks.
+  on Levi keeps its claims in Rally, and on 2026-11-05 that was every project Rally tracked.
 - **Rally records what happened to it:** evidence, verification by a name other than the author's, team state,
   and a hash-chained history.
 
@@ -179,8 +180,8 @@ commands and to projects not on Levi is still to settle. See "Levi" in [docs/des
   valid, or a commit exists, can be decided by a program. Whether work meets its "done when" line can't, so
   Rally records who judged it and on what evidence. Every figure says which kind it is, observed, declared or
   verified, and they're never blended into one score.
-- **One view across projects,** on a service with a projects list. The Rally that `rally` starts has an empty one, and works
-  on one project at a time. The viewer shows each roadmap's progress beside what the ledger has verified,
+- **One view across projects,** where the viewer has a projects list. The Rally that `rally` starts has an empty one, and
+  works on one project at a time. The viewer shows each roadmap's progress beside what the ledger has verified,
   kept as separate figures, with where each came from and how fresh it is.
 
 ## Principles
