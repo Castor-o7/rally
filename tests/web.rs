@@ -1804,7 +1804,7 @@ fn the_main_screen_draws_the_open_rally() {
                 [row.cells[0].textContent, row.cells[1].textContent, row.cells[2].textContent, row.querySelector("small").textContent.split(" ")[0]]),
             middle: document.getElementById("middle").textContent,
             key: document.getElementById("key").textContent,
-            kept: localStorage.getItem("rally-lantern-view"),
+            kept: (document.cookie.split("; ").find((c) => c.startsWith("rally-lantern-view=")) || "").split("=")[1] || null,
         });
         const first = now();
         press("Table");
@@ -4639,6 +4639,98 @@ fn an_item_ticked_elsewhere_shows_ticked_and_a_late_click_is_never_red() {
     assert_eq!(probe["refused"]["cls"], "warning", "{seen}");
 }
 
+/// RAL-352: the viewer takes a new port at each start, and what the browser remembers outlasts that: the
+/// Lantern's table, and the folded inbox on Details. One browser goes from one viewer to
+/// another, on another port.
+#[test]
+fn what_the_browser_remembers_outlasts_a_new_port() {
+    let Some(chrome) = browser() else { return };
+    let rally = |db: &Database, dir: &std::path::Path| {
+        for args in [
+            &[
+                "open-rally",
+                "--name",
+                "Launch",
+                "--project",
+                "APP",
+                "--team",
+                "team-1",
+            ][..],
+            &[
+                "new-story",
+                "APP",
+                "--title",
+                "First",
+                "--roadmap",
+                "/dev/null",
+            ][..],
+        ] {
+            let status = on(db, dir)
+                .args(["--credential", "a1", "--as", "team-1"])
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "{args:?}");
+        }
+    };
+    let lantern = |last: &str| {
+        format!(
+            r##"(async () => {{
+        const until = Date.now() + 20000;
+        while (!document.querySelector(".switch") && Date.now() < until) await new Promise((r) => setTimeout(r, 50));
+        const seen = {{ port: location.port, chosen: Boolean(document.getElementById("stories")) }};
+        {last}
+        return seen;
+    }})()"##
+        )
+    };
+    let details = |last: &str| {
+        format!(
+            r##"(() => {{
+        const fold = document.getElementById("inbox-fold");
+        const seen = {{ port: location.port, chosen: fold.getAttribute("aria-expanded") === "false" }};
+        {last}
+        return seen;
+    }})()"##
+        )
+    };
+    for (page, choose, look) in [
+        (
+            "/",
+            lantern(r#"document.querySelector(".switch button:last-child").click();"#),
+            lantern(""),
+        ),
+        ("/details", details("fold.click();"), details("")),
+    ] {
+        let (first, second) = (
+            start_after("[]", None, 60, rally),
+            // A longer code, since it's used only after the first viewer's page.
+            start_after("[]", None, 300, rally),
+        );
+        let there = format!("http://{}{}", second.address, login(&second));
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), &look).unwrap();
+        let (ok, seen, stderr) = run_browser_env(
+            &first,
+            &chrome,
+            Some(&choose),
+            None,
+            None,
+            &[
+                ("RALLY_BROWSER_PAGE", page),
+                ("RALLY_BROWSER_MOVED_URL", &there),
+                ("RALLY_BROWSER_MOVED_PROBE", file.path().to_str().unwrap()),
+            ],
+        );
+        assert!(ok, "{seen}\n{stderr}");
+        nothing_of_the_browser_survives(&seen);
+        let (before, after) = (&seen["probe"], &seen["moved"]);
+        assert_eq!(before["chosen"], false, "{page}: {seen}");
+        assert_ne!(before["port"], after["port"], "{page}: {seen}");
+        assert_eq!(after["chosen"], true, "{page}: {seen}");
+    }
+}
+
 /// RAL-193, in the browser: the arrow beside the operator inbox's heading folds its panel away, by
 /// a button that says whether it's open; folded, the heading still gives the counts, the urgent one
 /// too, in the urgent colour; it stays folded across a reload, and unfolds again.
@@ -4663,7 +4755,7 @@ fn the_operator_inbox_folds_away_and_stays_folded_across_a_reload() {
         panelShown: document.getElementById("inbox").getBoundingClientRect().height > 0,
         heading: document.getElementById("inbox-title").textContent,
         urgent: document.getElementById("inbox-title").dataset.urgent,
-        stored: (() => { try { return localStorage.getItem("rally-inbox-folded"); } catch (e) { return "unreadable"; } })(),
+        stored: (document.cookie.split("; ").find((c) => c.startsWith("rally-inbox-folded=")) || "").split("=")[1] || null,
       });
       await wait(() => document.querySelectorAll("#inbox .inbox-item").length === 3);
     "##;
