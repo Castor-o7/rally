@@ -36,7 +36,7 @@ switch.
 | Platform | Linux x86_64 with glibc 2.31 or later. The code has macOS paths, but there is no macOS download |
 | Users | One person, one machine. The packaged service listens on loopback only |
 | Projects | One at a time, with one open rally, for each Rally home. While any session is open, `rally` typed in another folder opens the project already running |
-| Agents | Claude Code is supported. Any other command can be started, with [large gaps](#agents). Codex is refused |
+| Agents | Claude Code is supported. Codex can be chosen, but **nobody has run Rally with it yet**. Any other command can be started, with [large gaps](#agents) |
 | Shared machines | **0.1.0 is unsafe on one:** another account can read Rally's messages, send messages to the agents, and answer in the user's name. 0.1.1 closes this on Linux: see [Security](#security) |
 
 ## Install, run, remove
@@ -98,9 +98,10 @@ service, messages ─────────────── Unix socket ─>
 | `backups` | `rally keep-backups` | – | Copies the ledger once a day and rotates logs over 5 MB |
 | tmux | tmux 3.8b | Unix socket | One session for each agent, on a server separate from the user's own |
 
-- **Messages from `digest` and `checks`** reach Claude Code sessions only. With another agent, the digest, the scheduled
-  checks and the warnings of short memory or disk reach nobody. `rally status` marks both processes `NOT SENT`, says what
-  to ask the Watchman and the Lamplighter instead, and shows a shortage nobody was told of. The dashboard says it too.
+- **Messages from `digest` and `checks`** wake Claude Code sessions only. Codex has them when it next works. With
+  another command, the digest, the scheduled checks and the warnings of short memory or disk reach nobody. For both,
+  `rally status` marks the processes `NOT SENT`, says what to ask the Watchman and the Lamplighter instead, and shows
+  a shortage nobody was told of. The dashboard says it too.
 - **Ports** are picked from those free at the first start, kept in `~/.rally/parts/parts.json`, and reused.
   The viewer's is the exception: it changes at every start, so a bookmark doesn't last.
 - **Starting again** finds what is running and starts only what isn't. A process counts as Rally's only if both its pid
@@ -243,8 +244,8 @@ rally's live sessions, and `rally broadcast` sends to it. Marshal doesn't depend
 
 ## Agents
 
-For each agent, `rally` creates a tmux session, a pairing, a role file made from [`roles/`](roles/), and for Claude Code an
-MCP configuration and a settings file. The Watchman and the Lamplighter start in the project folder. Each team starts in
+For each agent, `rally` creates a tmux session, a pairing, a role file made from [`roles/`](roles/), for Claude Code an
+MCP configuration and a settings file, and for Codex the same as `-c` settings on its command line. The Watchman and the Lamplighter start in the project folder. Each team starts in
 `~/.rally/worktrees/<project>/team-N`, a detached worktree of the project's `HEAD`, made once and reused.
 A worktree shares the project's `.git`, so a team's branches and commits are in the user's repository at once. Files that
 Git ignores, such as `.env`, aren't in it.
@@ -252,17 +253,19 @@ Git ignores, such as `.env`, aren't in it.
 Starting order: the Watchman, then the Lamplighter once the Watchman's conversation has begun, then the teams when the
 Watchman runs `rally begin`.
 
-| | Claude Code | Another command |
-|---|---|---|
-| Started with | `claude --mcp-config … --settings … --append-system-prompt-file <role>` | The command from setup, with `{start}` replaced by a line naming the role file |
-| Receives messages, and is woken by them | Yes | No, including the digest, the scheduled checks and the warnings. `rally status` says so, and the user has to prompt it |
-| Continues its conversation after `rally stop` | Yes, with `--resume` | No. It starts a new one |
-| Stops at a permission prompt | Shown in `rally status` and on the dashboard, and sent to the Watchman | Not detected |
-| Sign-in checked before starting | Yes | No |
-| `rally` commands without a prompt | Set at setup | Up to that agent's own settings |
-| API key | Through `apiKeyHelper`, not in the environment | In the variable named at setup, so its child processes inherit it |
+| | Claude Code | Codex, from its documentation and not tried | Another command |
+|---|---|---|---|
+| Started with | `claude --mcp-config … --settings … --append-system-prompt-file <role>` | `codex --no-daemon -c mcp_servers.marshal=… -c hooks=…` and a line naming the role file | The command from setup, with `{start}` replaced by a line naming the role file |
+| Receives messages | Yes | When it next works, once the user trusts Rally's hooks with `/hooks` | No, including the digest, the scheduled checks and the warnings |
+| Is woken by them | Yes | No. `rally status` says so, and the user has to prompt it | No. `rally status` says so, and the user has to prompt it |
+| Continues its conversation after `rally stop` | Yes, with `--resume` | Yes, with `codex resume` | No. It starts a new one |
+| Stops at a permission prompt | Shown in `rally status` and on the dashboard, and sent to the Watchman | The same, through its `PermissionRequest` hook | Not detected |
+| Sign-in checked before starting | Yes | Yes | No |
+| `rally` commands without a prompt | Set at setup | Up to Codex's own settings | Up to that agent's own settings |
+| API key | Through `apiKeyHelper`, not in the environment | Not taken. It uses the user's own sign-in | In the variable named at setup, so its child processes inherit it |
 
-What Rally knows about Claude Code is in one data file, [`agents/claude.toml`](agents/claude.toml), in the format of
+What Rally knows about each is in one data file, [`agents/claude.toml`](agents/claude.toml) or
+[`agents/codex.toml`](agents/codex.toml), which lists what a first real run has to check, in the format of
 [docs/agent-files.md](docs/agent-files.md). Each role can run a different agent, set as `agents` in
 [`settings.json`](#configuration). A role whose agent is changed starts a new conversation: nothing is handed over yet but its role and what
 the ledger holds. `rally key` is for the agent in `agent` only.
@@ -270,8 +273,7 @@ the ledger holds. `rally key` is for the agent in `agent` only.
 The first time in a folder, Claude Code asks whether to trust it. A No closes the Watchman's session, and `rally` starts it
 again.
 
-Rally passes no flag that bypasses permission prompts, and types nothing into a session. `codex` is accepted in
-`settings.json` but refused at start.
+Rally passes no flag that bypasses permission prompts or the review of hooks, and types nothing into a session.
 
 ## Dashboard
 
@@ -308,7 +310,7 @@ answers when they start, so `rally stop` and then `rally` puts either change in 
 
 | `settings.json` | Values | Default |
 |---|---|---|
-| `agent` | `claude`, `other`: the agent of every role that isn't in `agents` | `claude` |
+| `agent` | `claude`, `codex`, `other`: the agent of every role that isn't in `agents` | `claude` |
 | `agent_command` | For `other`: the command, as an array of words | – |
 | `agent_key_variable` | For `other`: the variable it reads its API key from | – |
 | `agents` | Another agent for a role: `watchman`, `lamplighter` or `teams`, each with its own `agent`, `command` and `key_variable`. Setup doesn't ask for it yet | – |

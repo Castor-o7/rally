@@ -475,6 +475,35 @@ pub fn saw_prompt(home: &Home) -> Result<(), String> {
     prompts::saw(home, &who, std::io::stdin(), now_ms())
 }
 
+/// Notes the conversation of the agent this runs in, when it's one that names its own (RAL-348).
+pub fn saw_session(home: &Home) -> Result<(), String> {
+    use std::io::Read as _;
+    let who = std::env::var(AGENT_ENV).unwrap_or_default();
+    if !is_ours(&who) {
+        return Err("only one of Rally's own agents runs this".to_owned());
+    }
+    let mut told = String::new();
+    std::io::stdin()
+        .take(1024 * 1024)
+        .read_to_string(&mut told)
+        .map_err(|why| why.to_string())?;
+    let told: Value = serde_json::from_str(&told).map_err(|why| why.to_string())?;
+    // It becomes part of a file's name and of a command line.
+    let plain = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
+    let id = told["session_id"]
+        .as_str()
+        .filter(|id| id.starts_with(|c: char| c.is_ascii_alphanumeric()) && id.chars().all(plain))
+        .ok_or("that names no session")?;
+    let project = running(home)?.ok_or("Rally isn't running")?;
+    write(
+        &home
+            .sessions()?
+            .join(slug(&project))
+            .join(format!("{who}.id")),
+        id,
+    )
+}
+
 /// The prompt the agent in `session` is stopped at, if it can be seen.
 fn stopped_at(home: &Home, session: &Session, now_ms: i64) -> Option<prompts::Mark> {
     let mark = prompts::read(home, &session.name).filter(|_| !session.dead)?;
@@ -776,7 +805,12 @@ fn ensure(home: &Home, tmux: &Tmux, project: &Path, who: &str) -> Result<bool, S
         .map(|id| id.trim().to_owned())
         .filter(|id| agent.has_conversation(id));
     let resume = earlier.is_some();
-    let id = earlier.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    // One that names its own tells us once it has begun: see `saw_session`.
+    let ours_to_choose = !agent.names_its_own();
+    let id = earlier.unwrap_or_else(|| match ours_to_choose {
+        true => uuid::Uuid::new_v4().to_string(),
+        false => String::new(),
+    });
     // Kept for the day the person chooses that agent again.
     if can.receive || can.resume {
         write(&id_file, &id)?;
@@ -970,11 +1004,20 @@ pub fn unsent(home: &Home, who: &str) -> Option<&'static str> {
     let can = started_as(home, who).can();
     match can {
         _ if !can.receive => Some("agent can't be sent messages"),
+        _ if late_to_tell(home, who) => Some(
+            "agent hasn't told Rally which conversation is its own, so it can't be sent messages",
+        ),
         _ if !can.wake => {
             Some("agent isn't woken by messages, and has them only when it next works")
         }
         _ => None,
     }
+}
+
+/// Whether `who` has had time to begin, and Rally still doesn't know its conversation.
+fn late_to_tell(home: &Home, who: &str) -> bool {
+    let at_ms = started_as(home, who).at_ms;
+    at_ms > 0 && now_ms() - at_ms >= STARTING_MS && address(home, who).is_none()
 }
 
 fn is_ours(who: &str) -> bool {
@@ -1626,6 +1669,21 @@ mod tests {
         started(1_500);
         std::fs::write(start_file(&home).unwrap(), "2000").unwrap();
         assert!(!waits("team-1"));
+    }
+
+    /// RAL-348: one that names its own conversation can be sent nothing until its hook has said which it is.
+    #[test]
+    fn one_that_hasn_t_told_its_conversation_is_said() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().join("home"));
+        started_for_test(&home, &[WATCHMAN], r#"{"receive": true, "wake": true}"#);
+        assert_eq!(unsent(&home, WATCHMAN), None);
+        let ours = home.sessions().unwrap().join(slug(Path::new("/p/app")));
+        std::fs::write(ours.join("watchman.id"), "").unwrap();
+        assert!(unsent(&home, WATCHMAN).unwrap().contains("hasn't told"));
+        let text = json!({"hears": true, "to_paste": null, "at_ms": now_ms()}).to_string();
+        std::fs::write(ours.join("watchman.json"), text).unwrap();
+        assert_eq!(unsent(&home, WATCHMAN), None, "it's only starting");
     }
 
     /// An answer for one is recorded, and never tried again (RAL-290).

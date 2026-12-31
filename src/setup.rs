@@ -33,7 +33,7 @@ impl WayIn {
     fn now(home: &Home, agent: &Agent) -> Self {
         Self {
             signed_in: signed_in(agent, &run_tool),
-            kept: key::kept(home, agent.key_name()),
+            kept: agent.takes_key() && key::kept(home, agent.key_name()),
             in_shell: agent
                 .key_variable()
                 .and_then(std::env::var_os)
@@ -127,7 +127,7 @@ pub fn run(home: &Home, current: Option<Settings>) -> Result<Option<Settings>, S
         &mut out,
         if way_in.kept {
             "To replace or remove the API key, type `rally key`.\n"
-        } else if matches!(agent, Agent::Own(_)) {
+        } else if matches!(agent, Agent::Own(_)) || !agent.takes_key() {
             // It needs none, and `rally setup` is where that's changed.
             "\n"
         } else {
@@ -165,6 +165,13 @@ pub fn check_way_in(home: &Home) -> Result<(), String> {
 }
 
 fn no_way_in(agent: &Agent) -> String {
+    if !agent.takes_key() {
+        return format!(
+            "{} still needs a way in, so Rally hasn't started. Type `{}` to sign in. Then type `rally`.\n",
+            agent.name(),
+            agent.program()
+        );
+    }
     format!(
         "{} still needs a way in, so Rally hasn't started. Type `{}` to sign in, or `rally key` to \
          add a key. Then type `rally`.\n",
@@ -185,6 +192,11 @@ pub fn change_key(home: &Home) -> Result<(), String> {
         );
     }
     let (name, kept_as) = (agent.name(), agent.key_name());
+    if !agent.takes_key() {
+        return Err(format!(
+            "Rally can't give {name} an API key. It uses the account you're signed in to it with"
+        ));
+    }
     let kept = key::kept(home, kept_as);
     let mut out = std::io::stdout();
     say(
@@ -297,7 +309,7 @@ fn check_git(run: RunTool) -> Result<(), String> {
 fn signed_in(agent: &Agent, run: RunTool) -> Option<bool> {
     let check: Vec<&str> = agent.sign_in_check()?.iter().map(String::as_str).collect();
     match run(agent.program(), &check) {
-        Ok(Ran::Finished { printed, .. }) => agent.signed_in(&printed),
+        Ok(Ran::Finished { ok, printed }) => agent.signed_in(ok, &printed),
         _ => None,
     }
 }
@@ -398,6 +410,13 @@ impl Asking<'_> {
         let name = agent.name();
         let way_in = (here.way_in)(&agent);
         let taken = match agent {
+            Agent::Known(_) if !agent.takes_key() => {
+                self.say_question(&format!(
+                    "Rally can't give {name} an API key. Its sessions use the account you're signed in to it with,\n\
+                     so there's nothing to choose here.\n"
+                ))?;
+                Some(None)
+            }
             Agent::Known(_) => self.key(&agent, way_in)?,
             Agent::Own(_) => self.others_key(settings, way_in)?,
         };
@@ -459,7 +478,7 @@ impl Asking<'_> {
         settings.teams = teams;
         settings.teams_in = Some(place);
 
-        if matches!(agent, Agent::Own(_)) {
+        if !agent.takes_rules() {
             self.say_question(
                 "Agents record their work with `rally` commands. Whether yours asks you before each one is\n\
                  up to its own settings, so there's nothing to choose here.\n",
@@ -494,12 +513,19 @@ impl Asking<'_> {
 
     /// Which agent, and for another one its command. Kept in `settings` once it can be started.
     fn agent(&mut self, settings: &mut Settings, here: &Here) -> Result<Option<Agent>, String> {
+        let known: Vec<Agent> = Agent::all().collect();
+        let last = known.len() + 1;
+        let mut menu = String::from("Which agent do you use?\n");
+        for (at, agent) in known.iter().enumerate() {
+            let mark = if agent.tried() {
+                ""
+            } else {
+                " (not tried yet)"
+            };
+            menu += &format!("\x20 {}  {}{mark}\n", at + 1, agent.name());
+        }
         self.say_question(&format!(
-            "Which agent do you use?\n\
-                 \x20 1  {}\n\
-                 \x20 2  Codex (not ready yet)\n\
-                 \x20 3  Another one, started by a command you give",
-            Agent::default().name()
+            "{menu}\x20 {last}  Another one, started by a command you give"
         ))?;
         let apart: Vec<&str> = settings.agents.keys().map(|role| role.word()).collect();
         if !apart.is_empty() {
@@ -511,29 +537,27 @@ impl Asking<'_> {
                 ),
             )?;
         }
-        let shown = if settings.agent == OWN_COMMAND {
-            "3"
-        } else {
-            "1"
-        };
+        let now = known
+            .iter()
+            .position(|agent| agent.key_name() == settings.agent);
+        let shown = now.map_or(last, |at| at + 1).to_string();
         let choice = loop {
             say(self.out, &format!("Enter = {shown} > "))?;
             let Some(typed) = self.line()? else {
                 return Ok(None);
             };
-            match if typed.is_empty() { shown } else { &typed } {
-                "1" => break Agent::default().key_name().to_owned(),
-                "2" => say(
+            let typed = if typed.is_empty() { &shown } else { &typed };
+            match typed.parse() {
+                Ok(at) if at == last => break OWN_COMMAND.to_owned(),
+                Ok(at) if (1..last).contains(&at) => break known[at - 1].key_name().to_owned(),
+                _ => say(
                     self.out,
-                    "Rally doesn't work with Codex yet. Please choose 1 or 3.\n",
+                    &format!("Please type a number from 1 to {last}.\n"),
                 )?,
-                "3" => break OWN_COMMAND.to_owned(),
-                _ => say(self.out, "Please type 1 or 3.\n")?,
             }
         };
         say(self.out, "\n")?;
-        if choice != OWN_COMMAND {
-            let agent = Agent::default();
+        if let Some(agent) = Agent::known(&choice) {
             if !(here.runs)(&agent) {
                 return Err(format!(
                     "`{}` doesn't run here. Install {} from {}, then type `rally` to carry on.",
@@ -541,6 +565,22 @@ impl Asking<'_> {
                     agent.name(),
                     agent.install_from().unwrap_or_default()
                 ));
+            }
+            if !agent.tried() {
+                say(
+                    self.out,
+                    &format!(
+                        "Nobody has run Rally with {} yet. It's written from its documentation, so something may not\n\
+                         work, and your word on what does is welcome.\n",
+                        agent.name()
+                    ),
+                )?;
+            }
+            if !agent.gaps().is_empty() {
+                say(self.out, &cant(&agent))?;
+            }
+            if let Some(first) = agent.first_time() {
+                say(self.out, &format!("{}\n\n", first.trim()))?;
             }
             settings.agent = choice;
             return Ok(Some(agent));
@@ -1068,14 +1108,13 @@ mod tests {
 
     #[test]
     fn the_agent_is_claude_code_or_a_command_that_runs() {
-        let typed = "2\n4\n3\n\nmissing -x\nmy-agent 'a b\nMy-Agent -m \"a b\"\n\n\n\n";
+        let typed = "x\n4\n3\n\nmissing -x\nmy-agent 'a b\nMy-Agent -m \"a b\"\n\n\n\n";
         let (got, out) = asked_with(None, WayIn::default(), typed);
         assert!(got.finished && got.key.is_none(), "{out}");
         assert_eq!(got.settings.agent, OWN_COMMAND);
         assert_eq!(got.settings.agent_command, ["My-Agent", "-m", "a b"]);
         for says in [
-            "Rally doesn't work with Codex yet. Please choose 1 or 3.",
-            "Please type 1 or 3.",
+            "Codex (not tried yet)",
             "Please type the command",
             "`missing` doesn't run here. Check the spelling",
             "a quote in it is never closed",
@@ -1085,6 +1124,11 @@ mod tests {
         ] {
             assert_eq!(out.matches(says).count(), 1, "{says}: {out}");
         }
+        assert_eq!(
+            out.matches("Please type a number from 1 to 3.").count(),
+            2,
+            "{out}"
+        );
         // Asked again, Enter keeps it, and 1 goes back to Claude Code with the command remembered.
         let (again, out) = asked_with(Some(got.settings.clone()), WayIn::default(), "\n\n\n\n\n");
         assert!(again.finished && again.settings == got.settings, "{out}");
@@ -1095,6 +1139,39 @@ mod tests {
         let with_start = "3\nmy-agent {start}\n\n\n\n";
         let (_, out) = asked_with(None, WayIn::default(), with_start);
         assert!(!out.contains("has no {start}"), "{out}");
+    }
+
+    /// RAL-348: it can be chosen, and what isn't known or doesn't work is said before it is used.
+    #[test]
+    fn codex_is_offered_as_not_tried() {
+        // It has two questions fewer: no key, and no rules for commands.
+        let (got, out) = asked_with(None, SIGNED_IN, "2\n\n\n");
+        assert!(got.finished && got.key.is_none(), "{out}");
+        assert_eq!(got.settings.agent, "codex");
+        assert!(!got.settings.allow_rally_commands);
+        for says in [
+            "Nobody has run Rally with Codex yet.",
+            "Rally can't:\n  - wake it.",
+            "type /hooks in the Watchman's window",
+            "2 of 5. Rally can't give Codex an API key.",
+            "Codex session, and all of them use the account you're signed in to it with",
+            "5 of 5. Agents record their work",
+        ] {
+            assert_eq!(out.matches(says).count(), 1, "{says}: {out}");
+        }
+        let (again, _) = asked_with(Some(got.settings.clone()), SIGNED_IN, "\n\n\n");
+        assert_eq!(again.settings, got.settings, "Enter keeps it");
+        let codex = Agent::known("codex").unwrap();
+        assert!(!no_way_in(&codex).contains("rally key"));
+        for (exit, there) in [("0", true), ("1", false)] {
+            let run = |_: &str, _: &[&str]| {
+                Ok(Ran::Finished {
+                    ok: exit == "0",
+                    printed: String::new(),
+                })
+            };
+            assert_eq!(signed_in(&codex, &run), Some(there));
+        }
     }
 
     #[test]

@@ -88,9 +88,13 @@ pub struct Marshal<'a> {
     pub hooks: &'a str,
 }
 
-/// The files written for one agent's session, which it is started with, by the names its data file gives them.
+/// What's written for one agent's session, which it is started with, by the names its data file gives.
 #[derive(Clone, Debug, Default)]
-pub struct Files(pub BTreeMap<String, PathBuf>);
+pub struct Files {
+    pub paths: BTreeMap<String, PathBuf>,
+    /// What goes on the command line instead of in a file.
+    pub settings: BTreeMap<String, String>,
+}
 
 /// One start of one agent.
 pub struct Start<'a> {
@@ -228,10 +232,12 @@ impl Agent {
         ))
     }
 
-    /// What `printed`, the answer to [`Agent::sign_in_check`], says. `None`: it can't be told.
-    pub fn signed_in(&self, printed: &str) -> Option<bool> {
-        let field = &self.file()?.sign_in.as_ref()?.field;
-        serde_json::from_str::<Value>(printed).ok()?[field].as_bool()
+    /// What `printed`, the answer to [`Agent::sign_in_check`], says, or whether it ended well, `ok`. `None`: it can't be told.
+    pub fn signed_in(&self, ok: bool, printed: &str) -> Option<bool> {
+        match &self.file()?.sign_in.as_ref()?.field {
+            Some(field) => serde_json::from_str::<Value>(printed).ok()?[field].as_bool(),
+            None => Some(ok),
+        }
     }
 
     /// The variable whose key it uses before any other, ours included.
@@ -245,6 +251,35 @@ impl Agent {
             Self::Known(file) => &file.id,
             Self::Own(own) => &own.key_name,
         }
+    }
+
+    /// Whether Rally can give it an API key: one that a file describes says how, or it isn't asked for.
+    pub fn takes_key(&self) -> bool {
+        self.file().is_none_or(|file| {
+            let mut also = file.file.iter().flat_map(|written| &written.also);
+            also.any(|also| also.when == When::KeyKept)
+        })
+    }
+
+    /// Whether Rally can give it rules for the commands it may run without asking.
+    pub fn takes_rules(&self) -> bool {
+        self.file().is_some_and(|file| file.commands.is_some())
+    }
+
+    /// Whether it chooses its conversation's id itself, and tells Rally once it has begun.
+    pub fn names_its_own(&self) -> bool {
+        let conversations = self.file().and_then(|file| file.conversations.as_ref());
+        conversations.is_some_and(|conversations| conversations.names_its_own)
+    }
+
+    /// Whether someone has run Rally with the real program.
+    pub fn tried(&self) -> bool {
+        self.file().is_none_or(|file| file.tried)
+    }
+
+    /// What the person has to do the first time.
+    pub fn first_time(&self) -> Option<&str> {
+        self.file()?.first_time.as_deref()
     }
 
     /// What it's paid with when the person is signed in.
@@ -280,15 +315,16 @@ impl Agent {
                     match name {
                         "who" => Some(start.who.into()),
                         "role" => Some(start.role.into()),
-                        "read_role" => Some(first_message(start.role).into()),
+                        "read_role" => (!start.resume).then(|| first_message(start.role).into()),
+                        "resumed_line" => start.resume.then(|| start.line.into()),
                         "line" => Some(start.line.into()),
                         "other_folder" => start.other_folder.map(Into::into),
                         "new_id" => id(!start.resume),
                         "resumed_id" => id(start.resume),
-                        file => {
-                            let file = start.files.0.get(file.strip_prefix("file:")?)?;
-                            Some(file.into())
-                        }
+                        other => match other.split_once(':')? {
+                            ("file", slot) => start.files.paths.get(slot).map(Into::into),
+                            (_, slot) => start.files.settings.get(slot).map(Into::into),
+                        },
                     }
                 };
                 let group = |words: &Vec<String>| -> Option<Vec<OsString>> {
@@ -379,7 +415,11 @@ impl Agent {
         for written in &file.file {
             let path = dir.join(written.name.replace("{who}", who));
             write_whole(&path, &file.json(written, &filling, &holds))?;
-            files.0.insert(written.slot.clone(), path);
+            files.paths.insert(written.slot.clone(), path);
+        }
+        for setting in &file.setting {
+            let line = file.on_the_line(setting, &filling);
+            files.settings.insert(setting.slot.clone(), line);
         }
         Ok(files)
     }
@@ -460,10 +500,14 @@ mod tests {
 
     #[test]
     fn claude_code_is_started_as_it_always_was() {
-        let files = Files(BTreeMap::from([
+        let paths = BTreeMap::from([
             ("mcp".into(), "/a/mcp.json".into()),
             ("settings".into(), "/a/settings.json".into()),
-        ]));
+        ]);
+        let files = Files {
+            paths,
+            ..Files::default()
+        };
         let mut start = Start {
             who: "watchman",
             files: &files,

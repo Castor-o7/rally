@@ -189,6 +189,9 @@ enum Command {
     /// Note that this agent is stopped at a prompt for the person. Its own hook runs this (RAL-330).
     #[command(hide = true)]
     SawPrompt,
+    /// Note which conversation is this agent's. Its own hook runs this, when it names its own (RAL-348).
+    #[command(hide = true)]
+    SawSession,
     /// Become Marshal's shim, on the Marshal Rally started. The agents' sessions run this themselves.
     #[command(hide = true)]
     MarshalShim {
@@ -1622,6 +1625,7 @@ fn launcher(command: Option<&Command>, with_db: bool) -> Option<Result<(), Strin
             Ok(())
         }),
         Some(Command::SawPrompt) => run(&launch::saw_prompt),
+        Some(Command::SawSession) => run(&launch::saw_session),
         Some(Command::Attach { who }) => run(&|home| launch::attach_named(home, who.as_deref())),
         Some(Command::Status { json }) => run(&|home| {
             let mut status = launch::status(home)?;
@@ -5442,6 +5446,7 @@ fn run(cli: Cli, command: Command) -> Result<String, Box<dyn std::error::Error>>
         | Command::WithKey { .. }
         | Command::ReadKey { .. }
         | Command::SawPrompt
+        | Command::SawSession
         | Command::MarshalShim { .. }
         | Command::Attach { .. }
         | Command::Status { .. }

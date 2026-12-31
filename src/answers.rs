@@ -36,7 +36,7 @@ const QUESTION_CHARS: usize = 400;
 
 /// What an answer is not, said with each one sent.
 pub const NO_PERMISSION: &str =
-    "This answers that question only. It gives no permission in Claude Code.";
+    "This answers that question only. It doesn't answer a permission prompt.";
 
 /// How sending an answer to the team that asked went.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

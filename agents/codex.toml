@@ -1,0 +1,93 @@
+# What Rally knows about Codex, from its documentation as of 2026-12-31 and from Marshal's own Codex code. Nobody has run
+# Rally with it. A first real run has to show, at least:
+#   - that hooks and an MCP server given with `-c` are taken beside the person's own, and that trusting the hooks once
+#     lasts;
+#   - that a hook has the session's variables, RALLY_HOME, RALLY_AGENT and MARSHAL_BASE_URL;
+#   - that `codex resume <id> <prompt>` goes on with the prompt, and that `saved` below is where conversations are;
+#   - what `rally` commands need from its sandbox, which has no network unless the person's settings give it one;
+#   - which of `codex queue` and Marshal's `codex-run` should wake it. Until then it isn't woken.
+
+name = "Codex"
+program = "codex"
+tried = false
+install_from = "https://developers.openai.com/codex/cli"
+plan = "the account you're signed in to it with"
+first_time = """
+The first time, Codex warns that some hooks need review. They're Rally's: type /hooks in the Watchman's window and
+trust them, then type `rally stop` and `rally`. Without them, Rally can't send it messages, continue its conversation
+or see that it waits for you."""
+arguments = [
+  ["resume", "{resumed_id}"],
+  ["--no-daemon"], # A server shared with the person's own sessions wouldn't have this one's variables.
+  ["-c", "{setting:marshal}"],
+  ["-c", "{setting:hooks}"],
+  ["--add-dir", "{other_folder}"],
+  ["{read_role}"],
+  ["{resumed_line}"],
+]
+
+[can]
+receive = true
+wake = false
+resume = true
+say_begun = true
+say_waiting = true
+
+[trust]
+to_refuse = "saying no may have closed it"
+to_accept = "say yes"
+
+# It exits with 0 when signed in.
+[sign_in]
+check = ["login", "status"]
+
+[conversations]
+folder = "~/.codex"
+folder_variable = "CODEX_HOME"
+saved = "sessions/*/*/*/rollout-*{id}.jsonl"
+names_its_own = true
+
+[waiting]
+field = "hook_event_name"
+kinds = ["PermissionRequest"]
+
+# The person trusts a hook by its exact words. These are the same for every role and at every start, so they're asked once.
+[words]
+marshal = "{sh:rally} marshal-shim {sh:shim} codex-hook"
+quietly = ">/dev/null 2>&1 || true"
+own_mark = 'rm -f "$RALLY_HOME/parts/agents/$RALLY_AGENT.waiting.json"'
+
+[[setting]]
+slot = "marshal"
+key = "mcp_servers.marshal"
+json = '''
+{
+  "command": "{rally}",
+  "args": ["marshal-shim", "{shim}"],
+  "env": {"RALLY_HOME": "{home}", "MARSHAL_BASE_URL": "{hooks}", "MARSHAL_HARNESS": "codex"}
+}
+'''
+
+[[setting]]
+slot = "hooks"
+key = "hooks"
+json = '''
+{
+  "SessionStart": [{"hooks": [
+    {"type": "command", "timeout": 10, "command": "{marshal} session-start"},
+    {"type": "command", "timeout": 10, "command": "{sh:rally} saw-session {quietly}"},
+    {"type": "command", "timeout": 10, "command": "{own_mark} {quietly}"}
+  ]}],
+  "UserPromptSubmit": [{"hooks": [
+    {"type": "command", "timeout": 10, "command": "{marshal} prompt-submit"},
+    {"type": "command", "timeout": 10, "command": "{own_mark} {quietly}"}
+  ]}],
+  "PostToolUse": [{"hooks": [{"type": "command", "timeout": 10, "command": "{marshal} post-tool-use"}]}],
+  "PermissionRequest": [{"hooks": [{"type": "command", "timeout": 10, "command": "{sh:rally} saw-prompt {quietly}"}]}],
+  "Stop": [{"hooks": [{"type": "command", "timeout": 10, "command": "{own_mark} {quietly}"}]}],
+  "SessionEnd": [{"hooks": [
+    {"type": "command", "timeout": 3, "command": "{marshal} session-end"},
+    {"type": "command", "timeout": 3, "command": "{own_mark} {quietly}"}
+  ]}]
+}
+'''

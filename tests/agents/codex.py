@@ -1,0 +1,99 @@
+#!/usr/bin/env python3
+"""A stand-in for Codex in tests/conformance.rs, written from its documentation: nobody has compared it with the real one.
+It takes the options Rally may give and refuses any other, and runs the hooks and MCP server its settings name as if the
+person had trusted them. claude.py says what every stand-in does."""
+import json, os, subprocess, sys, time, tomllib, uuid
+from concurrent.futures import ThreadPoolExecutor
+
+HERE = os.environ["STAND_IN"]
+who = os.environ.get("RALLY_NAME", "?")
+
+
+def log(event, **more):
+    with open(os.path.join(HERE, "log"), "a") as out:
+        out.write(json.dumps({"who": who, "event": event, **more}) + "\n")
+
+
+words = sys.argv[1:]
+if words == ["--version"]:
+    sys.exit(print("codex 0 (stand-in)"))
+if words == ["login", "status"]:
+    sys.exit("Not logged in" if os.path.exists(os.path.join(HERE, "signed-out")) else 0)
+
+resumed = words[:1] == ["resume"]
+session = str(uuid.uuid4())
+if resumed:
+    session, words = words[1], words[2:]
+settings, rest = {}, []
+while words:
+    word = words.pop(0)
+    if word == "-c":
+        key, value = words.pop(0).split("=", 1)
+        into = settings
+        *path, last = key.split(".")
+        for name in path:
+            into = into.setdefault(name, {})
+        into[last] = tomllib.loads("value = " + value)["value"]
+    elif word == "--add-dir":
+        words.pop(0)
+    elif word == "--no-daemon":
+        pass
+    elif word.startswith("-"):
+        sys.exit(f"error: unexpected argument '{word}' found")
+    else:
+        rest.append(word)
+if len(rest) != 1:
+    sys.exit(f"error: one prompt is taken, not {len(rest)}")
+
+folder = os.path.join(os.environ.get("CODEX_HOME") or os.path.expanduser("~/.codex"), "sessions/2026/12/31")
+os.makedirs(folder, exist_ok=True)
+saved = os.path.join(folder, f"rollout-2026-12-31T00-00-00-{session}.jsonl")
+if resumed and not os.path.exists(saved):
+    sys.exit(f"error: no session {session}")
+
+
+def run(command, told):
+    done = subprocess.run(["sh", "-c", command], input=told, text=True, capture_output=True)
+    try:
+        return json.loads(done.stdout)["hookSpecificOutput"]["additionalContext"]
+    except (ValueError, KeyError):
+        return ""
+
+
+def fire(event, **more):
+    """Runs its hooks side by side, and gives what they'd have the model read."""
+    told = json.dumps({"session_id": session, "hook_event_name": event, "cwd": os.getcwd(), **more})
+    hooks = [one["command"] for group in settings["hooks"].get(event, []) for one in group["hooks"]]
+    with ThreadPoolExecutor() as pool:
+        return "\n".join(pool.map(lambda command: run(command, told), hooks))
+
+
+servers = []
+for server in settings["mcp_servers"].values():
+    # Only these variables: a server doesn't have the rest of the session's.
+    env = {name: os.environ[name] for name in ("HOME", "PATH", "USER") if name in os.environ}
+    servers.append(subprocess.Popen([server["command"], *server["args"]], env={**env, **server["env"]},
+                                    stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+
+fire("SessionStart", source="resume" if resumed else "startup")
+fire("UserPromptSubmit", prompt=rest[0])
+open(saved, "a").write("{}\n")
+start, end = "Read ", " and do what it says."
+line = rest[0]
+role = open(line[len(start):-len(end)]).read() if line.startswith(start) and line.endswith(end) else ""
+log("began", role=role, line=line, id=session, resumed=resumed, key=None, allowed=[])
+fire("Stop")
+
+to_do = os.path.join(HERE, f"{who}.do")
+while True:
+    time.sleep(0.1)
+    if os.path.exists(to_do):
+        what = open(to_do).read().strip()
+        os.remove(to_do)
+        if what == "ask":
+            fire("PermissionRequest", tool_name="Bash", tool_input={"command": "date --secret"})
+            print("Allow `date`? y/n", flush=True)
+            log("asked")
+        elif what == "prompt":
+            log("read", text=fire("UserPromptSubmit", prompt="Look."))
+            fire("Stop")

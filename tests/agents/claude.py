@@ -4,7 +4,9 @@ hooks and the MCP server its files name as Claude Code does, and writes down wha
 
 Every stand-in here follows the same rules. In the folder $STAND_IN: it exits as signed out while `signed-out` is there;
 it adds a line of JSON to `log` for each `event`; and a word in `<who>.do` is something to do: `ask` stops at a
-permission question. The events are `began` (with role, line, id, resumed, key, allowed), `asked` and `woken` (with text).
+permission question, and `prompt` begins a turn as the person does, for a stand-in of an agent that isn't woken. The
+events are `began` (with role, line, id, resumed, key, allowed), `asked`, `woken` and `read` (with the messages' text).
+`<who>` is what the agent is started as. One that isn't told finds it in $RALLY_NAME.
 """
 import json, os, subprocess, sys, threading, time
 
