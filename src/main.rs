@@ -1349,8 +1349,8 @@ folder into that one and checks it. It refuses a ledger that already exists.")]
         /// A check to wait for, by name (repeat for each), instead of those on the base's tip.
         #[arg(long = "check")]
         checks: Vec<String>,
-        /// How long to wait in all.
-        #[arg(long, default_value = "1h", value_parser = parse_window)]
+        /// How long to wait in all. The local checks run one pull request at a time, so a queue can be long.
+        #[arg(long, default_value = "3h", value_parser = parse_window)]
         timeout: u64,
         /// How often to read the checks again.
         #[arg(long, default_value = "30s", value_parser = parse_window)]
