@@ -33,8 +33,7 @@ With Rally, agents have a method of reporting their current working state, and w
 
 ## Status
 
-This describes `main`. The release that the install line gives is 0.2.0. [CHANGELOG.md](CHANGELOG.md) lists what `main` has
-beyond it, and what is missing.
+This describes 0.2.1. [CHANGELOG.md](CHANGELOG.md) lists what changed in each version, and what is missing.
 
 | | |
 |---|---|
@@ -202,7 +201,8 @@ in and keeps the old one.
   team. The record says so.
 - **`send-back` on a verified story** is done by the CLI, which writes a `correct` record. The ledger's own `send_back`
   record is accepted only for a story in review.
-- **`verify` needs a full commit hash.** If the evidence was amended, the hash must be the amended one.
+- **`verify` needs a full commit hash,** of the commit submitted or one built on it. The command checks this, in the folder
+  it's run in; the service doesn't. If the evidence was amended, the hash must be the amended one.
 - **`merge` records a commit and changes no state.** The CLI first checks that the commit is on the default branch, unless
   given `--unconfirmed`. In a repository with no GitHub remote it checks even then, and marks a merge whose commit isn't
   there (`not_on_default`, or `NOT MERGED?` in the digest). `rally show` flags a merged commit that differs from the one verified.

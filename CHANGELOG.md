@@ -2,12 +2,33 @@
 
 The notes for 0.1.0 and 0.1.1 are on the [releases page](https://github.com/Castor-o7/rally/releases).
 
-## Not released yet
+## 0.2.1
 
-- In a repository with no GitHub remote, `rally merge --unconfirmed` marks a merge whose commit isn't on the default branch,
-  and `rally close-rally` names it. A refused `rally merge` ends with what to do, and no longer offers `--unconfirmed`.
+To update from 0.2.0 or 0.1.1: `rally stop`, run the install line again, then `rally`. The ledger, settings and
+conversations stay.
+
+**Going back to 0.2.0 or earlier isn't safe once a merge has been marked** (the first item below). The older version reads
+that record as newer than itself: it shows the ledger without it, and refuses every write. Nothing is lost, and 0.2.1
+writes to it again.
+
+### Merges and verifies
+
+- In a repository with no GitHub remote, `rally merge --unconfirmed` marks a merge whose commit isn't on the default branch.
+  The command, the Watchman's digest, `rally show` and the dashboard say so, and `rally close-rally` names it. Recording the
+  merge again, once the commit is there, ends the mark.
+- A refused `rally merge` ends with what to do, and no longer offers `--unconfirmed`.
+- `rally verify` refuses a commit that is neither the one the team submitted nor built on it. Work rebased after it was
+  submitted needs `rally amend` from its team first.
+
+### Setup and starting
+
 - `rally` says which role's program is missing before it starts anything, and `rally begin` before it opens a rally.
-- Codex no longer closes when a session goes on after `rally stop` and `rally`.
+- Setup's question about teams names the agent that the teams run, and what it's paid with.
+- Codex no longer closes when a session goes on after `rally stop` and `rally`. Codex still can't finish a story: see 0.2.0.
+
+### Missing
+
+What 0.2.0 lists as missing still is, except the mark on a merge that didn't happen.
 
 ## 0.2.0
 
