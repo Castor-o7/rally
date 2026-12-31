@@ -100,8 +100,6 @@ pub struct Choice {
 
 /// The [`Settings::agent`] that [`Settings::agent_command`] starts.
 pub const OWN_COMMAND: &str = "other";
-/// Not yet: nobody has run Rally with it.
-const NOT_YET: &str = "codex";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -246,7 +244,7 @@ impl Settings {
             if agent == OWN_COMMAND && none() {
                 return Err("they don't say which command starts the agent".to_owned());
             }
-            if ![OWN_COMMAND, NOT_YET].contains(&agent.as_str()) && Agent::known(agent).is_none() {
+            if agent != OWN_COMMAND && Agent::known(agent).is_none() {
                 return Err(format!("there's no agent called {agent:?}"));
             }
         }
@@ -267,10 +265,6 @@ fn agent_called(
             key_variable: key_variable.clone(),
             key_name,
         })),
-        NOT_YET => Err(
-            "Rally doesn't work with Codex yet. Type `rally setup` to choose another agent."
-                .to_owned(),
-        ),
         id => Agent::known(id).ok_or_else(|| format!("there's no agent called {id:?}")),
     }
 }
@@ -311,7 +305,7 @@ mod tests {
                 key_name: "other".into(),
             }))
         );
-        assert!(agent(r#"{"agent": "codex"}"#).is_err());
+        assert_eq!(agent(r#"{"agent": "codex"}"#).unwrap().name(), "Codex");
         let unknown: Settings = serde_json::from_str(r#"{"agent": "nobody-s"}"#).unwrap();
         assert!(unknown.check().unwrap_err().contains("nobody-s"));
     }

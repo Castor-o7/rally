@@ -100,7 +100,7 @@ fn claude_code_gets_what_it_always_did() {
             "sign_in_check": agent.sign_in_check(), "can": agent.can(), "asks_to_trust": agent.asks_to_trust(),
             "to_paste": agent.to_paste(Path::new("/r")), "key_variable": agent.key_variable(),
             "key_name": agent.key_name(), "plan": agent.plan(),
-            "signed_in": ([r#"{"loggedIn": true}"#, r#"{"loggedIn": false}"#, "{}", "no"].map(|p| agent.signed_in(p))),
+            "signed_in": ([r#"{"loggedIn": true}"#, r#"{"loggedIn": false}"#, "{}", "no"].map(|p| agent.signed_in(true, p))),
             "has_conversation": (["an-id", "another"].map(|id| agent.has_conversation(id))),
             "spoke_since": ([0, i64::MAX].map(|at| agent.spoke_since("an-id", at))),
             "a_session_s": (["CLAUDECODE", "CLAUDE_PID", "CLAUDE_EFFORT", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_EXECPATH",

@@ -11,6 +11,7 @@ The file's name, without `.toml`, is what `settings.json` calls the agent and wh
 | Field | Meaning |
 |---|---|
 | `name`, `program` | What the person calls it, and the command that starts it |
+| `tried`, `first_time` | `false` until someone has run Rally with the real program, which setup says; and what the person has to do the first time |
 | `install_from` | Where to get it, said when it isn't there |
 | `plan` | What it's paid with when the person is signed in |
 | `session_variables` | Variables that tie a program to a session of this agent. Rally starts sessions without them. A `*` at the end is every name starting so |
@@ -21,9 +22,10 @@ The file's name, without `.toml`, is what `settings.json` calls the agent and wh
 A name in braces is filled in. Anything else in braces is left as it is, and a file that names a slot Rally doesn't have
 is refused.
 
-- **In `arguments`:** `{who}`, `{role}` (the role file), `{read_role}` (a line that says to read it), `{line}` (what the
-  agent is told first), `{file:<slot>}` (a file written for the session), and three that are there only at times:
-  `{other_folder}`, `{new_id}` at a fresh start and `{resumed_id}` when a conversation goes on.
+- **In `arguments`:** `{who}`, `{role}` (the role file), `{read_role}` (a line that says to read it, at a fresh start), `{line}` (what the
+  agent is told first), `{file:<slot>}` (a file written for the session), `{setting:<slot>}`, and some that are there only at
+  times: `{other_folder}`, `{new_id}` at a fresh start, and `{resumed_id}` and `{resumed_line}` (`{line}`, then) when a
+  conversation goes on.
 - **In files:** `{who}`, `{home}`, `{keys}` (the folder of API keys), `{rally}`, `{shim}` and `{hooks}` (Marshal's program
   and address), `{mark}` (the file that says the agent is waiting for the person), `{waiting_kinds}`, and the file's own
   `[words]`. `{sh:home}` is `{home}` as one word for a shell.
@@ -35,13 +37,14 @@ is refused.
 |---|---|
 | `[can]` | What Rally may rely on: `receive` messages, `wake` for one while idle, `resume` a conversation, `say_begun`, `say_waiting`. One left out is `false`, and `rally status` and the role say what that means |
 | `[trust]` | It asks whether the folder is trusted. `to_refuse` and `to_accept` are the words for how |
-| `[sign_in]` | `check`: arguments that print JSON. `field`: the one that's `true` when signed in |
+| `[sign_in]` | `check`: its arguments. `field`: the one that's `true` in the JSON it prints when signed in. Without `field`, it exits with 0 then |
 | `[key]` | `variable`: the one whose key it uses before any other |
-| `[conversations]` | `folder`, `folder_variable`, and `saved`, the file of the conversation `{id}`. A `*` is any part of one name |
+| `[conversations]` | `folder`, `folder_variable`, and `saved`, the file of the conversation `{id}`. A `*` is any part of one name. `names_its_own`: it chooses the id, and its hook gives `rally saw-session` a `session_id` |
 | `[waiting]` | What its hook gives `rally saw-prompt`: `kinds` are the values of `field` that wait for the person |
 | `[commands]` | Its rule for one `rally` `{command}`, `alone` and `with_more` words after it |
 | `[own_marshal]` | How to find the person's own Marshal in their settings of it, so that a session isn't on two |
 | `[[file]]` | A file written for each session: its `slot`, its `name` and its `json`. `[[file.also]]` adds to it `when` `commands_allowed`, `key_kept` or `own_marshal` |
+| `[[setting]]` | A setting for the command line, `<key>=<value in TOML>`, from its `json`. Other accounts can read a command line, so nothing secret goes here |
 
 `tests/agent_file.rs` compares everything Claude Code is started with to what it was given before it had a file.
 

@@ -218,10 +218,14 @@ fn conforms(agent: &Agent) {
                 .then_some(())
         });
     }
-    // The key is its way in from here on.
-    let key = trial.path("h/keys").join(agent.key_name());
-    std::fs::write(&key, KEY).unwrap();
-    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+    // The key is its way in from here on, or a sign-in for one that Rally can't give a key.
+    if agent.takes_key() {
+        let key = trial.path("h/keys").join(agent.key_name());
+        std::fs::write(&key, KEY).unwrap();
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+    } else {
+        std::fs::remove_file(trial.path("stand-in/signed-out")).unwrap();
+    }
 
     trial.type_rally("one");
     let began = trial.event("watchman", "began", 1);
@@ -245,7 +249,7 @@ fn conforms(agent: &Agent) {
             can.receive && !can.wake,
             "{name}"
         );
-        assert_eq!(began["key"], KEY, "{name} has its key");
+        assert_eq!(began["key"] == KEY, agent.takes_key(), "{name}");
         assert_eq!(began["resumed"], false, "{name}");
         let rules = agent.allowed_rules(began["who"].as_str().unwrap());
         assert_eq!(
@@ -326,6 +330,12 @@ fn conforms(agent: &Agent) {
                 woken["text"].as_str().unwrap().contains("The lamp is low."),
                 "{name}: {woken}"
             );
+        } else {
+            // It has it at its next turn, which here the person begins.
+            std::fs::write(trial.path("stand-in/lamplighter.do"), "prompt").unwrap();
+            let read = trial.event("lamplighter", "read", 1);
+            let read = read["text"].as_str().unwrap();
+            assert!(read.contains("The lamp is low."), "{name}: {read}");
         }
     } else if can.receive {
         eprintln!("{name}: no real Marshal here, so no message was sent");

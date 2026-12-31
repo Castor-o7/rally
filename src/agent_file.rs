@@ -12,7 +12,10 @@ use serde_json::Value;
 use crate::agent::Can;
 
 /// The files Rally comes with, in the order setup lists them. The first is the one used until the person chooses.
-const OURS: &[(&str, &str)] = &[("claude", include_str!("../agents/claude.toml"))];
+const OURS: &[(&str, &str)] = &[
+    ("claude", include_str!("../agents/claude.toml")),
+    ("codex", include_str!("../agents/codex.toml")),
+];
 
 pub(crate) static KNOWN: LazyLock<Vec<Arc<AgentFile>>> = LazyLock::new(|| {
     let read = |(id, text): &(&str, &str)| {
@@ -30,6 +33,11 @@ pub struct AgentFile {
     pub id: String,
     pub name: String,
     pub program: String,
+    /// Whether someone has run Rally with the real program. Setup says so when nobody has.
+    #[serde(default = "yes")]
+    pub tried: bool,
+    /// What the person has to do the first time, said at setup.
+    pub first_time: Option<String>,
     pub install_from: Option<String>,
     pub plan: Option<String>,
     /// The variables that tie a program to a session of this agent. One that ends in `*` is every name starting so.
@@ -51,6 +59,12 @@ pub struct AgentFile {
     pub words: BTreeMap<String, String>,
     #[serde(default)]
     pub file: Vec<Written>,
+    #[serde(default)]
+    pub setting: Vec<Setting>,
+}
+
+fn yes() -> bool {
+    true
 }
 
 /// What it can do, with a name nobody knows refused. A session's own record keeps one, so that an older Rally can read
@@ -82,10 +96,10 @@ pub struct Trust {
 #[derive(Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SignIn {
-    /// The arguments that make it print, as JSON, whether it's signed in.
+    /// The arguments that make it say whether it's signed in.
     pub check: Vec<String>,
-    /// The field that says so.
-    pub field: String,
+    /// The field that says so, when it prints JSON. Without one, it exits with 0 when it is.
+    pub field: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Eq, Deserialize)]
@@ -105,6 +119,9 @@ pub struct Conversations {
     pub folder_variable: Option<String>,
     /// The file of the one called `{id}`, in that folder. A `*` is any part of one name.
     pub saved: String,
+    /// It chooses the id, and a hook of its own tells `rally saw-session`. Otherwise Rally chooses.
+    #[serde(default)]
+    pub names_its_own: bool,
 }
 
 /// What it tells `rally saw-prompt` when it stops at a question only the person can answer.
@@ -145,6 +162,16 @@ pub struct Written {
     pub also: Vec<Also>,
 }
 
+/// A setting given on the command line, as `<key>=<value>` with the value in TOML. Others can read a command line.
+#[derive(Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Setting {
+    /// `{setting:<slot>}` is the whole of it.
+    pub slot: String,
+    pub key: String,
+    pub json: Json,
+}
+
 /// What a file has besides, at times. Objects are put together, and anything else takes the place of what's there.
 #[derive(Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -183,6 +210,7 @@ const IN_ARGUMENTS: &[&str] = &[
     "who",
     "role",
     "read_role",
+    "resumed_line",
     "line",
     "other_folder",
     "new_id",
@@ -227,6 +255,9 @@ impl AgentFile {
                 || name
                     .strip_prefix("file:")
                     .is_some_and(|slot| self.file.iter().any(|file| file.slot == slot))
+                || name
+                    .strip_prefix("setting:")
+                    .is_some_and(|slot| self.setting.iter().any(|one| one.slot == slot))
         };
         for word in self.arguments.iter().flatten() {
             only(word, &argument)?;
@@ -239,14 +270,17 @@ impl AgentFile {
         }
         for file in &self.file {
             only(&file.name, &|name| name == "who")?;
-            for Json(json) in std::iter::once(&file.json).chain(file.also.iter().map(|a| &a.json)) {
-                each_text(json, &mut |text| {
-                    if whole(text).is_some_and(|name| WHOLE.contains(&name)) {
-                        return Ok(());
-                    }
-                    only(text, &|name| plain(name) || self.words.contains_key(name))
-                })?;
-            }
+        }
+        let files = self.file.iter().flat_map(|file| {
+            std::iter::once(&file.json).chain(file.also.iter().map(|also| &also.json))
+        });
+        for Json(json) in files.chain(self.setting.iter().map(|one| &one.json)) {
+            each_text(json, &mut |text| {
+                if whole(text).is_some_and(|name| WHOLE.contains(&name)) {
+                    return Ok(());
+                }
+                only(text, &|name| plain(name) || self.words.contains_key(name))
+            })?;
         }
         if let Some(commands) = &self.commands {
             for rule in [&commands.alone, &commands.with_more] {
@@ -403,6 +437,12 @@ impl AgentFile {
         out
     }
 
+    /// `setting` as it goes on the command line.
+    pub fn on_the_line(&self, setting: &Setting, filling: &Filling) -> String {
+        let value = self.filled(&setting.json.0, filling);
+        format!("{}={}", setting.key, toml_of(&value))
+    }
+
     fn filled(&self, json: &Value, filling: &Filling) -> Value {
         match json {
             Value::String(text) => match whole(text) {
@@ -444,6 +484,24 @@ impl AgentFile {
             own => return fill(self.words.get(own)?, &|name| self.value(name, filling)),
         };
         Some(text.to_owned())
+    }
+}
+
+/// `json` as TOML on one line. A JSON string is one in TOML too.
+fn toml_of(json: &Value) -> String {
+    match json {
+        Value::Array(all) => {
+            let all: Vec<String> = all.iter().map(toml_of).collect();
+            format!("[{}]", all.join(", "))
+        }
+        Value::Object(all) => {
+            let one = |(name, value): (&String, &Value)| {
+                format!("{} = {}", Value::from(name.as_str()), toml_of(value))
+            };
+            let all: Vec<String> = all.iter().map(one).collect();
+            format!("{{{}}}", all.join(", "))
+        }
+        plain => plain.to_string(),
     }
 }
 
@@ -515,6 +573,7 @@ mod tests {
         let saved = Conversations {
             folder: dir.path().display().to_string(),
             folder_variable: None,
+            names_its_own: false,
             saved: "sessions/*/*/*/rollout-*-{id}.jsonl".into(),
         };
         assert_eq!(
@@ -524,6 +583,15 @@ mod tests {
         assert_eq!(saved.find("n-id.jsonl"), None);
         assert_eq!(saved.find("other"), None);
         assert!(like("a-b-c", "*-*") && like("", "*") && !like("ab", "a*c"));
+    }
+
+    #[test]
+    fn a_setting_is_the_same_in_toml() {
+        let json = json!({"a b": [{"c": "it's \"\\ \n\u{1}é", "d": 1, "e": true}], "f": {}});
+        let line = format!("k={}", toml_of(&json));
+        assert!(!line.contains('\n'));
+        let back: Value = toml::from_str(&line).unwrap();
+        assert_eq!(back, json!({ "k": json }));
     }
 
     #[test]

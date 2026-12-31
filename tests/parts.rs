@@ -407,7 +407,7 @@ fn an_agent_gets_this_marshal_and_only_the_permission_it_was_given() {
     let read = |path: PathBuf| -> serde_json::Value {
         serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
     };
-    let mcp = read(wiring.files.0["mcp"].clone());
+    let mcp = read(wiring.files.paths["mcp"].clone());
     let server = &mcp["mcpServers"]["marshal"];
     assert_eq!(server["args"][0], rally::own_marshal::SHIM_COMMAND);
     // The shim reads this file before the person's own `~/.config/marshal/daemon-address`.
@@ -425,7 +425,7 @@ fn an_agent_gets_this_marshal_and_only_the_permission_it_was_given() {
         "Bash(*rally* read-key*)".to_owned(),
         format!("Read(/{}/keys/**)", scratch.root("one").display()),
     ];
-    let settings = read(wiring.files.0["settings"].clone());
+    let settings = read(wiring.files.paths["settings"].clone());
     assert_eq!(settings["permissions"], serde_json::json!({"deny": denied}));
     assert!(
         settings["apiKeyHelper"].is_null(),
@@ -436,7 +436,7 @@ fn an_agent_gets_this_marshal_and_only_the_permission_it_was_given() {
             .wiring(&rally::agent::Agent::default(), "team-1", true)
             .unwrap()
             .files
-            .0["settings"]
+            .paths["settings"]
             .clone(),
     );
     assert_eq!(
@@ -486,7 +486,8 @@ impl Listening {
             .wiring(&rally::agent::Agent::default(), who, false)
             .unwrap();
         let mcp: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(wiring.files.0["mcp"].clone()).unwrap()).unwrap();
+            serde_json::from_slice(&std::fs::read(wiring.files.paths["mcp"].clone()).unwrap())
+                .unwrap();
         let server = &mcp["mcpServers"]["marshal"];
         let mut command = Command::new(server["command"].as_str().unwrap());
         for arg in server["args"].as_array().unwrap() {
@@ -519,7 +520,7 @@ impl Listening {
         }
         // Claude Code hears through the `Stop` hook in the settings `wiring` wrote: it waits, and says what came.
         let settings: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(wiring.files.0["settings"].clone()).unwrap())
+            serde_json::from_slice(&std::fs::read(wiring.files.paths["settings"].clone()).unwrap())
                 .unwrap();
         let hook = settings["hooks"]["Stop"][0]["hooks"][0]["command"]
             .as_str()
@@ -599,7 +600,7 @@ fn as_agent(scratch: &Scratch, set: &Set, who: &str, id: &str, what: AsAgent) ->
     };
     let mut command = match what {
         AsAgent::Tools => {
-            let server = read(&wiring.files.0["mcp"])["mcpServers"]["marshal"].clone();
+            let server = read(&wiring.files.paths["mcp"])["mcpServers"]["marshal"].clone();
             let mut command = Command::new(server["command"].as_str().unwrap());
             for arg in server["args"].as_array().unwrap() {
                 command.arg(arg.as_str().unwrap());
@@ -610,7 +611,8 @@ fn as_agent(scratch: &Scratch, set: &Set, who: &str, id: &str, what: AsAgent) ->
             command
         }
         AsAgent::Hook(event) => {
-            let hooks = read(&wiring.files.0["settings"])["hooks"][event][0]["hooks"][0].clone();
+            let hooks =
+                read(&wiring.files.paths["settings"])["hooks"][event][0]["hooks"][0].clone();
             let mut command = Command::new("sh");
             command.arg("-c").arg(hooks["command"].as_str().unwrap());
             command
@@ -1174,7 +1176,7 @@ fn an_agents_key_is_found_in_its_own_file_only() {
         assert!(!value.contains(MADE_UP), "{name}");
     }
     let settings: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(wiring.files.0["settings"].clone()).unwrap())
+        serde_json::from_slice(&std::fs::read(wiring.files.paths["settings"].clone()).unwrap())
             .unwrap();
     // As Claude Code runs it: through the shell, wherever it is.
     let helper = settings["apiKeyHelper"].as_str().unwrap();

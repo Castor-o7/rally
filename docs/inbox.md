@@ -103,7 +103,7 @@ The person can answer an item or a question in their own words. The answer close
 the words, not just that it's closed. A later answer with other words corrects the first: the newest is in force, all
 of them are kept, and the same words again are refused with the record they repeat.
 
-An answer is words for that one question. It gives no permission in Claude Code, and Rally treats it as none.
+An answer is words for that one question. It doesn't answer a permission prompt, and Rally treats it as none.
 
 **Who can write one.** Only the dashboard's own pairing. The service refuses an `answer` from any other, whatever name
 it declares, and refuses everything from the dashboard's but an answer and a tick. It takes answers only when started
