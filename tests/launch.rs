@@ -28,6 +28,7 @@ def listen(name):
     host, port = os.environ[name].rsplit(":", 1)
     return socket.create_server((host, int(port)))
 a, b = listen("MARSHAL_BIND"), listen("MARSHAL_HOOK_BIND")
+print("marshal-daemon listening on", os.environ["MARSHAL_BIND"], flush=True)
 time.sleep(600)
 "#;
 
@@ -341,6 +342,37 @@ fn rally_starts_reattaches_begins_and_stops() {
     assert!(!status.contains("stopped with an error"), "{status}");
     assert!(!status.contains("team-3"), "{status}");
     assert_eq!(trial.starts(5).pop().unwrap()[0], "team-1");
+
+    // RAL-325: the port the running agents use for messages is never swapped under them.
+    let parts = || -> serde_json::Value {
+        let text = std::fs::read_to_string(trial.path("h/parts/parts.json")).unwrap();
+        serde_json::from_str(&text).unwrap()
+    };
+    let before = parts();
+    let port = before["ports"]["messages"].as_u64().unwrap() as u16;
+    let pid = before["processes"]["messages"]["pid"].to_string();
+    let ended = Command::new("kill").args(["-KILL", &pid]).status();
+    assert!(ended.unwrap().success());
+    let until = Instant::now() + Duration::from_secs(20);
+    let taken = loop {
+        match std::net::TcpListener::bind(("127.0.0.1", port)) {
+            Ok(taken) => break taken,
+            Err(why) => assert!(Instant::now() < until, "{why}"),
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let refused = trial.rally(&["restart", "messages"]);
+    let why = said(&refused);
+    assert!(!refused.status.success(), "{why}");
+    assert!(
+        why.contains(&format!("taken port {port}")) && why.contains("`rally stop`"),
+        "{why}"
+    );
+    assert_eq!(parts()["ports"], before["ports"]);
+    drop(taken);
+    let back = trial.rally(&["restart", "messages"]);
+    assert!(back.status.success(), "{}", said(&back));
+    assert_eq!(parts()["ports"], before["ports"]);
 
     // One closed by hand is the only one brought back, in its own conversation.
     let killed = Command::new("tmux")
