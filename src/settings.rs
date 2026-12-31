@@ -27,10 +27,12 @@ const EVERY_AGENT: &[&str] = &[
     "new-story",
     "next",
     "release",
+    "role",
     "send-back",
     "show",
     "status",
     "submit",
+    "team-state",
     "verify",
     "waiting",
 ];
@@ -199,6 +201,21 @@ impl Settings {
             ),
             None => self.agent(),
         }
+    }
+
+    /// Has `role` run the agent called `id` from now on.
+    pub fn choose(&mut self, role: Role, id: &str) {
+        // The same as everyone's isn't one of its own.
+        if self.agent == id && id != OWN_COMMAND {
+            self.agents.remove(&role);
+            return;
+        }
+        let own = Choice {
+            agent: id.to_owned(),
+            command: Vec::new(),
+            key_variable: None,
+        };
+        self.agents.insert(role, own);
     }
 
     /// Every agent that some role runs, once each.

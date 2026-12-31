@@ -297,16 +297,41 @@ shows that Rally and the file fit together, not that the real program works.
 | API key | Through its `apiKeyHelper`, not in the environment | Not taken. It uses the user's own sign-in | In the variable named at setup, so its child processes inherit it |
 | First time in a folder | It asks whether to trust it. A No closes the session, and `rally` starts it again | It asks the same, then to review hooks, where Rally's can be trusted. If they weren't: `/hooks`, then `rally stop` and `rally`. Codex 0.180.0 was seen to ask both when run without Rally | Up to the agent. Rally can't see it |
 
-**An agent for each role.** `agents` in [`settings.json`](#configuration) names another agent for the Watchman, the
-Lamplighter or the teams. All teams run the same one. A role given another agent starts a new conversation, with its
-role and what the ledger holds. Rally keeps one conversation for each role, so changing from Claude Code to Codex and back
-starts a new one each time. Setup doesn't ask about roles, and `rally setup --yes` keeps `agents`. Setup asks for a key
-only for the agent in `agent`. `rally key` asks whose key it is when the roles use more than one agent that takes a key.
+**An agent for each role.** `rally agent watchman codex` has Codex take over the Watchman; `lamplighter` and `teams` work the
+same, and all teams run the same agent. It is kept as `agents` in [`settings.json`](#configuration). Only the user can run it.
+
+- It first checks that the new agent is installed and signed in, and asks before it stops one that is working.
+- The new agent always starts a new conversation, also when the role goes back to an agent it had before. It is given its role
+  and what is on record, and is told to show the user their instructions before anything else. The Watchman is told to
+  wait for the answer.
+- Rally watches the new agent for five seconds. If it closes, the old one goes on in the conversation it had. Rally doesn't see
+  one that closes later, or that stays open and doesn't work.
+- What the old agent hadn't written down is lost.
+
+This was tested with stand-in programs for Claude Code and Codex, not with the real ones. Setup doesn't ask about roles, and
+`rally setup --yes` keeps `agents`. A command of the user's own is set for a role in `settings.json` by hand. Setup asks for a
+key only for the agent in `agent`. `rally key` asks whose key it is when the roles use more than one agent that takes a key.
+
+**What each role keeps on record.** An agent can't read another agent's conversation, so what matters is written down as the
+work goes. `rally role watchman`, `rally role lamplighter` and `rally role team-1` show it to the user and to the agent alike:
+the user's standing instructions in their own words, with dates; what the role is doing, with when that was written; and what
+came in since. The role files tell each agent to keep it up, and whether it does is up to the agent. These are ordinary
+records:
+
+- An instruction is a `rally grant` with the scope `instruction`, ended with `rally end-standing`. It is an agent's note of what
+  the user said. It approves nothing, and no list calls it a grant.
+- What a role is doing is the note of its `rally team-state`.
+- An instruction belongs to the role, so it also shows when Rally is started in another project. It then names the project it
+  was given in, by its folder's name: "29 December, in shop". This may change.
+
+0.1.1 can read and write the same ledger. It lists an instruction as a grant with the scope `instruction in <project>`, and shows the
+Watchman and the Lamplighter among the teams with that note.
 
 **Where one agent is still assumed.** These are in the code today:
 
-- `agent` in `settings.json` is `claude` when it's absent, and `rally setup --yes` writes that without asking when no
-  agent was chosen. In setup's first question, Enter alone takes Claude Code when nothing was chosen before.
+- `agent` in `settings.json` means `claude` when it's absent, since 0.1.0 could leave it out. For someone new nothing is
+  assumed: setup's first question takes no Enter until an agent was chosen, and `rally setup --yes` refuses without
+  `--agent <name>`.
 - `rally init` writes to the `AGENTS.md` and `CLAUDE.md` it finds, and makes a `CLAUDE.md` when there is neither.
 - `rally session-start --hook` reads only the hook input and folders of Claude Code.
 
@@ -350,7 +375,7 @@ content security policy allows no inline script. See [docs/web.md](docs/web.md).
 
 ## Configuration
 
-`rally setup` asks the questions again (`rally setup --yes` takes the defaults and keeps the agents), and `rally key` adds,
+`rally setup` asks the questions again (`rally setup --yes` takes the defaults and keeps the agents; the first time it needs `--agent <name>`), and `rally key` adds,
 replaces or removes an API key. Sessions read the answers when they start, so `rally stop` and then `rally` puts either
 change in every session.
 
@@ -382,13 +407,13 @@ Ledger commands print JSON. `rally <command> --help` gives the arguments.
 
 | Group | Commands |
 |---|---|
-| Run | `rally`, `begin`, `stop`, `status`, `attach`, `restart`, `setup`, `key`, `view` |
+| Run | `rally`, `begin`, `stop`, `status`, `attach`, `restart`, `setup`, `agent`, `key`, `view` |
 | Do a story | `next`, `claim`, `release`, `head`, `submit`, `amend`, `shelve` |
 | Read another team's work | `waiting`, `verify`, `send-back`, `request-read`, `withdraw-read`, `read-merged`, `merge` |
 | Plan | `new-story`, `ready`, `assign`, `withdraw`, `leg`, `roadmap`, `levi` |
 | Run a rally | `open-rally`, `close-rally`, `rallies`, `rally-session`, `rally-project`, `rally-leg`, `event`, `batch`, `broadcast` |
 | Say what is blocked | `block`, `unblock`, `blockers`, `inbox`, `team-state`, `hold`, `condition`, `grant`, `end-standing` |
-| Query | `show`, `brief`, `teams`, `track-record`, `record`, `records`, `past`, `verifications`, `handover`, `stalls`, `roster` |
+| Query | `show`, `brief`, `role`, `teams`, `track-record`, `record`, `records`, `past`, `verifications`, `handover`, `stalls`, `roster` |
 | Correct | `correct`, `annotate` |
 | Check Git and CI | `gate`, `rebased`, `wait-green` |
 | Look after the ledger | `check`, `backup`, `restore`, `replay-check`, `adopt-head` |

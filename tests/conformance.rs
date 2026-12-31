@@ -36,15 +36,18 @@ impl Trial {
         for folder in ["bin", "marshal", "h/keys", "app", "home", "stand-in"] {
             std::fs::create_dir_all(trial.path(folder)).unwrap();
         }
-        let file = format!("tests/agents/{}.py", agent.key_name());
-        let stand_in = std::fs::read_to_string(&file)
-            .unwrap_or_else(|why| panic!("{} needs a stand-in, {file}: {why}", agent.name()));
-        for (path, text) in [
-            (&*format!("bin/{}", agent.program()), &*stand_in),
-            ("marshal/marshal-daemon", MARSHAL),
-            ("marshal/marshal-shim", MARSHAL),
-        ] {
-            let path = trial.path(path);
+        let mut programs = vec![
+            ("marshal/marshal-daemon".to_owned(), MARSHAL.to_owned()),
+            ("marshal/marshal-shim".to_owned(), MARSHAL.to_owned()),
+        ];
+        for agent in Agent::all() {
+            let file = format!("tests/agents/{}.py", agent.key_name());
+            let stand_in = std::fs::read_to_string(&file)
+                .unwrap_or_else(|why| panic!("{} needs a stand-in, {file}: {why}", agent.name()));
+            programs.push((format!("bin/{}", agent.program()), stand_in));
+        }
+        for (path, text) in programs {
+            let path = trial.path(&path);
             std::fs::write(&path, text).unwrap();
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
@@ -203,6 +206,380 @@ fn every_agent_does_what_its_file_says() {
     });
 }
 
+/// RAL-354: a role goes from each agent to each other and back, after a long run, and nothing in force is lost.
+#[test]
+fn a_role_goes_from_each_agent_to_each_other() {
+    std::thread::scope(|scope| {
+        for from in Agent::all() {
+            for to in Agent::all().filter(|to| *to != from) {
+                let from = from.clone();
+                scope.spawn(move || hands_over(&from, &to));
+            }
+        }
+    });
+}
+
+fn hands_over(from: &Agent, to: &Agent) {
+    let name = format!("{} to {}", from.name(), to.name());
+    let trial = Trial::new(from);
+    let records = |who: &str, args: &[&str]| {
+        let mut rally = trial.command(env!("CARGO_BIN_EXE_rally"));
+        let out = rally.env("RALLY_NAME", who).args(args).output().unwrap();
+        assert!(out.status.success(), "{name}: {args:?}: {}", said(&out));
+        serde_json::from_slice::<Value>(&out.stdout).unwrap_or_default()["recorded"].to_string()
+    };
+    // Types it, and a yes if the old one looks busy.
+    let change = |terminal: &str, role: &str, id: &str, wanted: &str| {
+        let line = format!(
+            "'{}' agent {role} {id}; sleep 300",
+            env!("CARGO_BIN_EXE_rally")
+        );
+        let new = [
+            "new-session",
+            "-d",
+            "-s",
+            terminal,
+            "-x",
+            "200",
+            "-y",
+            "50",
+            "sh",
+            "-c",
+            &line,
+        ];
+        assert!(trial.outer(&new).status.success());
+        let asked = std::cell::Cell::new(false);
+        trial.until(&format!("{name}: {wanted}"), || {
+            let screen = trial.screen(terminal);
+            if screen.contains("Go on? y/N") && !asked.replace(true) {
+                trial.outer(&["send-keys", "-t", terminal, "y", "Enter"]);
+            }
+            screen.contains(wanted).then_some(())
+        });
+    };
+    trial.type_rally("one");
+    trial.event("watchman", "began", 1);
+    trial.event("lamplighter", "began", 1);
+
+    // Hours of work: four teams, with instructions given, ended and replaced.
+    let told = |team: &str, words: &str| {
+        let what = [
+            "grant",
+            "--team",
+            team,
+            "--scope",
+            "instruction",
+            "--direct",
+            "--note",
+            words,
+        ];
+        records("watchman", &what)
+    };
+    let first = told("watchman", "merge everything once it's checked");
+    told("watchman", "ask me before a release, {{BEFORE}} or not");
+    told("teams", "never touch the old API");
+    records(
+        "watchman",
+        &["open-rally", "--name", "r", "--project", "APP"],
+    );
+    for n in 1..=4 {
+        let (story, team) = (format!("APP-{n}"), format!("team-{n}"));
+        records("watchman", &["ready", &story]);
+        records(&team, &["claim", &story, "--team", &team]);
+    }
+    records(
+        "watchman",
+        &["end-standing", &first, "--note", "they changed their mind"],
+    );
+    told("watchman", "merge nothing until Friday");
+    records(
+        "watchman",
+        &["team-state", "watchman", "working", "--note", "an old plan"],
+    );
+    records(
+        "watchman",
+        &[
+            "team-state",
+            "watchman",
+            "working",
+            "--note",
+            "checking APP-1; then the notes",
+        ],
+    );
+    records(
+        "team-3",
+        &[
+            "block",
+            "--team",
+            "team-3",
+            "--on-team",
+            "watchman",
+            "--story",
+            "APP-3",
+            "--note",
+            "which port?",
+        ],
+    );
+
+    // One that can't start changes nothing, and no agent changes another.
+    let settings = || std::fs::read_to_string(trial.path("h/settings.json")).unwrap();
+    let before = settings();
+    if to.sign_in_check().is_some() {
+        std::fs::write(trial.path("stand-in/signed-out"), "").unwrap();
+        let out = trial.rally(&["agent", "watchman", to.key_name()]);
+        let wanted = format!("{} isn't signed in, so nothing was changed.", to.name());
+        assert!(
+            !out.status.success() && said(&out).contains(&wanted),
+            "{name}: {}",
+            said(&out)
+        );
+        // One that needs no sign-in, and lacks something else, says what.
+        if to.not_needed_check().is_some() {
+            std::fs::write(trial.path("stand-in/provider"), "keyless").unwrap();
+            let out = said(&trial.rally(&["agent", "watchman", to.key_name()]));
+            let wanted = format!(
+                "can't reach its model yet, so nothing was changed. {} says: Set MINE_KEY",
+                to.name()
+            );
+            assert!(out.contains(&wanted), "{name}: {out}");
+            std::fs::remove_file(trial.path("stand-in/provider")).unwrap();
+        }
+        std::fs::remove_file(trial.path("stand-in/signed-out")).unwrap();
+    }
+    let mut agent = trial.command(env!("CARGO_BIN_EXE_rally"));
+    let out = agent
+        .env("RALLY_AGENT", "lamplighter")
+        .args(["agent", "watchman", to.key_name()])
+        .output()
+        .unwrap();
+    assert!(
+        !out.status.success() && said(&out).contains("for the person to type"),
+        "{name}: {}",
+        said(&out)
+    );
+    assert_eq!(settings(), before, "{name}");
+
+    // The old conversation is gone, so nothing can come from it.
+    for folder in ["home/.claude/projects", "home/.codex/sessions"] {
+        let _ = std::fs::remove_dir_all(trial.path(folder));
+    }
+    change(
+        "to",
+        "watchman",
+        to.key_name(),
+        &format!("The Watchman now uses {}.", to.name()),
+    );
+    let began = trial.event("watchman", "began", 2);
+    let given = began["role"].as_str().unwrap();
+    assert_eq!(began["resumed"], false, "{name}");
+    for part in [
+        "# You are the Watchman",
+        "## You are taking over",
+        &format!("{} had this role until now", from.name()),
+        "\"ask me before a release, {{BEFORE}} or not\"",
+        "\"merge nothing until Friday\"",
+        "checking APP-1; then the notes",
+        "team-3 waits for the watchman on APP-3",
+        "I'll wait for your answer",
+    ] {
+        assert!(given.contains(part), "{name}: no {part:?} in {given}");
+    }
+    for part in [
+        "merge everything once",
+        "an old plan",
+        "never touch the old API",
+        "{{WHO}}",
+    ] {
+        assert!(!given.contains(part), "{name}: {part:?} in {given}");
+    }
+
+    // Back again is a new conversation too, though the first agent still has its own.
+    change(
+        "back",
+        "watchman",
+        from.key_name(),
+        &format!("The Watchman now uses {}.", from.name()),
+    );
+    let began = trial.event("watchman", "began", 3);
+    let given = began["role"].as_str().unwrap();
+    assert_eq!(began["resumed"], false, "{name}");
+    assert!(
+        given.contains(&format!("{} had this role until now", to.name())),
+        "{name}: {given}"
+    );
+    assert_eq!(
+        settings().parse::<Value>().unwrap()["agents"]
+            .as_object()
+            .map_or(0, |a| a.len()),
+        0,
+        "{name}"
+    );
+
+    // The Lamplighter's changes while Rally is stopped: it's told at the next start, and the Watchman just goes on.
+    assert!(trial.rally(&["stop"]).status.success());
+    change(
+        "later",
+        "lamplighter",
+        to.key_name(),
+        &format!("The Lamplighter uses {} from the next start.", to.name()),
+    );
+    trial.type_rally("two");
+    let lamp = trial.event("lamplighter", "began", 2);
+    let given = lamp["role"].as_str().unwrap();
+    assert!(
+        given.contains("## You are taking over") && given.contains("don't wait for an answer"),
+        "{name}: {given}"
+    );
+    let watchman = trial.event("watchman", "began", 4);
+    assert_eq!(watchman["resumed"], from.can().resume, "{name}");
+    let line = watchman["line"].as_str().unwrap();
+    assert!(
+        !line.contains("Your role's text has changed"),
+        "{name}: {line}"
+    );
+
+    // Away and back with no start in between: its conversation is still there, and isn't gone on with.
+    assert!(trial.rally(&["stop"]).status.success());
+    for (terminal, agent) in [("away", from), ("again", to)] {
+        let wanted = format!("The Lamplighter uses {} from the next start.", agent.name());
+        change(terminal, "lamplighter", agent.key_name(), &wanted);
+    }
+    trial.type_rally("three");
+    let lamp = trial.event("lamplighter", "began", 3);
+    assert_eq!(lamp["resumed"], false, "{name}");
+}
+
+/// RAL-354: a new agent that doesn't stay open leaves the person with the one they had, in its own conversation. If that
+/// one doesn't open either, they're told that nobody has the role and what to type.
+#[test]
+fn an_agent_that_won_t_stay_open_never_takes_the_role() {
+    std::thread::scope(|scope| {
+        for ends in ["echo 'no such option' >&2; exit 3", "exit 0"] {
+            scope.spawn(move || puts_the_old_one_back(ends));
+        }
+    });
+}
+
+fn puts_the_old_one_back(ends: &str) {
+    let trial = Trial::new(&Agent::default());
+    let breaks = |program: &str| {
+        // It still says it's there and signed in.
+        let program = trial.path("bin").join(program);
+        let right = program.with_extension("right");
+        std::fs::rename(&program, &right).unwrap();
+        let text = format!(
+            "#!/bin/sh\ncase \"$*\" in --version|*status*) exec '{}' \"$@\";; esac\n{ends}\n",
+            right.display()
+        );
+        std::fs::write(&program, text).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    let change = |terminal: &str, role: &str, wanted: &str| {
+        let line = format!(
+            "'{}' agent {role} codex; sleep 300",
+            env!("CARGO_BIN_EXE_rally")
+        );
+        let new = [
+            "new-session",
+            "-d",
+            "-s",
+            terminal,
+            "-x",
+            "200",
+            "-y",
+            "50",
+            "sh",
+            "-c",
+            &line,
+        ];
+        assert!(trial.outer(&new).status.success());
+        let asked = std::cell::Cell::new(false);
+        trial.until(&format!("{ends}: {wanted}"), || {
+            let screen = trial.screen(terminal);
+            if screen.contains("Go on? y/N") && !asked.replace(true) {
+                trial.outer(&["send-keys", "-t", terminal, "y", "Enter"]);
+            }
+            screen.contains(wanted).then_some(screen)
+        })
+    };
+    trial.type_rally("one");
+    let first = trial.event("watchman", "began", 1);
+    trial.event("lamplighter", "began", 1);
+    if ends == "exit 0" {
+        // The Watchman is then tmux's only session, and its server ends with it.
+        let mut tmux = trial.command("tmux");
+        tmux.arg("-S").arg(trial.path("h/sessions/tmux.sock"));
+        let closed = tmux.args(["kill-session", "-t", "=lamplighter"]).output();
+        assert!(closed.unwrap().status.success());
+    }
+    let settings = || std::fs::read_to_string(trial.path("h/settings.json")).unwrap();
+    let before: Value = settings().parse().unwrap();
+    breaks("codex");
+    let screen = change(
+        "a",
+        "watchman",
+        "The Watchman runs Claude Code again, in the conversation it had.",
+    );
+    assert!(
+        screen.contains("Codex closed as soon as it started"),
+        "{screen}"
+    );
+    assert_eq!(
+        screen.contains("no such option"),
+        ends.contains("no such option"),
+        "{screen}"
+    );
+    assert!(!screen.contains("now uses"), "{screen}");
+    let again = trial.event("watchman", "began", 2);
+    assert_eq!(
+        (&again["resumed"], &again["id"]),
+        (&json!(true), &first["id"])
+    );
+    assert!(
+        !again["line"].as_str().unwrap().contains("Your role's text"),
+        "{again}"
+    );
+    let after: Value = settings().parse().unwrap();
+    assert_eq!(after["agent"], before["agent"]);
+    assert!(
+        after["agents"]
+            .as_object()
+            .is_none_or(|agents| agents.is_empty()),
+        "{after}"
+    );
+
+    // A team's the same.
+    let begun = trial.rally(&["begin", "--teams-only"]);
+    assert!(begun.status.success(), "{}", said(&begun));
+    let team = trial.event("team-1", "began", 1);
+    change(
+        "t",
+        "teams",
+        "The teams run Claude Code again, in the conversations they had.",
+    );
+    let again = trial.event("team-1", "began", 2);
+    assert_eq!(
+        (&again["resumed"], &again["id"]),
+        (&json!(true), &team["id"])
+    );
+
+    breaks("claude");
+    let screen = change("b", "watchman", "Nobody is the Watchman now.");
+    assert!(
+        screen.contains("The old one didn't start either: Claude Code closed"),
+        "{screen}"
+    );
+    assert!(screen.contains("type `rally`"), "{screen}");
+    // What it says to do works once the agent does.
+    std::fs::rename(trial.path("bin/claude.right"), trial.path("bin/claude")).unwrap();
+    trial.type_rally("two");
+    let back = trial.event("watchman", "began", 3);
+    assert_eq!(
+        (&back["resumed"], &back["id"]),
+        (&json!(true), &first["id"])
+    );
+}
+
 fn conforms(agent: &Agent) {
     let (can, name) = (agent.can(), agent.name());
     let trial = Trial::new(agent);
@@ -277,6 +654,37 @@ fn conforms(agent: &Agent) {
             "{name}: the person said yes to these"
         );
     }
+
+    // RAL-353: an instruction it records names the project, and the person isn't told the one they're in.
+    let grant = [
+        "grant",
+        "--team",
+        "watchman",
+        "--scope",
+        "instruction",
+        "--direct",
+        "--note",
+        "ask me first",
+    ];
+    let mut agent = trial.command(env!("CARGO_BIN_EXE_rally"));
+    let pairing = trial.path("h/parts/pairing/agent-watchman.json");
+    assert!(pairing.exists(), "{name}: {}", pairing.display());
+    let done = agent
+        .env("RALLY_CONFIG", pairing)
+        .env("RALLY_AGENT", "watchman")
+        .env("RALLY_NAME", "watchman")
+        .args(grant)
+        .output()
+        .unwrap();
+    assert!(done.status.success(), "{name}: {}", said(&done));
+    let kept: Value =
+        serde_json::from_str(&said(&trial.rally(&["role", "watchman", "--json"]))).unwrap();
+    assert_eq!(kept["instructions"][0]["project"], "app", "{name}: {kept}");
+    let shown = said(&trial.rally(&["role", "watchman"]));
+    assert!(
+        shown.contains(": \"ask me first\"") && !shown.contains("in app"),
+        "{name}: {shown}"
+    );
 
     // The key is nowhere another account can read it.
     for what in [

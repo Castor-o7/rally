@@ -163,9 +163,12 @@ enum InboxAction {
 enum Command {
     /// Choose the agent, the number of teams and how Rally starts. It asks a few questions.
     Setup {
-        /// Take the usual answers and ask nothing.
+        /// Take the usual answers and ask nothing. It keeps the agent chosen before, or takes the one in --agent.
         #[arg(long)]
         yes: bool,
+        /// With --yes: the agent to use, claude or codex.
+        #[arg(long, requires = "yes")]
+        agent: Option<String>,
     },
     /// Add, replace or remove your agent's API key. It asks for the key, and shows nothing as you type.
     Key {
@@ -186,6 +189,23 @@ enum Command {
     /// gives its sessions (RAL-291).
     #[command(hide = true)]
     ReadKey { agent: String },
+    /// Have another agent take over a role, such as `rally agent watchman codex`. It is given your standing instructions
+    /// and what was in hand, and shows them to you first (RAL-354).
+    Agent {
+        /// watchman, lamplighter or teams.
+        role: String,
+        /// claude or codex.
+        agent: String,
+    },
+    /// What a role is told and is doing: its standing instructions from the person, in their words, and its priorities
+    /// now, with what came since they were written (RAL-353).
+    Role {
+        /// watchman, lamplighter, or a team such as team-1.
+        role: String,
+        /// Print it as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Note that this agent is stopped at a prompt for the person. Its own hook runs this (RAL-330).
     #[command(hide = true)]
     SawPrompt,
@@ -1591,8 +1611,10 @@ fn launcher(command: Option<&Command>, with_db: bool) -> Option<Result<(), Strin
         |act: &dyn Fn(&Home) -> Result<(), String>| Some(Home::from_env().and_then(|h| act(&h)));
     match command {
         None => run(&launch::start),
-        Some(Command::Setup { yes: true }) => run(&|home| setup::defaults(home).map(drop)),
-        Some(Command::Setup { yes: false }) => run(&|home| {
+        Some(Command::Setup { yes: true, agent }) => {
+            run(&|home| setup::defaults(home, agent.as_deref()).map(drop))
+        }
+        Some(Command::Setup { yes: false, .. }) => run(&|home| {
             if !launch::at_a_terminal() {
                 return Err("`rally setup` asks questions, so type it in a terminal; `rally setup --yes` takes the usual answers".to_owned());
             }
@@ -1626,6 +1648,9 @@ fn launcher(command: Option<&Command>, with_db: bool) -> Option<Result<(), Strin
             println!("{}", key.reveal());
             Ok(())
         }),
+        Some(Command::Agent { role, agent }) => {
+            run(&|home| launch::change_agent(home, role, agent))
+        }
         Some(Command::SawPrompt) => run(&launch::saw_prompt),
         Some(Command::SawSession) => run(&launch::saw_session),
         Some(Command::Attach { who }) => run(&|home| launch::attach_named(home, who.as_deref())),
@@ -5463,6 +5488,7 @@ fn run(cli: Cli, command: Command) -> Result<String, Box<dyn std::error::Error>>
         | Command::Key { .. }
         | Command::WithKey { .. }
         | Command::ReadKey { .. }
+        | Command::Agent { .. }
         | Command::SawPrompt
         | Command::SawSession
         | Command::MarshalShim { .. }
@@ -5956,6 +5982,37 @@ fn run(cli: Cli, command: Command) -> Result<String, Box<dyn std::error::Error>>
                 views::team_record(ledger, &team, page)
             });
         }
+        Command::Role { role, json } => {
+            let backend = Backend::choose(location.as_ref(), &config_path(cli.config)?, false)?;
+            let path = format!("/v1/roles/{}", encode(&role));
+            let said = backend.read(&path, None, &Page::default(), |ledger, _| {
+                rally::role::statement(ledger, &role)
+            })?;
+            if json {
+                return Ok(said);
+            }
+            // Which program has the role is this computer's to say, not the ledger's.
+            let home = rally::home::Home::from_env().ok();
+            let here = home.as_ref().and_then(rally::launch::project_name);
+            let settings =
+                home.and_then(|home| rally::settings::Settings::load(&home).ok().flatten());
+            let agent = settings.and_then(|settings| settings.agent_of(&role).ok());
+            let now = now_ms()?;
+            let date = |at_ms| rally::launch::local_time(at_ms, "%-d %B");
+            let time = |at_ms| match date(at_ms) == date(now) {
+                true => rally::launch::local_time(at_ms, "%H:%M"),
+                false => rally::launch::local_time(at_ms, "%-d %B, %H:%M"),
+            };
+            let value: Value = serde_json::from_str(&said)?;
+            let agent = agent.as_ref().map(|agent| agent.name());
+            return Ok(rally::role::text(
+                &value,
+                agent,
+                here.as_deref(),
+                date,
+                time,
+            ));
+        }
         Command::TrackRecord { team, as_of, after } => {
             let backend = Backend::choose(location.as_ref(), &config_path(cli.config)?, false)?;
             let path = match &team {
@@ -6060,6 +6117,15 @@ fn run(cli: Cli, command: Command) -> Result<String, Box<dyn std::error::Error>>
                 (true, _) => json!({"from": "direct"}),
                 (false, Some(by)) => json!({"from": "relayed", "by": by}),
                 (false, None) => return Err("say --direct or --relayed-by".into()),
+            };
+            // An agent of Rally's own says what the person told it: the project is this computer's to add.
+            let scope = match std::env::var_os(rally::launch::AGENT_ENV) {
+                Some(_) if scope.trim() == rally::role::INSTRUCTION => {
+                    let home = rally::home::Home::from_env().ok();
+                    let project = home.and_then(|home| rally::launch::project_name(&home));
+                    rally::role::scope(project.as_deref())
+                }
+                _ => scope,
             };
             let mut body = json!({"change": "standing", "standing": "grant", "team": team,
                                   "scope": scope, "note": note, "given": given});
