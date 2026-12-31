@@ -615,13 +615,13 @@ pub fn status_words(status: &Value) -> String {
             agent["on_a_screen"] == json!(true),
         ) {
             (false, _) if team_number(&text(&agent["name"])).is_some() => format!(
-                "stopped with an error; `rally begin --teams-only --teams {teams}` starts it again"
+                "ended with an error; `rally begin --teams-only --teams {teams}` starts it again"
             ),
             (false, _) if agent["never_began"] == json!(true) => {
                 "closed before it began; type `rally`, and choose Yes if Claude Code asks and you trust the folder"
                     .to_owned()
             }
-            (false, _) => "stopped with an error; `rally` starts it again".to_owned(),
+            (false, _) => "ended with an error; `rally` starts it again".to_owned(),
             (true, true) => "running, on a screen".to_owned(),
             (true, false) => "running, hidden".to_owned(),
         };
@@ -637,7 +637,7 @@ pub fn status_words(status: &Value) -> String {
                 format!("{how}; its session hasn't begun")
             } else {
                 format!(
-                    "{how}, stopped at a question for you {}",
+                    "{how}, waiting for your answer: it asked {}",
                     ago(now_ms() - at)
                 )
             }
@@ -659,8 +659,9 @@ pub fn status_words(status: &Value) -> String {
     }
     let waiting: Vec<String> = rows("stopped_with_rally").iter().map(text).collect();
     if let Some(count) = highest(&waiting) {
+        let them = if waiting.len() == 1 { "it" } else { "them" };
         out += &format!(
-            "  {} stopped with Rally: ask the Watchman to start them again (`rally begin --teams-only --teams {count}`)\n",
+            "  {} stopped when Rally did: ask the Watchman to start {them} again (`rally begin --teams-only --teams {count}`)\n",
             waiting.join(", ")
         );
     }
@@ -1449,6 +1450,36 @@ pub fn at_a_terminal() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn status_says_why_each_team_stopped() {
+        let words = |gone: Value| {
+            status_words(&json!({
+                "running": true,
+                "agents": [
+                    {"name": "team-1", "ok": false},
+                    {"name": "team-2", "ok": true, "on_a_screen": false,
+                     "waiting_for_you": {"kind": "permission_prompt", "at_ms": now_ms()}},
+                ],
+                "stopped_with_rally": gone,
+            }))
+        };
+        let one = words(json!(["team-3"]));
+        for wanted in [
+            "team-1        ended with an error; `rally begin --teams-only --teams 2` starts it again\n",
+            "team-2        running, hidden, waiting for your answer: it asked just now\n",
+            "team-3 stopped when Rally did: ask the Watchman to start it again (`rally begin --teams-only --teams 3`)\n",
+        ] {
+            assert!(one.contains(wanted), "{wanted}{one}");
+        }
+        let two = words(json!(["team-3", "team-4"]));
+        assert!(
+            two.contains(
+                "team-3, team-4 stopped when Rally did: ask the Watchman to start them again"
+            ),
+            "{two}"
+        );
+    }
 
     /// RAL-289: `team-1` of the project worked on now never gets what another project's `team-1` asked for.
     #[test]

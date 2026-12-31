@@ -329,7 +329,7 @@ fn rally_starts_reattaches_begins_and_stops() {
     let until = Instant::now() + Duration::from_secs(20);
     let line = loop {
         let status = said(&trial.rally(&["status"]));
-        if let Some(line) = status.lines().find(|l| l.contains("stopped with an error")) {
+        if let Some(line) = status.lines().find(|l| l.contains("ended with an error")) {
             break line.to_owned();
         }
         assert!(Instant::now() < until, "{status}");
@@ -341,7 +341,7 @@ fn rally_starts_reattaches_begins_and_stops() {
     let words: Vec<&str> = typed.split(' ').skip(1).collect();
     assert!(trial.rally(&words).status.success());
     let status = said(&trial.rally(&["status"]));
-    assert!(!status.contains("stopped with an error"), "{status}");
+    assert!(!status.contains("ended with an error"), "{status}");
     assert!(!status.contains("team-3"), "{status}");
     assert_eq!(trial.starts(5).pop().unwrap()[0], "team-1");
 
@@ -460,15 +460,15 @@ fn after_a_stop_the_teams_come_back_and_a_changed_role_is_given_once() {
         trial.starts(before + 2);
         let status = said(&trial.rally(&["status"]));
         assert!(
-            status.contains("team-1, team-2 stopped with Rally")
-                && status.contains("`rally begin --teams-only --teams 2`"),
+            status.contains("team-1, team-2 stopped when Rally did")
+                && status.contains("start them again (`rally begin --teams-only --teams 2`)"),
             "{status}"
         );
         let begun = trial.rally(&["begin", "--teams-only", "--teams", "2"]);
         assert!(begun.status.success(), "{}", said(&begun));
         let starts = trial.starts(before + 4).split_off(before);
         assert!(
-            !said(&trial.rally(&["status"])).contains("stopped with Rally"),
+            !said(&trial.rally(&["status"])).contains("stopped when Rally did"),
             "they're back"
         );
         let stopped = trial.rally(&["stop"]);
@@ -549,7 +549,7 @@ fn after_a_stop_the_teams_come_back_and_a_changed_role_is_given_once() {
     trial.type_rally("six", "app");
     let last = trial.starts(20).split_off(18);
     assert!(!told(&last, "watchman").contains("team-1"), "{last:?}");
-    assert!(!said(&trial.rally(&["status"])).contains("stopped with Rally"));
+    assert!(!said(&trial.rally(&["status"])).contains("stopped when Rally did"));
 }
 
 /// Claude Code asks about a new folder in the Watchman's session, where the person is; until they
@@ -729,7 +729,10 @@ fn a_hidden_team_at_a_prompt_says_so() {
     let kinds = run("Notification", asked);
     assert!(kinds.split('|').any(|kind| kind == "permission_prompt"));
     let status = waits(true);
-    assert!(status.contains("stopped at a question for you"), "{status}");
+    assert!(
+        status.contains("waiting for your answer: it asked"),
+        "{status}"
+    );
     let mark = trial.path("h/parts/agents/team-1.waiting.json");
     let kept = std::fs::read_to_string(&mark).unwrap();
     assert!(!kept.contains("a-secret"), "{kept}");
