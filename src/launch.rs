@@ -173,6 +173,12 @@ pub fn start(home: &Home) -> Result<(), String> {
             true => here.clone(),
             false => running(home)?.unwrap_or_else(|| here.clone()),
         };
+        if tmux.sessions()?.is_empty() {
+            // Each role's, before anything runs: a team's would only fail once the Watchman begins (RAL-360).
+            for agent in settings.agents_used()? {
+                agent.find()?;
+            }
+        }
         println!("Starting Rally in {} …", project.display());
         if tmux.sessions()?.is_empty() {
             write(&begun_file(home)?, &now_ms().to_string())?;
@@ -439,6 +445,12 @@ pub fn begin(
     }
     git(&project, &["rev-parse", "--verify", "HEAD^{commit}"]).map_err(|_| no_copies(&project))?;
     let names: Vec<String> = (1..=count).map(team).collect();
+    let sessions = tmux.sessions()?;
+    let runs = |name: &String| sessions.iter().any(|s| s.name == *name && !s.dead);
+    if !names.iter().all(runs) {
+        // Before the rally is opened, or it would stay open with nobody in it.
+        settings.agent_of(&names[0])?.find()?;
+    }
     let opened = match open {
         Some((name, projects)) => open_rally(home, name, projects, &names)?,
         None => json!("not asked for"),
