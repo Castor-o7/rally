@@ -264,6 +264,38 @@ fn terminate(pid: u32) -> Result<(), String> {
     Ok(())
 }
 
+/// What the loop last logged, so a pass that found the same isn't said again (RAL-323).
+#[derive(Default)]
+pub struct Said(Option<serde_json::Value>);
+
+impl Said {
+    /// Whether a pass's line says something the last didn't, apart from the time. A failed pass always does, and so
+    /// does the first after one.
+    pub fn is_news(&mut self, line: &str) -> bool {
+        let Ok(mut report) = serde_json::from_str::<serde_json::Value>(line) else {
+            return true;
+        };
+        if report["pass"] == "failed" {
+            self.0 = None;
+            return true;
+        }
+        if let Some(report) = report.as_object_mut() {
+            report.remove("at_ms");
+        }
+        let rows = report
+            .get_mut("watchmen")
+            .and_then(serde_json::Value::as_array_mut);
+        for row in rows.into_iter().flatten() {
+            if let Some(row) = row.as_object_mut() {
+                row.remove("due_in_s");
+            }
+        }
+        let news = self.0.as_ref() != Some(&report);
+        self.0 = Some(report);
+        news
+    }
+}
+
 /// Appends a timestamped line to `log`.
 pub fn log_line(log: &Path, line: &str) -> Result<(), String> {
     use std::io::Write;
@@ -435,5 +467,28 @@ mod tests {
             ended: None,
         };
         assert!(unexpected_end(&held).contains("ended without saying why"));
+    }
+
+    #[test]
+    fn a_pass_that_found_the_same_is_said_once() {
+        let mut said = Said::default();
+        let mut news = |line: serde_json::Value| said.is_news(&line.to_string());
+        let pass =
+            |at: i64, row: serde_json::Value| serde_json::json!({"at_ms": at, "watchmen": [row]});
+        let nothing = || serde_json::json!({"watchman": "w", "decision": "nothing new"});
+        assert!(news(pass(1, nothing())));
+        assert!(!news(pass(2, nothing())));
+        let batching = |left: u64| serde_json::json!({"watchman": "w", "decision": "batching", "due_in_s": left});
+        assert!(news(pass(3, batching(20))));
+        assert!(!news(pass(4, batching(10))));
+        let sent = |covered: &str| serde_json::json!({"watchman": "w", "decision": "sent", "covered": covered});
+        assert!(news(pass(5, sent("1-2"))) && news(pass(6, sent("3-4"))));
+        assert!(news(pass(7, nothing())));
+        // Each failure is said, and that it ended.
+        let failed =
+            |n: u32| serde_json::json!({"pass": "failed", "error": "e", "failures_in_a_row": n});
+        assert!(news(failed(1)) && news(failed(1)));
+        assert!(news(pass(8, nothing())));
+        assert!(!news(pass(9, nothing())));
     }
 }

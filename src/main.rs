@@ -3531,17 +3531,22 @@ fn blind_spots(report: &Value) -> Vec<String> {
 }
 
 /// `--every` for `digest` and `wake` (RAL-86): each report and each failed pass on its own line,
-/// backing off through failures that clear with time, until one that won't, which is returned.
+/// backing off through failures that clear with time, until one that won't, which is returned. A report
+/// `is_news` says no to isn't printed.
 fn run_every(
     every_ms: u64,
     preflight: impl FnMut() -> Result<(), Box<dyn std::error::Error>>,
     pass: impl FnMut() -> Result<String, Box<dyn std::error::Error>>,
+    mut is_news: impl FnMut(&str) -> bool,
 ) -> Box<dyn std::error::Error> {
     rally::retry::run(
         every_ms,
         preflight,
         pass,
         |line| {
+            if !is_news(line) {
+                return;
+            }
             println!("{}", escape_for_terminal(line));
             let _ = std::io::Write::flush(&mut std::io::stdout());
         },
@@ -6395,7 +6400,7 @@ fn run(cli: Cli, command: Command) -> Result<String, Box<dyn std::error::Error>>
                 Backend::choose(location.as_ref(), &config, false)?;
                 Ok(())
             };
-            return Err(run_every(every, preflight, pass));
+            return Err(run_every(every, preflight, pass, |_| true));
         }
         Command::Digest {
             quiet,
@@ -6489,7 +6494,8 @@ fn run(cli: Cli, command: Command) -> Result<String, Box<dyn std::error::Error>>
                 alarm_after_ms: Some(alarm_after),
             };
             rally::digest_loop::hold(&pid_file, &settings)?;
-            let error = run_every(every, preflight, pass);
+            let mut said = rally::digest_loop::Said::default();
+            let error = run_every(every, preflight, pass, |line| said.is_news(line));
             rally::digest_loop::ended(&pid_file, 1, &error.to_string());
             return Err(error);
         }
