@@ -747,6 +747,35 @@ def fetch(path: Path, sha: str) -> None:
     git("cat-file", "-e", f"{sha}^{{commit}}", cwd=path)
 
 
+_VERSION_LINE = re.compile(r'(?m)^version\s*=\s*"([^"]+)"')
+_releases: dict[str, bool] = {}
+
+
+def is_release(name: str, full: str, sha: str) -> bool:
+    """Whether a commit on main is a release (RAL-376): a tag points at it, or it changes the version
+    in the root Cargo.toml from its first parent's. Such a head keeps its queued jobs when main moves
+    on, so that the commit a release is built from always has its own check (0.2.0's was dropped a
+    minute after it merged). When it can't be told, it counts as one: a check too many, never one too
+    few. An answer is kept; a doubt is asked again."""
+    key = f"{name}@{sha}"
+    if key in _releases:
+        return _releases[key]
+    try:
+        with repo_lock(name):
+            path = mirror(name, full)
+            fetch(path, sha)
+            tagged = bool(git("tag", "--points-at", sha, cwd=path).strip())
+
+            def version(rev: str) -> str | None:
+                found = _VERSION_LINE.search(git("show", f"{rev}:Cargo.toml", cwd=path, check=False))
+                return found.group(1) if found else None
+            now = version(sha)
+            _releases[key] = tagged or (now is not None and now != version(f"{sha}^1"))
+    except (subprocess.CalledProcessError, OSError):
+        return True
+    return _releases[key]
+
+
 def job_command(job: Job, play: bool, unit: str | None = None) -> list[str]:
     """The job inside its systemd scope: capped memory and CPU, and `timeout` as the backstop.
     `unit` names the scope, so the run can be stopped by it (RAL-288)."""
@@ -1794,9 +1823,12 @@ def serve(repos: dict[str, str], gh: GitHub, state: State, once: bool = False,
           prune_root: Path | None = None, prune_remove: bool = False,
           prune_artifacts_remove: bool = False,
           alarm: TokenAlarm | None = None, sleep=time.sleep, polls: int | None = None,
-          heartbeat: Path | None = None, clock=time.time) -> None:
+          heartbeat: Path | None = None, clock=time.time, release=None) -> None:
     """Polls until stopped. `once` is one pass that then waits for its jobs; `polls` (for tests)
-    stops after that many passes. Each pass ends by writing `heartbeat` (RAL-259)."""
+    stops after that many passes. Each pass ends by writing `heartbeat` (RAL-259). `release` says
+    whether a main head is a release (RAL-376): [`is_release`] unless a test gives its own."""
+    release = release or is_release
+    kept: set[str] = set()          # main heads kept though main moved, said once
     heartbeat = heartbeat or HEARTBEAT
     alarm = alarm or TokenAlarm()
     forbidden: set[str] = set()     # repositories last answered with a plain 403, said once
@@ -1918,13 +1950,20 @@ def serve(repos: dict[str, str], gh: GitHub, state: State, once: bool = False,
                 alarm.answered()
                 # RAL-247: a pull request that moved to a newer head, or closed, drops its older
                 # head's jobs: queued ones never start, running ones are stopped (RAL-288). When main
-                # moves, its older heads' queued jobs go too, and a running one finishes (RAL-361). A
+                # moves, its older heads' queued jobs go too, and a running one finishes (RAL-361),
+                # except a release's, which are kept (RAL-376). A
                 # commit that's still some head here (main's too, or another pull request's) is kept.
                 now_at = {h["ref"]: h["sha"] for h in heads}
                 current = set(now_at.values())
                 for key, (rname, ref, drop) in list(running.items()):
                     sha = key.split("@", 1)[1]
                     if rname != name or sha in current:
+                        continue
+                    # RAL-376: a release's commit keeps its check, however fast main moves on.
+                    if ref == "main" and not drop.is_set() and release(name, full, sha):
+                        if key not in kept:
+                            kept.add(key)
+                            log(f"{key} (main): kept though main moved on: a release")
                         continue
                     newer = now_at.get(ref)
                     reason = (f"superseded by {newer[:12]}" if newer

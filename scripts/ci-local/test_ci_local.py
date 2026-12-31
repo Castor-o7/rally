@@ -1741,6 +1741,60 @@ class StopRunningTests(unittest.TestCase):
         self.assertEqual(self.stopped, [])
 
 
+class ReleaseHeadTests(unittest.TestCase):
+    """RAL-376: which commits on main count as a release."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.repo = Path(tmp.name)
+        for attr in ("mirror", "fetch", "_releases"):
+            self.addCleanup(setattr, ci_local, attr, getattr(ci_local, attr))
+        ci_local.mirror = lambda name, full: self.repo
+        ci_local.fetch = lambda path, sha: None
+        ci_local._releases = {}
+        self.git("init", "--quiet", "--initial-branch=main")
+        self.first = self.commit('[package]\nname = "x"\nversion = "0.2.0"\n')
+
+    def git(self, *args):
+        return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args],
+                              cwd=self.repo, check=True, capture_output=True, text=True).stdout.strip()
+
+    def commit(self, cargo_toml=None):
+        if cargo_toml is not None:
+            (self.repo / "Cargo.toml").write_text(cargo_toml)
+            self.git("add", "Cargo.toml")
+        self.git("commit", "--quiet", "--allow-empty", "-m", "c")
+        return self.git("rev-parse", "HEAD")
+
+    def test_a_commit_that_changes_nothing_of_the_version_is_no_release(self):
+        self.assertFalse(ci_local.is_release("x", "o/x", self.commit()))
+
+    def test_a_version_change_is_a_release(self):
+        bump = self.commit('[package]\nname = "x"\nversion = "0.2.1"\n')
+        self.assertTrue(ci_local.is_release("x", "o/x", bump))
+        self.assertFalse(ci_local.is_release("x", "o/x", self.commit()))     # the commit after it isn't
+
+    def test_a_dependency_s_version_is_not_the_package_s(self):
+        dep = self.commit('[package]\nname = "x"\nversion = "0.2.0"\n[dependencies]\ny = { version = "2" }\n')
+        self.assertFalse(ci_local.is_release("x", "o/x", dep))
+
+    def test_a_tagged_commit_is_a_release(self):
+        sha = self.commit()
+        self.git("tag", "v9")
+        self.assertTrue(ci_local.is_release("x", "o/x", sha))
+
+    def test_a_doubt_counts_as_a_release_and_is_asked_again(self):
+        sha = self.commit()
+
+        def fails(path, sha):
+            raise subprocess.CalledProcessError(128, "git fetch")
+        ci_local.fetch = fails
+        self.assertTrue(ci_local.is_release("x", "o/x", sha))
+        ci_local.fetch = lambda path, sha: None
+        self.assertFalse(ci_local.is_release("x", "o/x", sha))
+
+
 class FivePushesTests(unittest.TestCase):
     """RAL-247's done-when: five rapid pushes to one pull request run one check, main's first; and
     RAL-361's: merges in a row leave main's running check and its newest head's, none between."""
@@ -1795,14 +1849,28 @@ class FivePushesTests(unittest.TestCase):
                     time.sleep(0.05)
         state = ci_local.State(Path(tmp.name) / "s.json")
         alarm = ci_local.TokenAlarm(Path(tmp.name) / "alarm.json", inbox=lambda *a: {"recorded": 1})
+        releases = getattr(self, "releases", set())
         ci_local.serve({"marshal": "Castor-o7/marshal"}, Gh(), state, alarm=alarm, sleep=sleep,
-                       polls=len(heads) + 1)
+                       polls=len(heads) + 1, release=lambda name, full, sha: sha in releases)
+        results = {k.split("@")[1]: v["result"] for k, v in state.data["done"].items()}
+        if releases:
+            return ran, dropped, results, logged
         # The one running finishes, those between never start, and the pull request's isn't touched.
         self.assertEqual(ran, [heads[0], heads[3], "e" * 40], logged)
         self.assertEqual(sorted(dropped), heads[1:3])
-        results = {k.split("@")[1]: v["result"] for k, v in state.data["done"].items()}
         self.assertEqual(results[heads[0]], "passed")
         self.assertEqual(results[heads[1]], f"dropped: superseded by {heads[2][:12]}")
+
+    def test_a_release_between_merges_keeps_its_check(self):
+        """RAL-376: 0.2.0's commit was passed over a minute after it merged. A release's head waits
+        its turn and runs, though main has moved on twice; the plain merge beside it is still dropped."""
+        self.releases = {"b" * 40}
+        ran, dropped, results, logged = self.test_merges_in_a_row_check_the_running_head_and_the_newest()
+        self.assertEqual(ran, ["a" * 40, "b" * 40, "d" * 40, "e" * 40], logged)
+        self.assertEqual(dropped, ["c" * 40])
+        self.assertEqual(results["b" * 40], "passed")
+        said = [line for line in logged if "kept though main moved on: a release" in line]
+        self.assertEqual(len(said), 1, logged)
 
     def test_five_rapid_pushes_run_one_check(self):
         tmp = tempfile.TemporaryDirectory()
