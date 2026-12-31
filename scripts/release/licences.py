@@ -6,8 +6,9 @@ usage: licences.py <out-file> --source <url> --agpl <text> [--also <name>=<text>
 Run in the workspace. For each crate the programs link to: its name, version, licence and where it came from, then the
 licence files it was published with. For one published without, the text from its own repository, kept in licences/ here as
 <crate>-<version>.txt. Without that either, it's listed by its declared licence, and the standard AGPL, Apache and MIT
-texts are at the end. It fails on a crate that declares no licence, and on one that's under MIT alone and has no text:
-MIT asks for its authors' copyright line, which the standard text can't give.
+texts are at the end. It fails on a crate that declares no licence, and on one with no text that can't be had under the
+Apache License or the AGPL alone. The others, such as MIT and BSD, ask for their authors' copyright line, which a
+standard text can't give.
 Rust's standard library is in every program too: its notices go beside <out-file>, as LICENSES.rust-library.html.
 """
 import argparse
@@ -55,6 +56,44 @@ for line in tree.splitlines():
         if "(proc-macro)" not in line:
             linked.add((m[1], m[2]))
 
+
+
+def standard_text_is_enough(licence):
+    """Whether a declared licence, such as "MIT OR Apache-2.0", can be met by the Apache or AGPL text alone."""
+    words = re.findall(r"[()]|[^\s()/]+|/", licence)
+
+    def either():
+        met = both()
+        while words and words[0] in ("OR", "/"):
+            words.pop(0)
+            met = both() or met
+        return met
+
+    def both():
+        met = one()
+        while words and words[0] == "AND":
+            words.pop(0)
+            met = one() and met
+        return met
+
+    def one():
+        word = words.pop(0)
+        if word == "(":
+            met = either()
+            words.pop(0)
+            return met
+        if words and words[0] == "WITH":
+            # An exception has a text of its own, which isn't here.
+            del words[:2]
+            return False
+        return word in ("Apache-2.0", "AGPL-3.0", "AGPL-3.0-only", "AGPL-3.0-or-later")
+
+    met = either()
+    if words:
+        sys.exit(f"licences: {licence!r} can't be read")
+    return met
+
+
 CODE = {".rs", ".c", ".h", ".py", ".go", ".pl", ".js", ".sh"}
 names = re.compile(r"^(licen[cs]e|copying|copyright|notice|unlicense)", re.I)
 packages = json.loads(cargo("metadata", "--locked", "--format-version", "1"))["packages"]
@@ -83,7 +122,7 @@ for p in sorted(packages, key=lambda p: (p["name"], p["version"])):
     if not files and kept.is_file():
         texts.append((f"{p['name']} {p['version']}", kept.read_text().strip()))
     elif not files:
-        if p["license"] == "MIT":
+        if not standard_text_is_enough(p["license"]):
             sys.exit(f"licences: {title} has no licence file: put its repository's in {kept}")
         bare.append(title)
 if len(crates) != len(linked):
