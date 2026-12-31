@@ -1462,6 +1462,11 @@ fn a_start_shows_the_dashboards_code_until_a_browser_is_signed_in() {
         .to_owned();
     // The Lamplighter is there already, or the dashboard would say that it isn't running.
     trial.wait_for(&["lamplighter 0", "watchman 0"]);
+    // Rally doesn't wait for the browser, so it may write this after the code is shown.
+    while !opened().ends_with('\n') {
+        assert!(Instant::now() < until, "the browser was never opened");
+        std::thread::sleep(Duration::from_millis(50));
+    }
     let given = opened();
     let address = given.trim().strip_prefix("http://").unwrap();
     let address = address
