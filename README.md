@@ -1,7 +1,7 @@
 # Rally
 
-Rally is a ledger of progress for a muster of agents, with a launcher and a dashboard. It starts sessions of a coding
-agent on one Git project, records what each team claims, submits and has verified in an append-only, hash-chained ledger, and
+Rally is a ledger of progress for a swarm/flock/fleet etc of agents, with a launcher and a dashboard. It starts coding-agent sessions on
+one Git project, records what each team claims, submits and has verified in an append-only, hash-chained ledger, and
 serves a web page showing the current state. The ledger holds what is written to it with `rally` commands, and what the
 service itself observes. It doesn't hold the agents' conversations, messages or tool use.
 
