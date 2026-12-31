@@ -133,16 +133,18 @@ one its `init.defaultBranch` names, else `main`, else `master`, else the one che
 
 **A commit with no work in it** (RAL-365). An agent whose commit fails can submit the commit it started from and say the
 work is done, as Codex did on 2026-12-31. When the diff changes no file, the CLI warns, and says how many files in the
-folder aren't committed. That covers a commit already on the default branch, and an empty one. A commit that one of
-Rally's own team worktrees was made at counts too, whatever branch the project is on. Nothing is refused: a story can
+folder aren't committed. That covers an empty commit, and the one that one of
+Rally's own team worktrees was made at, whatever branch the project is on. A commit that's already on the default branch
+is told apart, since its work may be there: "this commit is already on main: it adds nothing to it". From a team's
+worktree, so is one already on the branch checked out in the project's folder. Nothing is refused: a story can
 rightly need no change, or its work can be merged already. It isn't told for a submission made outside the project's
 repository, or for evidence that names no commit, and an unmerged commit from an earlier story isn't noticed, since it
 does change files.
 
 With `--submit-diffs` (env `RALLY_SUBMIT_DIFFS`), the service also takes it into the submit's record, as
 `diff`, declared, at most 100 files; `rally waiting` carries it, and the digest's "Waiting for you" line gives it
-and flags a revert. From a diff that changes no file, `rally waiting` and `rally show` give `no_work`, the digest says
-`NO WORK?`, and the dashboard says so beside the evidence. It's worked out from the diff, and has no field in the record. `/v1/whoami` says `submit_diffs`, and the CLI sends it only then; without the flag, a submit
+and flags a revert. From a diff that changes no file, `rally waiting` and `rally show` give `no_work`, or `already_on` for a commit
+that's already on the branch, the digest says `NO WORK?` or `NOTHING NEW?`, and the dashboard says so beside the evidence. It's worked out from the diff, and has no field in the record. `/v1/whoami` says `submit_diffs`, and the CLI sends it only then; without the flag, a submit
 carrying one is refused. It's off by default for the reason `--request-keys` is: a build before RAL-226 reads a
 submit with a `diff` as newer and goes read-only. Turn it on once a build from RAL-226 on is the rollback target.
 

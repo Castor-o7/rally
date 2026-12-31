@@ -232,7 +232,7 @@ commit.
 For a `local:` commit, the CLI checks that it exists in the repository the command runs in. The service doesn't repeat that.
 
 `rally submit` also reads the commit's diff against the default branch. One that changes no file is recorded, with a warning
-to the agent, and marked for the Watchman (`no_work`, or `NO WORK?` in the digest) and on the dashboard. Rally can't tell
+to the agent, and marked for the Watchman (`no_work`, or `NO WORK?` in the digest; `already_on` and `NOTHING NEW?` when the commit is on that branch already) and on the dashboard. Rally can't tell
 whether a commit that does change files does what the story asks.
 
 ## Identity and authority

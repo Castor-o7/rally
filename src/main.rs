@@ -597,7 +597,8 @@ running after this command ends.")]
         story: String,
         #[arg(long)]
         team: String,
-        /// A repository and full commit, as owner/repo@<full commit>, which Rally checks (RAL-5).
+        /// What `rally head` prints: owner/repo@<full commit>, which Rally checks (RAL-5), or
+        /// local:<folder>@<full commit> for a repository that isn't on GitHub.
         #[arg(long)]
         evidence: String,
         /// What you didn't test, in its own field.
@@ -625,7 +626,8 @@ running after this command ends.")]
         story: String,
         #[arg(long)]
         team: String,
-        /// A repository and full commit, as owner/repo@<full commit>, which Rally checks (RAL-5).
+        /// What `rally head` prints: owner/repo@<full commit>, which Rally checks (RAL-5), or
+        /// local:<folder>@<full commit> for a repository that isn't on GitHub.
         #[arg(long)]
         evidence: String,
         /// What you didn't test, in its own field.
@@ -2617,15 +2619,28 @@ fn check_evidence(
 
 /// Why `evidence` won't do for `story`, if it won't (RAL-71).
 fn evidence_problem(story: &str, evidence: &str, projects: &[Project]) -> Option<String> {
-    const FORM: &str = "write it as `rally head` prints it: owner/repo@<full commit>, or \
-                        local:<folder>@<full commit> for a repository that isn't on GitHub";
     let (repo, _) = match rally::evidence::parse(evidence) {
         Ok(parsed) => parsed,
         // A commit in a local repository (RAL-278), which must be this folder's.
         Err(_) if let Some((_, commit)) = rally::evidence::parse_local(evidence) => {
             return local_commit_problem(&commit);
         }
-        Err(why) => return Some(format!("{why}: {FORM}, or give --not-checkable")),
+        // It ends with what to do here. An agent copies an example, and takes an override it's
+        // offered (RAL-365); `--help` has both.
+        Err(why) => {
+            let why = if why.contains("owner/repo") {
+                "the evidence doesn't name a repository and a full commit"
+            } else {
+                &why
+            };
+            let here = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            let form = rally::head::form(&here)
+                .map(|form| format!(", which is {form} here"))
+                .unwrap_or_default();
+            return Some(format!(
+                "{why}: commit your work, then give what `rally head` prints{form}"
+            ));
+        }
     };
     let prefix = story.split_once('-').map_or(story, |(prefix, _)| prefix);
     if let Some(project) = projects
@@ -5442,6 +5457,7 @@ fn run(cli: Cli, command: Command) -> Result<String, Box<dyn std::error::Error>>
     // A submission's diff against the default branch, read here (RAL-226).
     let mut submit_diff: Option<Result<rally::ledger::SubmitDiff, String>> = None;
     let mut submit_local = false;
+    let mut submit_evidence = String::new();
     let (kind, body) = match command {
         Command::Setup { .. }
         | Command::Key { .. }
@@ -6299,6 +6315,7 @@ fn run(cli: Cli, command: Command) -> Result<String, Box<dyn std::error::Error>>
                 )?;
             }
             submit_diff = read_submit_diff(&evidence);
+            submit_evidence.clone_from(&evidence);
             submit_local = rally::evidence::parse_local(&evidence).is_some()
                 || !rally::merge_check::on_github(&std::env::current_dir()?);
             submission(&story, &team, &evidence, untested, false, part, of)
@@ -6322,6 +6339,7 @@ fn run(cli: Cli, command: Command) -> Result<String, Box<dyn std::error::Error>>
                 )?;
             }
             submit_diff = read_submit_diff(&evidence);
+            submit_evidence.clone_from(&evidence);
             submit_local = rally::evidence::parse_local(&evidence).is_some()
                 || !rally::merge_check::on_github(&std::env::current_dir()?);
             submission(&story, &team, &evidence, untested, true, part, of)
@@ -7167,7 +7185,12 @@ fn run(cli: Cli, command: Command) -> Result<String, Box<dyn std::error::Error>>
         out["did"] = json!(said);
     }
     if let Some(diff) = &submit_diff {
-        out["diff"] = submit_diff_note(diff, submit_local, out["diff_recorded"] == true);
+        out["diff"] = submit_diff_note(
+            diff,
+            &submit_evidence,
+            submit_local,
+            out["diff_recorded"] == true,
+        );
     }
     // RAL-171: at a merge, the conditions in force that name the story, and what the merged
     // commit's CI says, read now and printed, recorded nowhere.
@@ -7322,9 +7345,9 @@ fn read_submit_diff(evidence: &str) -> Option<Result<rally::ledger::SubmitDiff, 
     rally::merge_check::submission_diff(&here, evidence, worktrees.as_deref())
 }
 
-/// The warning for a submission with no work in it (RAL-365), with how many files in the folder
+/// The warning for a submission that changes no file (RAL-365), with how many files in the folder
 /// aren't committed: a commit that failed leaves them.
-fn no_work_warning(said: &str, kept: bool, uncommitted: usize) -> String {
+fn nothing_new_warning(name: &str, said: &str, kept: bool, uncommitted: usize) -> String {
     // The Watchman is told from the record's diff, which not every service takes.
     let seen = if kept {
         ", and the Watchman will see this"
@@ -7336,11 +7359,16 @@ fn no_work_warning(said: &str, kept: bool, uncommitted: usize) -> String {
         1 => " 1 file in this folder isn't committed.".to_owned(),
         n => format!(" {n} files in this folder aren't committed."),
     };
-    let it = said.replacen("this commit", "it", 1);
-    format!(
-        "this commit has no work in it: {it}. It's recorded{seen}. If your commit failed, \
-         commit your work and run `rally amend`.{left}"
-    )
+    let (what, when) = if name == "already_on" {
+        (said.to_owned(), "your work isn't in it")
+    } else {
+        let it = said.replacen("this commit", "it", 1);
+        (
+            format!("this commit has no work in it: {it}"),
+            "your commit failed",
+        )
+    };
+    format!("{what}. It's recorded{seen}. If {when}, commit your work and run `rally amend`.{left}")
 }
 
 /// What `rally submit` prints about its diff (RAL-226): the totals, and a warning naming each file
@@ -7348,6 +7376,7 @@ fn no_work_warning(said: &str, kept: bool, uncommitted: usize) -> String {
 /// it couldn't be read.
 fn submit_diff_note(
     diff: &Result<rally::ledger::SubmitDiff, String>,
+    evidence: &str,
     local: bool,
     kept: bool,
 ) -> Value {
@@ -7376,10 +7405,10 @@ fn submit_diff_note(
                     &diff.base[..12.min(diff.base.len())]
                 ));
             }
-            if let Some(said) = diff.no_work() {
+            if let Some((name, said)) = diff.nothing_new(evidence) {
                 let here = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
                 let left = rally::merge_check::uncommitted(&here);
-                note["warning"] = json!(no_work_warning(&said, kept, left));
+                note["warning"] = json!(nothing_new_warning(name, &said, kept, left));
             }
             note
         }

@@ -2586,8 +2586,8 @@ fn a_submission_with_no_work_in_it_is_recorded_and_flagged() {
         assert!(ok, "git {args:?}");
         text
     };
-    let run = |dir: &Path, name: &str, args: &[&str]| {
-        let out = rally()
+    let tried = |dir: &Path, name: &str, args: &[&str]| {
+        rally()
             .current_dir(dir)
             .env("RALLY_HOME", &home)
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -2599,7 +2599,10 @@ fn a_submission_with_no_work_in_it_is_recorded_and_flagged() {
             .args(["--as", name])
             .args(args)
             .output()
-            .unwrap();
+            .unwrap()
+    };
+    let run = |dir: &Path, name: &str, args: &[&str]| {
+        let out = tried(dir, name, args);
         assert!(
             out.status.success(),
             "{args:?}: {}",
@@ -2658,12 +2661,12 @@ fn a_submission_with_no_work_in_it_is_recorded_and_flagged() {
     assert_eq!(said["diff_recorded"], true, "{said}");
     assert_eq!(
         said["diff"]["warning"],
-        "this commit has no work in it: it changes no file against main. It's recorded, and the \
-         Watchman will see this. If your commit failed, commit your work and run `rally amend`. \
+        "this commit has no work in it: it changes no file against its worktree's start. \
+         It's recorded, and the Watchman will see this. If your commit failed, commit your work and run `rally amend`. \
          1 file in this folder isn't committed."
     );
 
-    let flag = "this commit changes no file against main";
+    let flag = "this commit changes no file against its worktree's start";
     let waiting = read(&project, "watchman", &["waiting"]);
     assert_eq!(waiting["waiting"][0]["no_work"], flag, "{waiting}");
     let shown = read(&project, "watchman", &["show", "ABC-1"]);
@@ -2712,6 +2715,39 @@ fn a_submission_with_no_work_in_it_is_recorded_and_flagged() {
     assert!(shown["detail"].get("no_work").is_none(), "{shown}");
     assert!(!digest("watchman").contains("NO WORK?"));
 
+    // Work that's merged before it's submitted isn't called no work.
+    std::fs::write(team.join("more.txt"), "more\n").unwrap();
+    done(&team, &["add", "more.txt"]);
+    done(&team, &["commit", "-q", "-m", "ABC-1: more"]);
+    let head = run(&team, "team-1", &["head", "--local"]);
+    done(&project, &["merge", "-q", "--ff-only", "team-1/ABC-1"]);
+    let said = submit("amend", &head);
+    let already = "this commit is already on main: it adds nothing to it";
+    let warning = said["diff"]["warning"].as_str().unwrap_or_default();
+    assert!(
+        warning.starts_with(&format!("{already}. It's recorded")),
+        "{said}"
+    );
+    let waiting = read(&project, "watchman", &["waiting"]);
+    assert_eq!(waiting["waiting"][0]["already_on"], already, "{waiting}");
+    let shown = read(&project, "watchman", &["show", "ABC-1"]);
+    assert_eq!(shown["detail"]["already_on"], already, "{shown}");
+    assert!(shown["detail"].get("no_work").is_none(), "{shown}");
+    let sent = digest("watchman");
+    assert!(sent.contains(&format!("NOTHING NEW? {already}")), "{sent}");
+
+    // The example a refusal gives is this project's own.
+    let args = ["amend", "ABC-1", "--team", "team-1", "--evidence", "done"];
+    let out = tried(&team, "team-1", &args);
+    assert!(!out.status.success());
+    let refusal = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        refusal
+            .trim()
+            .ends_with("give what `rally head` prints, which is local:app@<full commit> here"),
+        "{refusal}"
+    );
+
     // Another team's way to it: it commits in a worktree of its own making, then submits the head of
     // its first one, where nothing is left uncommitted.
     let (first, second) = (
@@ -2722,6 +2758,7 @@ fn a_submission_with_no_work_in_it_is_recorded_and_flagged() {
         let at = dir.to_str().unwrap();
         done(&project, &["worktree", "add", "-q", "--detach", at, "main"]);
     }
+    let start = done(&project, &["rev-parse", "main"]);
     run(
         &project,
         "watchman",

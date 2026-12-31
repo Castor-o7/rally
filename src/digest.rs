@@ -1311,6 +1311,9 @@ pub fn render(
                 if let Some(said) = w["no_work"].as_str() {
                     line.push_str(&format!("; NO WORK? {}", clean(said)));
                 }
+                if let Some(said) = w["already_on"].as_str() {
+                    line.push_str(&format!("; NOTHING NEW? {}", clean(said)));
+                }
                 let reads = w["requested_reads"].as_array().map_or(0, Vec::len);
                 if reads > 0 {
                     line.push_str(&format!("; {reads} read requested [declared]"));

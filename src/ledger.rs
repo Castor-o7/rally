@@ -1640,7 +1640,7 @@ impl fmt::Display for LedgerError {
             Self::AlreadyInReview(story) => write!(
                 f,
                 "{story} is already in review; to correct its evidence, amend it with \
-                 rally amend {story} --team <team> --evidence <owner/repo@full commit>"
+                 rally amend {story} --team <team> --evidence \"$(rally head)\""
             ),
             Self::Part { story, part, why } => write!(f, "{story} part {part}: {why}"),
             Self::PartsOpen {
@@ -1839,13 +1839,31 @@ impl SubmitDiff {
         self.files.iter().filter(|f| !f.reverts.is_empty())
     }
 
-    /// What's said of a commit with no work in it (RAL-365): it's on the default branch already, or
-    /// nothing in it differs. Worked out from what's recorded, so it's no field of its own.
-    pub fn no_work(&self) -> Option<String> {
-        (self.files.is_empty() && self.more_files == 0)
-            .then(|| format!("this commit changes no file against {}", self.branch))
+    /// What's said of a submission that changes no file (RAL-365), and the name views give it:
+    /// `already_on` for a commit the branch has, which is its own merge base, or `no_work` for an
+    /// empty one and for the one a team's worktree was made at. Worked out from what's recorded, so
+    /// it's no field of its own.
+    pub fn nothing_new(&self, evidence: &str) -> Option<(&'static str, String)> {
+        if !self.files.is_empty() || self.more_files > 0 {
+            return None;
+        }
+        let commit = evidence.rsplit('@').next().unwrap_or_default().trim();
+        let branch = &self.branch;
+        Some(
+            if branch != WORKTREE_START && commit.eq_ignore_ascii_case(&self.base) {
+                let said = format!("this commit is already on {branch}: it adds nothing to it");
+                ("already_on", said)
+            } else {
+                let said = format!("this commit changes no file against {branch}");
+                ("no_work", said)
+            },
+        )
     }
 }
+
+/// What a [`SubmitDiff`] says it was read against when the commit is the one a team's worktree was
+/// made at (RAL-365). No branch's name has a space in it.
+pub const WORKTREE_START: &str = "its worktree's start";
 
 /// At most this many files are listed in a [`SubmitDiff`] (RAL-226).
 pub const SUBMIT_DIFF_FILES: usize = 100;
@@ -3980,7 +3998,7 @@ fn transition(
                         return Err(part_error(format!(
                             "it's already in review; to correct its evidence, amend it with \
                              rally amend {id} --part {k} --team <team> --evidence \
-                             <owner/repo@full commit>"
+                             \"$(rally head)\""
                         )));
                     }
                     Some(_) => return Err(part_error("it's already verified".into())),

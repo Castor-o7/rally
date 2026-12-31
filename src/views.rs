@@ -194,13 +194,13 @@ pub fn stories(ledger: &Ledger, story: Option<&str>, page: &Page) -> Result<Valu
         }
         // Of the newest submission, a part's too (RAL-365).
         let submitted = detail.history.iter().rev();
-        if let Some(said) = submitted
+        if let Some((name, said)) = submitted
             .filter(|entry| matches!(entry.change, Change::Submit { .. }))
-            .map(no_work)
+            .map(nothing_new)
             .next()
             .flatten()
         {
-            shown["no_work"] = json!(said);
+            shown[name] = json!(said);
         }
         if !detail.requested_reads.is_empty() {
             shown["requested_reads"] = json!(detail.requested_reads);
@@ -376,7 +376,7 @@ pub fn close_due(story: &crate::ledger::Story) -> Option<Value> {
         "team": story.team,
         "next": format!(
             "every part is verified; the close is next: {team} runs `rally submit <STORY> --team \
-             {team} --evidence owner/repo@<full commit>` (no --part), then a verifier verifies it \
+             {team} --evidence \"$(rally head)\"` (no --part), then a verifier verifies it \
              at that commit (docs/parts.md)"
         ),
     }))
@@ -507,11 +507,11 @@ fn state_since(story: &crate::ledger::Story) -> Option<i64> {
     Some(last.at_ms)
 }
 
-/// What's said of a submission whose commit has no work in it (RAL-365), from the diff its
+/// What's said of a submission that changes no file, and its name (RAL-365), from the diff its
 /// submitter's checkout read.
-fn no_work(entry: &crate::ledger::HistoryEntry) -> Option<String> {
+fn nothing_new(entry: &crate::ledger::HistoryEntry) -> Option<(&'static str, String)> {
     match &entry.change {
-        Change::Submit { diff, .. } => diff.as_ref()?.no_work(),
+        Change::Submit { diff, evidence, .. } => diff.as_ref()?.nothing_new(evidence),
         _ => None,
     }
 }
@@ -528,8 +528,8 @@ fn latest_evidence(story: &crate::ledger::Story) -> Option<Value> {
     };
     let mut shown = json!({"kind": "declared", "seq": submit.seq, "at_ms": submit.at_ms,
                            "text": clip(evidence)});
-    if let Some(said) = no_work(submit) {
-        shown["no_work"] = json!(said);
+    if let Some((name, said)) = nothing_new(submit) {
+        shown[name] = json!(said);
     }
     let check = story.history.iter().find(|entry| {
         matches!(&entry.change, Change::EvidenceCheck { submit: s, .. } if *s == submit.seq)
@@ -1190,8 +1190,8 @@ pub fn waiting_scoped(ledger: &Ledger, readers: &Readers, all: bool) -> Value {
             // Its diff against the default branch, as the submitter's checkout read it (RAL-226).
             if let Some(diff) = diff {
                 row["diff"] = json!({"kind": "declared", "diff": diff});
-                if let Some(said) = diff.no_work() {
-                    row["no_work"] = json!(said);
+                if let Some((name, said)) = diff.nothing_new(evidence) {
+                    row[name] = json!(said);
                 }
             }
             if let Some(k) = part {

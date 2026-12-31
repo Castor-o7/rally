@@ -2223,18 +2223,18 @@ fn a_submission_with_no_work_in_it_says_so_on_the_page() {
         write(
             json!({"change": "open_rally", "name": "test", "projects": ["APP"], "teams": ["team-1"]}),
         );
-        for (story, files) in [
-            ("APP-1", json!([])),
-            (
-                "APP-2",
-                json!([{"path": "hello.txt", "added": 1, "deleted": 0}]),
-            ),
+        let hello = json!([{"path": "hello.txt", "added": 1, "deleted": 0}]);
+        let start = "0".repeat(40);
+        for (story, base, files) in [
+            ("APP-1", start.as_str(), json!([])),
+            ("APP-2", sha, hello),
+            ("APP-3", sha, json!([])),
         ] {
             write(json!({"change": "ready", "story": story}));
             write(json!({"change": "claim", "story": story, "team": "team-1"}));
             write(json!({"change": "submit", "story": story, "team": "team-1",
                 "evidence": format!("o/app@{sha}"),
-                "diff": {"branch": "main", "base": sha, "added": 0, "deleted": 0, "files": files}}));
+                "diff": {"branch": "main", "base": base, "added": 0, "deleted": 0, "files": files}}));
         }
     });
     let probe = r##"(async () => {
@@ -2244,7 +2244,7 @@ fn a_submission_with_no_work_in_it_says_so_on_the_page() {
         };
         const rows = () => [...document.querySelectorAll("#ledger tbody tr")].map((row) => row.textContent)
             .filter((text) => text.includes("o/app@"));
-        await wait(() => rows().length > 1);
+        await wait(() => rows().length > 2);
         const list = rows();
         const page = document.getElementById("story-page");
         const story = async (id) => {
@@ -2252,7 +2252,7 @@ fn a_submission_with_no_work_in_it_says_so_on_the_page() {
             await wait(() => page.querySelector(".story-history li") && page.textContent.includes(id));
             return [...page.querySelectorAll(".story-note")].map((node) => node.textContent);
         };
-        return { list, flagged: await story("APP-1"), plain: await story("APP-2") };
+        return { list, flagged: await story("APP-1"), plain: await story("APP-2"), merged: await story("APP-3") };
     })()"##;
     let (ok, seen, stderr) = run_browser_env(
         &viewer,
@@ -2271,16 +2271,25 @@ fn a_submission_with_no_work_in_it_says_so_on_the_page() {
         .iter()
         .filter_map(Value::as_str)
         .collect();
-    assert_eq!(list.len(), 2, "{seen}");
+    let already = "Already on main: this commit adds nothing to it";
+    assert_eq!(list.len(), 3, "{seen}");
     for row in list {
         assert_eq!(row.contains(words), row.contains("APP-1"), "{seen}");
+        assert_eq!(row.contains(already), row.contains("APP-3"), "{seen}");
     }
+    let merged = seen["merged"].as_array().unwrap();
+    assert!(
+        merged.contains(&json!(format!("{already} declared"))),
+        "{seen}"
+    );
     let flagged = seen["flagged"].as_array().unwrap();
     assert!(
         flagged.contains(&json!(format!("{words} declared"))),
         "{seen}"
     );
-    assert!(!seen["plain"].to_string().contains("No work"), "{seen}");
+    for words in ["No work", "Already on"] {
+        assert!(!seen["plain"].to_string().contains(words), "{seen}");
+    }
 }
 
 /// "All services running" is said only when it is, and Rally can be reached (RAL-312).

@@ -122,9 +122,13 @@ fn evidence_is_checked_at_submit_and_amended_in_review() {
     );
     let short = submit("Castor-o7/rally@0123456");
     assert!(short.contains("isn't a full hash"), "{short}");
-    assert!(short.contains("owner/repo@<full commit>"), "{short}");
+    assert!(short.contains("give what `rally head` prints"), "{short}");
     let bare = submit("abc");
-    assert!(bare.contains("isn't owner/repo@<full commit>"), "{bare}");
+    assert!(bare.contains("doesn't name a repository"), "{bare}");
+    // No override, and no made-up owner to copy.
+    for copied in ["--not-checkable", "owner/repo"] {
+        assert!(!bare.contains(copied), "{bare}");
+    }
     // Another project's prefix is checked against its own repository, from --projects.
     let projects = db.dir.path().join("projects.json");
     std::fs::write(

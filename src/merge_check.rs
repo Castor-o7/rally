@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use crate::ledger::{FileDiff, SUBMIT_DIFF_FILES, SubmitDiff};
+use crate::ledger::{FileDiff, SUBMIT_DIFF_FILES, SubmitDiff, WORKTREE_START};
 
 /// How long a fetch of the default branch may take before the local answer is given up.
 const FETCH_LIMIT: Duration = Duration::from_secs(30);
@@ -126,16 +126,7 @@ fn own_default(dir: &Path) -> Option<String> {
             let name = format!("refs/heads/{branch}");
             git_text(dir, &["rev-parse", "--verify", "-q", &name]).is_some()
         });
-    known.or_else(|| {
-        let common = git_text(
-            dir,
-            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-        )?;
-        git_text(
-            Path::new(&common),
-            &["symbolic-ref", "-q", "--short", "HEAD"],
-        )
-    })
+    known.or_else(|| project_branch(dir))
 }
 
 /// [`local`] for work named by a local commit (RAL-278), against [`own_default`], with no remote
@@ -239,10 +230,6 @@ pub const RECENT: &str = "14.days";
 /// At most this many mostly-deleting files are read line by line (RAL-226).
 const CANDIDATES: usize = 50;
 
-/// What a diff says it was read against when the commit is the one a team's worktree was made at
-/// (RAL-365). No branch's name has a space in it.
-const START: &str = "its worktree's start";
-
 /// The diff of the commit `evidence` names, for a submission (RAL-226, RAL-365): on GitHub, against
 /// the default branch there; in a local repository, against its own. `None` when it names no commit.
 /// `worktrees` is where Rally keeps its teams' worktrees.
@@ -260,17 +247,37 @@ pub fn submission_diff(
             (local_submit_diff(dir, &commit), commit)
         }
     };
-    let empty = read.as_ref().is_ok_and(|diff| diff.no_work().is_some());
-    // The project may be on a branch other than the default one, so the diff alone can't tell.
-    if !empty && worktrees.is_some_and(|all| team_start(dir, all).as_ref() == Some(&commit)) {
-        return Some(Ok(SubmitDiff {
-            branch: START.to_owned(),
-            base: commit,
-            added: 0,
-            deleted: 0,
-            files: Vec::new(),
-            more_files: 0,
-        }));
+    // Only a team's own worktree: work done in the project's folder is on its branch by then, and a
+    // worktree a person makes may start at a branch that has the work.
+    if !worktrees.is_some_and(|all| in_worktrees(dir, all)) {
+        return Some(read);
+    }
+    let none = |branch: String| SubmitDiff {
+        branch,
+        base: commit.clone(),
+        added: 0,
+        deleted: 0,
+        files: Vec::new(),
+        more_files: 0,
+    };
+    if team_start(dir).as_ref() == Some(&commit) {
+        return Some(Ok(none(WORKTREE_START.to_owned())));
+    }
+    // The project may be on a branch other than the default one, and the worktree moved along it.
+    if !read.as_ref().is_ok_and(|diff| diff.files.is_empty())
+        && let Some(branch) = project_branch(dir)
+        && git_text(
+            dir,
+            &[
+                "merge-base",
+                "--is-ancestor",
+                &commit,
+                &format!("refs/heads/{branch}"),
+            ],
+        )
+        .is_some()
+    {
+        return Some(Ok(none(branch)));
     }
     Some(read)
 }
@@ -283,14 +290,28 @@ pub fn on_github(dir: &Path) -> bool {
         .any(|remote| remote_repo(dir, remote).is_some())
 }
 
+/// Whether the checkout at `dir` is one of the worktrees Rally keeps for its teams, in `worktrees`.
+fn in_worktrees(dir: &Path, worktrees: &Path) -> bool {
+    let top = git_text(dir, &["rev-parse", "--show-toplevel"]);
+    let top = top.and_then(|top| Path::new(&top).canonicalize().ok());
+    top.zip(worktrees.canonicalize().ok())
+        .is_some_and(|(top, all)| top.starts_with(all))
+}
+
+/// The branch checked out in the project's own folder, whichever worktree `dir` is.
+fn project_branch(dir: &Path) -> Option<String> {
+    let common = git_text(
+        dir,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )?;
+    git_text(
+        Path::new(&common),
+        &["symbolic-ref", "-q", "--short", "HEAD"],
+    )
+}
+
 /// The commit the team's worktree at `dir` was made at, from the first line of its own log of HEAD.
-/// Only of a worktree under `worktrees`: one a person makes may start at a branch that has the work.
-fn team_start(dir: &Path, worktrees: &Path) -> Option<String> {
-    let top = git_text(dir, &["rev-parse", "--show-toplevel"])?;
-    let top = Path::new(&top).canonicalize().ok()?;
-    if !top.starts_with(worktrees.canonicalize().ok()?) {
-        return None;
-    }
+fn team_start(dir: &Path) -> Option<String> {
     let own = git_text(dir, &["rev-parse", "--absolute-git-dir"])?;
     let log = std::fs::read_to_string(Path::new(&own).join("logs/HEAD")).ok()?;
     let mut first = log.lines().next()?.split(' ');
@@ -747,16 +768,21 @@ mod tests {
         let on_main = commit(&work, "two");
         let said = |at: &Path, evidence: &str| {
             let read = submission_diff(at, evidence, Some(&all)).expect("it names a commit");
-            read.unwrap().no_work()
+            let said = read.unwrap().nothing_new(evidence);
+            said.map(|(name, said)| format!("{name}: {said}"))
         };
         let local = |commit: &str| format!("local:app@{commit}");
-        let main = Some("this commit changes no file against main".to_owned());
-        assert_eq!(said(&work, &local(&on_main)), main);
+        let already = |branch: &str| {
+            let said = format!("this commit is already on {branch}: it adds nothing to it");
+            Some(format!("already_on: {said}"))
+        };
+        assert_eq!(said(&work, &local(&on_main)), already("main"));
 
         run(&work, &["switch", "-q", "-c", "develop"]);
         run(&work, &["commit", "-q", "--allow-empty", "-m", "nothing"]);
         let empty = run(&work, &["rev-parse", "HEAD"]);
-        assert_eq!(said(&work, &local(&empty)), main);
+        let nothing = "no_work: this commit changes no file against";
+        assert_eq!(said(&work, &local(&empty)), Some(format!("{nothing} main")));
 
         // The team's worktree starts at a commit that main hasn't got.
         let start = commit(&work, "three");
@@ -766,8 +792,14 @@ mod tests {
         };
         let team = all.join("app/team-1");
         add(&team, &["HEAD"]);
-        let its_start = Some("this commit changes no file against its worktree's start".to_owned());
+        let its_start = Some(format!("{nothing} its worktree's start"));
         assert_eq!(said(&team, &local(&start)), its_start);
+        // Moved to a newer commit of the project's branch, which isn't main; in the project's own
+        // folder that's how finished work looks.
+        let newer = commit(&work, "newer");
+        run(&team, &["switch", "-q", "--detach", "develop"]);
+        assert_eq!(said(&team, &local(&newer)), already("develop"));
+        assert_eq!(said(&work, &local(&newer)), None);
         run(&team, &["switch", "-q", "-c", "team-1/APP-1"]);
         let done = commit(&team, "four");
         assert_eq!(said(&team, &local(&done)), None);
@@ -781,7 +813,10 @@ mod tests {
         assert_eq!(said(&theirs, &local(&done)), None);
 
         // With no GitHub remote, an owner that was made up.
-        assert_eq!(said(&work, &format!("owner/app@{on_main}")), main);
+        assert_eq!(
+            said(&work, &format!("owner/app@{on_main}")),
+            already("main")
+        );
         assert_eq!(said(&work, &format!("owner/app@{done}")), None);
 
         // On GitHub, a commit already on main.
@@ -796,7 +831,7 @@ mod tests {
         run(&work, &["config", &instead, url]);
         run(&work, &["push", "-q", "origin", "main"]);
         run(&work, &["remote", "set-head", "origin", "main"]);
-        assert_eq!(said(&work, &format!("o/app@{on_main}")), main);
+        assert_eq!(said(&work, &format!("o/app@{on_main}")), already("main"));
         assert_eq!(said(&work, &format!("o/app@{done}")), None);
 
         assert!(submission_diff(&work, "a file on my desk", Some(&all)).is_none());
