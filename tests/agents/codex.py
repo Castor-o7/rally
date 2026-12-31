@@ -19,6 +19,21 @@ if words == ["--version"]:
     sys.exit(print("codex 0 (stand-in)"))
 if words == ["login", "status"]:
     sys.exit("Not logged in" if os.path.exists(os.path.join(HERE, "signed-out")) else 0)
+if words == ["doctor", "--json"]:
+    # What the real one, 0.180.0, prints of its sign-in. The file `provider` says what it's set up to use.
+    try:
+        provider = open(os.path.join(HERE, "provider")).read()
+    except FileNotFoundError:
+        provider = "openai"
+    if provider == "changed":
+        sys.exit(print("a report nobody here can read"))
+    auth = {"openai": {"status": "fail", "details": {}, "remediation": "Run codex login."},
+            "keyless": {"status": "fail", "details": {"model provider requires OpenAI auth": "false"},
+                        "remediation": "Set MINE_KEY for the active model provider."},
+            "ollama": {"status": "ok", "details": {"model provider requires OpenAI auth": "false"},
+                       "remediation": None}}[provider]
+    print(json.dumps({"schemaVersion": 1, "checks": {"auth.credentials": auth}}))
+    sys.exit(auth["status"] != "ok")
 
 resumed = words[:1] == ["resume"]
 session = str(uuid.uuid4())

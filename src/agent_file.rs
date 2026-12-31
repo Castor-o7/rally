@@ -100,6 +100,22 @@ pub struct SignIn {
     pub check: Vec<String>,
     /// The field that says so, when it prints JSON. Without one, it exits with 0 when it is.
     pub field: Option<String>,
+    pub not_needed: Option<NotNeeded>,
+}
+
+/// How one that's signed out says whether what it's set up to use needs a sign-in at all. The last three are JSON pointers
+/// into what it prints.
+#[derive(Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NotNeeded {
+    /// The arguments that make it say so, in JSON.
+    pub check: Vec<String>,
+    /// `false`, or that word, when no sign-in is needed.
+    pub field: String,
+    /// `ok` when nothing else is missing.
+    pub status: String,
+    /// What to do about it otherwise, as a sentence for the person.
+    pub missing: String,
 }
 
 #[derive(Debug, PartialEq, Eq, Deserialize)]
@@ -281,6 +297,19 @@ impl AgentFile {
                 }
                 only(text, &|name| plain(name) || self.words.contains_key(name))
             })?;
+        }
+        let not_needed = self
+            .sign_in
+            .as_ref()
+            .and_then(|one| one.not_needed.as_ref());
+        if let Some(no) = not_needed {
+            for at in [&no.field, &no.status, &no.missing] {
+                if !at.starts_with('/') {
+                    return Err(format!(
+                        "{at:?} doesn't start with /, so it finds nothing in JSON"
+                    ));
+                }
+            }
         }
         if let Some(commands) = &self.commands {
             for rule in [&commands.alone, &commands.with_more] {

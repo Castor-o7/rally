@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use rustix::termios::{LocalModes, OptionalActions, SpecialCodeIndex, tcgetattr, tcsetattr};
 
-use crate::agent::{self, Agent, Own};
+use crate::agent::{self, Agent, Own, WithoutSignIn};
 use crate::home::Home;
 use crate::key::{self, Key};
 use crate::settings::{MAX_TEAMS, OWN_COMMAND, Place, Role, Settings};
@@ -19,10 +19,12 @@ use crate::terminal;
 const TOOL_WAIT: Duration = Duration::from_secs(15);
 
 /// How the agent would be paid for before this setup, as far as Rally can tell.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct WayIn {
     /// Whether the person is signed in to it. `None`: it couldn't be told.
     signed_in: Option<bool>,
+    /// Whether it can do without, asked only when it's signed out.
+    without: WithoutSignIn,
     /// Whether Rally keeps a key for it.
     kept: bool,
     /// Whether the key it uses before any other is set in the person's shell.
@@ -31,8 +33,13 @@ struct WayIn {
 
 impl WayIn {
     fn now(home: &Home, agent: &Agent) -> Self {
+        let signed_in = signed_in(agent, &run_tool);
         Self {
-            signed_in: signed_in(agent, &run_tool),
+            signed_in,
+            without: match signed_in {
+                Some(false) => without_sign_in(agent, &run_tool),
+                _ => WithoutSignIn::default(),
+            },
             kept: agent.takes_key() && key::kept(home, agent.key_name()),
             in_shell: agent
                 .key_variable()
@@ -42,8 +49,9 @@ impl WayIn {
     }
 
     /// Whether the agent surely can't work: `None` is given the benefit of the doubt.
-    fn shut(self) -> bool {
-        self.signed_in == Some(false) && !self.kept && !self.in_shell
+    fn shut(&self) -> bool {
+        let without = matches!(self.without, WithoutSignIn::Yes | WithoutSignIn::CantTell);
+        self.signed_in == Some(false) && !without && !self.kept && !self.in_shell
     }
 }
 
@@ -135,7 +143,7 @@ pub fn run(home: &Home, current: Option<Settings>) -> Result<Option<Settings>, S
         },
     )?;
     if way_in.shut() {
-        say(&mut out, &no_way_in(&agent))?;
+        say(&mut out, &no_way_in(&agent, &way_in))?;
         return Ok(None);
     }
     Ok(Some(answers.settings))
@@ -158,20 +166,27 @@ pub fn defaults(home: &Home) -> Result<Settings, String> {
     Ok(settings)
 }
 
-/// Refuses to start Rally when the agent isn't signed in and has no key: each session would only
-/// ask for a sign-in.
+/// Refuses to start Rally when the agent isn't signed in and has no key, unless what it's set up to use needs neither:
+/// each session would only ask for a sign-in, or fail at its first word.
 pub fn check_way_in(home: &Home) -> Result<(), String> {
     let settings = Settings::load(home)?.unwrap_or_default();
     // One that can't be run yet says so as it's started.
     for agent in settings.agents_used().unwrap_or_default() {
-        if WayIn::now(home, &agent).shut() {
-            return Err(no_way_in(&agent));
+        let way_in = WayIn::now(home, &agent);
+        if way_in.shut() {
+            return Err(no_way_in(&agent, &way_in));
         }
     }
     Ok(())
 }
 
-fn no_way_in(agent: &Agent) -> String {
+fn no_way_in(agent: &Agent, way_in: &WayIn) -> String {
+    if let WithoutSignIn::Lacks(what) = &way_in.without {
+        let name = agent.name();
+        return format!(
+            "{name} can't reach its model yet, so Rally hasn't started. {name} says: {what} Then type `rally`.\n"
+        );
+    }
     if !agent.takes_key() {
         return format!(
             "{} still needs a way in, so Rally hasn't started. Type `{}` to sign in. Then type `rally`.\n",
@@ -248,7 +263,7 @@ pub fn change_key(home: &Home) -> Result<(), String> {
     let (name, kept_as) = (agent.name(), agent.key_name());
     if !agent.takes_key() {
         return Err(format!(
-            "Rally can't give {name} an API key. It uses the account you're signed in to it with"
+            "Rally can't give {name} an API key. It uses the account or provider it's set up with"
         ));
     }
     let kept = key::kept(home, kept_as);
@@ -366,6 +381,19 @@ fn signed_in(agent: &Agent, run: RunTool) -> Option<bool> {
     }
 }
 
+/// Whether an agent that's signed out can work as it is.
+fn without_sign_in(agent: &Agent, run: RunTool) -> WithoutSignIn {
+    let Some(check) = agent.not_needed_check() else {
+        return WithoutSignIn::No;
+    };
+    let check: Vec<&str> = check.iter().map(String::as_str).collect();
+    match run(agent.program(), &check) {
+        // How it ended isn't looked at: Codex's report ends badly for anything it finds amiss.
+        Ok(Ran::Finished { printed, .. }) => agent.without_sign_in(&printed),
+        _ => WithoutSignIn::CantTell,
+    }
+}
+
 fn run_tool(name: &str, args: &[&str]) -> Result<Ran, std::io::Error> {
     let mut child = Command::new(name)
         .args(args)
@@ -461,11 +489,13 @@ impl Asking<'_> {
         };
         let name = agent.name();
         let way_in = (here.way_in)(&agent);
+        let (keyed, signed_in) = (way_in.in_shell || way_in.kept, way_in.signed_in);
         let taken = match agent {
             Agent::Known(_) if !agent.takes_key() => {
                 self.say_question(&format!(
-                    "Rally can't give {name} an API key. Its sessions use the account you're signed in to it with,\n\
-                     so there's nothing to choose here.\n"
+                    "Rally can't give {name} an API key. Its sessions use {},\n\
+                     so there's nothing to choose here.\n",
+                    agent.plan()
                 ))?;
                 Some(None)
             }
@@ -477,9 +507,9 @@ impl Asking<'_> {
         };
         let each = if matches!(agent, Agent::Own(_)) {
             "session of your agent, and uses whatever account or key it uses".to_owned()
-        } else if way_in.in_shell || way_in.kept || key.is_some() {
+        } else if keyed || key.is_some() {
             format!("{name} session, and all of them are billed to your API key")
-        } else if way_in.signed_in == Some(true) {
+        } else if signed_in == Some(true) || !agent.takes_key() {
             format!("{name} session, and all of them use {}", agent.plan())
         } else {
             format!("{name} session, and all of them use the same account")
@@ -936,6 +966,7 @@ mod tests {
 
     const SIGNED_IN: WayIn = WayIn {
         signed_in: Some(true),
+        without: WithoutSignIn::No,
         kept: false,
         in_shell: false,
     };
@@ -947,7 +978,7 @@ mod tests {
             current.unwrap_or_default(),
             &Here {
                 runs: &|agent| agent.program() != "missing",
-                way_in: &|_| way_in,
+                way_in: &|_| way_in.clone(),
             },
             &mut typed.as_bytes(),
             &mut out,
@@ -1114,20 +1145,23 @@ mod tests {
             signed_in: Some(false),
             ..WayIn::default()
         };
-        let kept = WayIn { kept: true, ..shut };
+        let kept = WayIn {
+            kept: true,
+            ..shut.clone()
+        };
         let in_shell = WayIn {
             in_shell: true,
-            ..shut
+            ..shut.clone()
         };
         assert!(shut.shut());
         for (way_in, says, enter) in [
             (SIGNED_IN, "you don't need an API key", "no key"),
-            (shut, "isn't signed in", "no key"),
+            (shut.clone(), "isn't signed in", "no key"),
             (WayIn::default(), "couldn't tell", "no key"),
             (kept, "already has an API key for", "keep it"),
             (in_shell, "in ANTHROPIC_API_KEY", "no key"),
         ] {
-            let (_, out) = asked_with(None, way_in, "\n\n");
+            let (_, out) = asked_with(None, way_in.clone(), "\n\n");
             assert!(out.contains(says), "{out}");
             assert!(out.contains(&format!("Enter = {enter} >")), "{out}");
             assert!(way_in == shut || !way_in.shut(), "{way_in:?}");
@@ -1206,7 +1240,8 @@ mod tests {
             "Rally can't:\n  - wake it.",
             "type /hooks in the Watchman's window",
             "2 of 5. Rally can't give Codex an API key.",
-            "Codex session, and all of them use the account you're signed in to it with",
+            "Its sessions use the account or provider Codex is set up with,",
+            "Codex session, and all of them use the account or provider Codex is set up with",
             "5 of 5. Agents record their work",
         ] {
             assert_eq!(out.matches(says).count(), 1, "{says}: {out}");
@@ -1214,7 +1249,7 @@ mod tests {
         let (again, _) = asked_with(Some(got.settings.clone()), SIGNED_IN, "\n\n\n");
         assert_eq!(again.settings, got.settings, "Enter keeps it");
         let codex = Agent::known("codex").unwrap();
-        assert!(!no_way_in(&codex).contains("rally key"));
+        assert!(!no_way_in(&codex, &WayIn::default()).contains("rally key"));
         for (exit, there) in [("0", true), ("1", false)] {
             let run = |_: &str, _: &[&str]| {
                 Ok(Ran::Finished {
@@ -1224,6 +1259,92 @@ mod tests {
             };
             assert_eq!(signed_in(&codex, &run), Some(there));
         }
+    }
+
+    /// RAL-363: what the real Codex 0.180.0 printed, signed out, cut to what's read.
+    #[test]
+    fn a_signed_out_codex_says_whether_it_needs_to_be() {
+        let codex = Agent::known("codex").unwrap();
+        let report = |status: &str, needs: Option<&str>, missing: Option<&str>| {
+            let mut details = serde_json::json!({"auth storage mode": "File"});
+            if let Some(needs) = needs {
+                details["model provider requires OpenAI auth"] = needs.into();
+            }
+            let auth =
+                serde_json::json!({"status": status, "details": details, "remediation": missing});
+            serde_json::json!({"schemaVersion": 1, "checks": {"auth.credentials": auth}})
+                .to_string()
+        };
+        let sign_in = "Run codex login or provide an API key through a supported auth env var.";
+        let set = "Set MINE_KEY for the active model provider.";
+        let lacks = WithoutSignIn::Lacks(set.to_owned());
+        for (what, printed, says, shut) in [
+            (
+                "nothing set up",
+                report("fail", None, Some(sign_in)),
+                WithoutSignIn::No,
+                true,
+            ),
+            // Codex then shows its sign-in screen, whatever this status says.
+            (
+                "only OPENAI_API_KEY",
+                report("ok", None, None),
+                WithoutSignIn::No,
+                true,
+            ),
+            (
+                "Ollama",
+                report("ok", Some("false"), None),
+                WithoutSignIn::Yes,
+                false,
+            ),
+            (
+                "a provider without its key",
+                report("fail", Some("false"), Some(set)),
+                lacks,
+                true,
+            ),
+            (
+                "no reason",
+                report("fail", Some("false"), None),
+                WithoutSignIn::CantTell,
+                false,
+            ),
+            (
+                "another report",
+                "{\"checks\": []}".to_owned(),
+                WithoutSignIn::CantTell,
+                false,
+            ),
+            ("no report", String::new(), WithoutSignIn::CantTell, false),
+        ] {
+            // It ends badly for anything amiss, so that says nothing.
+            let run = |name: &str, args: &[&str]| {
+                assert_eq!((name, args), ("codex", &["doctor", "--json"][..]));
+                let printed = printed.clone();
+                Ok(Ran::Finished { ok: false, printed })
+            };
+            let way_in = WayIn {
+                signed_in: Some(false),
+                without: without_sign_in(&codex, &run),
+                ..WayIn::default()
+            };
+            assert_eq!((&way_in.without, way_in.shut()), (&says, shut), "{what}");
+            if let WithoutSignIn::Lacks(_) = says {
+                assert_eq!(
+                    no_way_in(&codex, &way_in),
+                    "Codex can't reach its model yet, so Rally hasn't started. Codex says: Set MINE_KEY for the active \
+                     model provider. Then type `rally`.\n"
+                );
+            }
+        }
+        let silent = |_: &str, _: &[&str]| Ok(Ran::NoAnswer);
+        assert_eq!(without_sign_in(&codex, &silent), WithoutSignIn::CantTell);
+        let never = |_: &str, _: &[&str]| panic!("Claude Code's file has no such check");
+        assert_eq!(
+            without_sign_in(&Agent::default(), &never),
+            WithoutSignIn::No
+        );
     }
 
     #[test]

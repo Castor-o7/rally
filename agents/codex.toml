@@ -11,11 +11,13 @@ name = "Codex"
 program = "codex"
 tried = false
 install_from = "https://developers.openai.com/codex/cli"
-plan = "the account you're signed in to it with"
+plan = "the account or provider Codex is set up with"
 first_time = """
 The first time, Codex warns that some hooks need review. They're Rally's: type /hooks in the Watchman's window and
 trust them, then type `rally stop` and `rally`. Without them, Rally can't send it messages, continue its conversation
 or see that it waits for you."""
+# Codex 0.180.0 calls `-c` deprecated, and it works. Nothing else there takes hooks and an MCP server for one session: a
+# `--profile` is a file in the person's own Codex folder, in the place of one they may use.
 arguments = [
   ["resume", "{resumed_id}"],
   ["--no-daemon"], # A server shared with the person's own sessions wouldn't have this one's variables.
@@ -40,6 +42,14 @@ to_accept = "say yes"
 # It exits with 0 when signed in.
 [sign_in]
 check = ["login", "status"]
+
+# A provider such as Ollama needs no sign-in, and the check above knows only of OpenAI's. This is a report's wording, seen
+# in 0.180.0. Its status alone won't do: it's "ok" with only OPENAI_API_KEY set, and Codex then asks for a sign-in.
+[sign_in.not_needed]
+check = ["doctor", "--json"]
+field = "/checks/auth.credentials/details/model provider requires OpenAI auth"
+status = "/checks/auth.credentials/status"
+missing = "/checks/auth.credentials/remediation"
 
 [conversations]
 folder = "~/.codex"
