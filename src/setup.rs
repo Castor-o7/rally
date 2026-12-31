@@ -680,7 +680,8 @@ impl Asking<'_> {
                  \x20 `rally` alone, so they could reach the whole internet, not only this computer.\n\
                  - Git: they commit their work. They could then change every branch of the project, `main` included.\n\
                  \x20 An agent that set out to could also make a program run outside {name}'s limits, the next time\n\
-                 \x20 you use git in that agent's copy of the project.\n\n\
+                 \x20 you use git in that agent's copy of the project.\n\
+                 Even then, {name} asks you each time the Watchman starts teams or merges into your project's folder.\n\n\
                  May Rally give both to the {name} sessions it starts? Your own {name} settings aren't changed."
             ),
             shown,
@@ -1370,6 +1371,7 @@ mod tests {
             "5 of 5. Codex keeps its sessions off the network",
             "not only this computer.",
             "An agent that set out to could also make a program run outside Codex's limits,",
+            "Even then, Codex asks you each time the Watchman starts teams or merges into your project's folder.",
             "May Rally give both to the Codex sessions it starts?",
         ] {
             assert_eq!(out.matches(says).count(), 1, "{says}: {out}");

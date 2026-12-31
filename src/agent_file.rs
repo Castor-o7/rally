@@ -136,6 +136,8 @@ pub struct Limits {
     pub file: String,
     /// What they'd put there. `{folders}` is the folders, one to a line, each quoted and with a comma after it.
     pub lines: String,
+    /// What the Watchman's role says of what it's still refused after a yes, such as `rally begin`.
+    pub watchman: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Eq, Deserialize)]

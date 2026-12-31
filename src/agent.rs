@@ -293,6 +293,11 @@ impl Agent {
         self.file().is_some_and(|file| file.limits.is_some())
     }
 
+    /// What the Watchman is told of the limits that stay, whatever the person said.
+    pub fn limits_for_watchman(&self) -> Option<&str> {
+        self.file()?.limits.as_ref()?.watchman.as_deref()
+    }
+
     /// How the person allows both themselves, for `folders`: the file, and the lines to put in it.
     pub fn to_allow(&self, folders: &[PathBuf]) -> Option<(&str, String)> {
         let limits = self.file()?.limits.as_ref()?;

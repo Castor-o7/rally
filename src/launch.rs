@@ -851,6 +851,11 @@ fn ensure(home: &Home, tmux: &Tmux, project: &Path, who: &str) -> Result<bool, S
     } else if !can.wake {
         text += NO_WAKE;
     }
+    if who == WATCHMAN
+        && let Some(limits) = agent.limits_for_watchman()
+    {
+        text += &format!("\n{}\n", limits.trim());
+    }
     write(&role, &text)?;
     // It has this role only if it said something since it was given it: a start can fail before that.
     let hash = hex::encode(Sha256::digest(text.as_bytes()));

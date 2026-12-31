@@ -73,6 +73,11 @@ network_access = true
 writable_roots = [
 {folders}
 ]"""
+# `rally begin` writes to Rally's own folder, which has the keys and pairings in it, so that stays closed to it. The
+# project's own `.git` does too.
+watchman = """
+## Your sandbox
+Codex's sandbox refuses two things you need: `rally begin`, and git commands that change the project's own folder, such as a merge. Ask to run each of those outside the sandbox, and the person is asked. If you can't ask, or they say no, give them the exact command to type. Never do a team's work yourself because a team couldn't be started."""
 
 [conversations]
 folder = "~/.codex"

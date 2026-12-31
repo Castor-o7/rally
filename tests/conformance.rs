@@ -252,6 +252,11 @@ fn conforms(agent: &Agent) {
     ] {
         let given = began["role"].as_str().unwrap();
         assert!(given.contains(role), "{name}: {given}");
+        if let Some(limits) = agent.limits_for_watchman() {
+            // RAL-368: a team is refused neither, and mustn't be told to ask.
+            let told = given.contains(limits.trim());
+            assert_eq!(told, role.contains("Watchman"), "{name}: {given}");
+        }
         assert_eq!(
             given.contains("## No messages here"),
             !can.receive,
