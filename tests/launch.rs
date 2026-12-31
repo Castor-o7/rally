@@ -772,7 +772,51 @@ fn a_hidden_team_at_a_prompt_says_so() {
             .success()
     );
     trial.wait_for(&["lamplighter 0", "team-1 0", "watchman 1"]);
-    assert!(!mark.exists());
+    let kept = std::fs::read_to_string(&mark).unwrap();
+    assert!(kept.contains("not_begun"), "{kept}");
+}
+
+/// RAL-330: the trust question or a sign-in comes before any hook. This stand-in sits there and never runs one.
+#[test]
+fn a_team_that_never_begins_says_so() {
+    let trial = Trial::new();
+    trial.type_rally("one", "app");
+    trial.wait_for(&["lamplighter 0", "watchman 1"]);
+    std::fs::write(trial.path("cc/untrusted"), "").unwrap();
+    let begun = trial.rally(&["begin", "--teams-only", "--teams", "1"]);
+    assert!(begun.status.success(), "{}", said(&begun));
+    let wanted = "team-1 hasn't begun: it may be asking you something. `rally attach team-1`";
+    let status = said(&trial.rally(&["status"]));
+    assert!(!status.contains(wanted), "only starting: {status}");
+    let until = Instant::now() + Duration::from_secs(60);
+    let status = loop {
+        let status = said(&trial.rally(&["status"]));
+        if status.contains(wanted) {
+            break status;
+        }
+        assert!(Instant::now() < until, "{status}");
+        std::thread::sleep(Duration::from_millis(500));
+    };
+    assert!(status.contains("started, but not begun"), "{status}");
+    // The Watchman's hooks never ran either, but it has written its conversation: with hooks off nobody is told of it.
+    assert!(!status.contains("watchman hasn't begun"), "{status}");
+    // The person answers, and its session begins: Claude Code runs what Rally gave it for that.
+    let settings = std::fs::read(trial.path("h/parts/agents/team-1.settings.json")).unwrap();
+    let settings: serde_json::Value = serde_json::from_slice(&settings).unwrap();
+    let ours = settings["hooks"]["SessionStart"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap();
+    let hook = ours["hooks"][0]["command"].as_str().unwrap();
+    let ran = trial
+        .command("sh", "app")
+        .args(["-c", hook])
+        .output()
+        .unwrap();
+    assert!(ran.status.success(), "{}", said(&ran));
+    let status = said(&trial.rally(&["status"]));
+    assert!(!status.contains("team-1 hasn't begun"), "{status}");
 }
 
 /// An agent Rally knows nothing about, started by the person's own command.

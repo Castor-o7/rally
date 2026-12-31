@@ -462,7 +462,22 @@ pub fn saw_prompt(home: &Home) -> Result<(), String> {
 fn stopped_at(home: &Home, session: &Session, now_ms: i64) -> Option<prompts::Mark> {
     let mark = prompts::read(home, &session.name).filter(|_| !session.dead)?;
     let started = started_as(home, &session.name).at_ms;
-    mark.holds(started, session.active, now_ms).then_some(mark)
+    // With hooks turned off nothing takes that mark away, but a session that began has written its conversation.
+    let began = || {
+        let agent = Settings::load(home)
+            .ok()
+            .flatten()
+            .unwrap_or_default()
+            .agent()
+            .ok();
+        agent
+            .zip(address(home, &session.name))
+            .is_some_and(|(agent, id)| agent.spoke_since(&id, mark.at_ms))
+    };
+    if !mark.holds(started, session.active, now_ms) || (mark.not_begun() && began()) {
+        return None;
+    }
+    Some(mark)
 }
 
 /// Every agent stopped at a prompt now, and which.
@@ -534,7 +549,13 @@ pub fn status_words(status: &Value) -> String {
     for agent in rows("agents") {
         if agent["waiting_for_you"].is_object() {
             let who = text(&agent["name"]);
-            out += &format!("{who} is waiting for you: `rally attach {who}`\n");
+            out += &if agent["waiting_for_you"]["kind"] == prompts::NOT_BEGUN {
+                format!(
+                    "{who} hasn't begun: it may be asking you something. `rally attach {who}`\n"
+                )
+            } else {
+                format!("{who} is waiting for you: `rally attach {who}`\n")
+            };
         }
     }
     // Up to the highest there is, so that starting one again opens no team there wasn't.
@@ -567,10 +588,12 @@ pub fn status_words(status: &Value) -> String {
         };
         let who = text(&agent["name"]);
         let how = if let Some(at) = agent["waiting_for_you"]["at_ms"].as_i64() {
-            format!(
-                "{how}, stopped at a question for you {}",
-                ago(now_ms() - at)
-            )
+            let what = if agent["waiting_for_you"]["kind"] == prompts::NOT_BEGUN {
+                "started, but not begun,"
+            } else {
+                "stopped at a question for you"
+            };
+            format!("{how}, {what} {}", ago(now_ms() - at))
         } else if agent["ok"] == json!(true)
             && agent["on_a_screen"] == json!(false)
             && agent["prompts_seen"] == json!(false)
@@ -776,6 +799,11 @@ fn ensure(home: &Home, tmux: &Tmux, project: &Path, who: &str) -> Result<bool, S
         resume,
         line: &line,
     }));
+    let at_ms = now_ms();
+    if agent.hears() {
+        // Before it starts, since its session's start takes this away.
+        prompts::starting(home, who, at_ms)?;
+    }
     let out = run
         .output()
         .map_err(|why| format!("couldn't run tmux: {why}"))?;
@@ -783,7 +811,7 @@ fn ensure(home: &Home, tmux: &Tmux, project: &Path, who: &str) -> Result<bool, S
         let started = Started {
             hears: agent.hears(),
             to_paste: agent.to_paste(&role),
-            at_ms: now_ms(),
+            at_ms,
             given,
         };
         write(
