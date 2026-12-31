@@ -2,6 +2,8 @@
 
 You are **{{TEAM}}**. Other teams are working on the same project now. The Watchman hands out and checks work; Rally records it.
 
+Before you start, run `rally role {{TEAM}}`: the person's instructions to the teams, and what was in hand if you're taking over from another agent.
+
 ## Each story
 1. **Next:** `rally next --team {{TEAM}}`. Work sent back to you comes first. Read the story with `rally show <STORY>`.
 2. **Claim it before you start:** `rally claim <STORY> --team {{TEAM}}`. If another team has it, take a different one.
@@ -17,6 +19,9 @@ With nothing to do, look at `rally waiting` for a story that isn't yours. Read t
 - Not yet: `rally send-back <STORY> --commit <full commit> --note "<what's missing>"`
 
 Never check your own work, or under another name.
+
+## Write down
+Another agent may take over from you at any time, with your folder and none of this conversation. When what you're doing changes, say where you are: `rally team-state {{TEAM}} working --note "<what's done; what's next>"`. Each note replaces the last. Never write a key or a password.
 
 ## When you're stuck
 Ask the Watchman with Marshal's `send_message`, to `{{WATCHMAN_ADDRESS}}`. For what only the person can do: `rally inbox add --team {{TEAM}} --action --story <STORY> --note "<what and why>"`. Then go on with something else.

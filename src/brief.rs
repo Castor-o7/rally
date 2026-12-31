@@ -12,7 +12,7 @@
 use serde_json::{Value, json};
 
 use crate::designation::{self, OperatorKey};
-use crate::ledger::{Change, HistoryEntry, Ledger, StandingKind, State, same_name};
+use crate::ledger::{Change, HistoryEntry, Ledger, State, same_name};
 use crate::views::{self, LIST_LIMIT, Page, Readers, UNTRUSTED_TEXT};
 
 /// Said with every brief: it records, and doesn't grant.
@@ -95,6 +95,7 @@ pub fn brief(ledger: &Ledger, hashes: &[String], key: Option<&OperatorKey>, now_
     let teams: Vec<Value> = ledger
         .teams()
         .iter()
+        .filter(|(name, _)| !crate::role::is_alone(name))
         .filter(|(name, _)| {
             let keep = rally.is_none() || rally_teams.contains(*name);
             if !keep {
@@ -229,15 +230,16 @@ pub fn brief(ledger: &Ledger, hashes: &[String], key: Option<&OperatorKey>, now_
         .filter(|standing| standing.ended.is_none())
         .map(|standing| {
             let mut row = json!(standing);
+            row["standing"] = json!(crate::role::kind_word(standing));
             row["declared_by"] = json!(standing.source.declared_name);
             row["age_ms"] = json!(age(now_ms, standing.at_ms));
             row
         })
         .collect();
-    let by_kind = |kind: StandingKind| -> Vec<Value> {
+    let by_kind = |kind: &str| -> Vec<Value> {
         standings
             .iter()
-            .filter(|row| row["standing"] == json!(kind))
+            .filter(|row| row["standing"] == kind)
             .cloned()
             .collect()
     };
@@ -258,7 +260,7 @@ pub fn brief(ledger: &Ledger, hashes: &[String], key: Option<&OperatorKey>, now_
             Some((
                 end.seq,
                 json!({
-                    "seq": standing.seq, "standing": standing.standing, "team": standing.team,
+                    "seq": standing.seq, "standing": crate::role::kind_word(standing), "team": standing.team,
                     "story": standing.story, "note": standing.note, "kind": standing.kind,
                     "declared_by": declared_by, "ended_by": ended_by,
                     "ended_seq": end.seq, "ended_kind": end.kind, "ended_note": end.note,
@@ -270,9 +272,11 @@ pub fn brief(ledger: &Ledger, hashes: &[String], key: Option<&OperatorKey>, now_
         .collect();
     ended.sort_by_key(|(seq, _)| std::cmp::Reverse(*seq));
     let (ended, ended_total) = bounded(ended.into_iter().map(|(_, row)| row).collect());
-    let (holds, holds_total) = bounded(by_kind(StandingKind::Hold));
-    let (conditions, conditions_total) = bounded(by_kind(StandingKind::Condition));
-    let (grants, grants_total) = bounded(by_kind(StandingKind::Grant));
+    let (holds, holds_total) = bounded(by_kind("hold"));
+    let (conditions, conditions_total) = bounded(by_kind("condition"));
+    let (grants, grants_total) = bounded(by_kind("grant"));
+    // What the person told a role (RAL-353), apart from the grants, since it allows nothing.
+    let (instructions, instructions_total) = bounded(by_kind(crate::role::INSTRUCTION));
 
     let handover = match key {
         Some(_) => designation::handover(ledger, hashes, key),
@@ -317,6 +321,7 @@ pub fn brief(ledger: &Ledger, hashes: &[String], key: Option<&OperatorKey>, now_
         "holds": holds, "holds_total": holds_total,
         "conditions": conditions, "conditions_total": conditions_total,
         "grants": grants, "grants_total": grants_total,
+        "instructions": instructions, "instructions_total": instructions_total,
         "ended_standings": ended, "ended_standings_total": ended_total,
         "standings_note": STANDINGS,
         "machine_access": MACHINE_ACCESS,

@@ -461,7 +461,7 @@ function standingBox(standings, now) {
     box.append(el("p", "muted", "No holds, conditions or grants."));
     return box;
   }
-  const order = { hold: 0, condition: 1, grant: 2 };
+  const order = { hold: 0, condition: 1, grant: 2, instruction: 3 };
   rows.sort((a, b) => (order[a.standing] - order[b.standing]) || (a.seq - b.seq));
   box.append(table(["Kind", "On", "What", "Until / scope", "Declared"], rows.map((r) => [
     { text: r.standing, className: "nowrap" },

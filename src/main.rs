@@ -186,6 +186,15 @@ enum Command {
     /// gives its sessions (RAL-291).
     #[command(hide = true)]
     ReadKey { agent: String },
+    /// What a role is told and is doing: its standing instructions from the person, in their words, and its priorities
+    /// now, with what came since they were written (RAL-353).
+    Role {
+        /// watchman, lamplighter, or a team such as team-1.
+        role: String,
+        /// Print it as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Note that this agent is stopped at a prompt for the person. Its own hook runs this (RAL-330).
     #[command(hide = true)]
     SawPrompt,
@@ -5937,6 +5946,30 @@ fn run(cli: Cli, command: Command) -> Result<String, Box<dyn std::error::Error>>
             return backend.read(&path, as_of, &page, |ledger, page| {
                 views::team_record(ledger, &team, page)
             });
+        }
+        Command::Role { role, json } => {
+            let backend = Backend::choose(location.as_ref(), &config_path(cli.config)?, false)?;
+            let path = format!("/v1/roles/{}", encode(&role));
+            let said = backend.read(&path, None, &Page::default(), |ledger, _| {
+                rally::role::statement(ledger, &role)
+            })?;
+            if json {
+                return Ok(said);
+            }
+            // Which program has the role is this computer's to say, not the ledger's.
+            let settings = rally::home::Home::from_env()
+                .ok()
+                .and_then(|home| rally::settings::Settings::load(&home).ok().flatten());
+            let agent = settings.and_then(|settings| settings.agent_of(&role).ok());
+            let now = now_ms()?;
+            let date = |at_ms| rally::launch::local_time(at_ms, "%-d %B");
+            let time = |at_ms| match date(at_ms) == date(now) {
+                true => rally::launch::local_time(at_ms, "%H:%M"),
+                false => rally::launch::local_time(at_ms, "%-d %B, %H:%M"),
+            };
+            let value: Value = serde_json::from_str(&said)?;
+            let agent = agent.as_ref().map(|agent| agent.name());
+            return Ok(rally::role::text(&value, agent, date, time));
         }
         Command::TrackRecord { team, as_of, after } => {
             let backend = Backend::choose(location.as_ref(), &config_path(cli.config)?, false)?;

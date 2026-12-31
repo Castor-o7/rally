@@ -936,7 +936,11 @@ fn tracks(ledger: &Ledger) -> BTreeMap<String, Track> {
         }
         track.problems.push(fact);
     }
-    for key in ledger.teams().keys() {
+    for key in ledger
+        .teams()
+        .keys()
+        .filter(|key| !crate::role::is_alone(key))
+    {
         tracks.entry(key.clone()).or_default();
     }
     tracks
@@ -1068,7 +1072,12 @@ pub enum Readers {
 /// last read, 0 for none: every team with a declared state, a claim or a read, but `operator`.
 fn reader_teams(ledger: &Ledger) -> BTreeMap<String, u64> {
     let key = |name: &str| name.trim().to_lowercase();
-    let mut teams: BTreeMap<String, u64> = ledger.teams().keys().map(|t| (key(t), 0)).collect();
+    let mut teams: BTreeMap<String, u64> = ledger
+        .teams()
+        .keys()
+        .filter(|name| !crate::role::is_alone(name))
+        .map(|t| (key(t), 0))
+        .collect();
     for story in ledger.stories().values() {
         if let Some(team) = &story.team {
             teams.entry(key(team)).or_insert(0);
@@ -1320,6 +1329,7 @@ pub fn standings(ledger: &Ledger, _page: &Page) -> Result<Value, String> {
         .filter(|standing| standing.ended.is_none())
         .map(|standing| {
             let mut row = json!(standing);
+            row["standing"] = json!(crate::role::kind_word(standing));
             row["declared_by"] = json!(standing.source.declared_name);
             row
         })
@@ -1352,7 +1362,14 @@ pub fn teams(ledger: &Ledger, team: Option<&str>, page: &Page) -> Result<Value, 
         continue_with(&mut value, "earlier", earlier.map(Value::from));
         return Ok(value);
     }
-    let (rows, next) = list_page(ledger.teams(), page.after.as_deref());
+    // The Watchman and the Lamplighter declare what they're doing too, and are no teams (RAL-353).
+    let only: BTreeMap<String, _> = ledger
+        .teams()
+        .iter()
+        .filter(|(name, _)| !crate::role::is_alone(name))
+        .map(|(name, team)| (name.clone(), team))
+        .collect();
+    let (rows, next) = list_page(&only, page.after.as_deref());
     let current: Map<String, Value> = rows
         .into_iter()
         .map(|(name, team)| (name.clone(), json!(team.current)))

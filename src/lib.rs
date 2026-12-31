@@ -69,6 +69,7 @@ pub mod resume;
 pub mod retry;
 pub mod roadmap_d;
 pub mod roadmaps;
+pub mod role;
 pub mod room;
 #[doc(hidden)]
 pub mod scratch_pg;
