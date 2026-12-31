@@ -2126,7 +2126,7 @@ fn everything_is_running_is_said_only_when_it_is() {
             "Teams not started yet",
             "Watchman isn't running",
             "Everything is running",
-            "Not known nowIf Rally is stopped, type rally in a terminal",
+            "Can't reach RallyRally may have stopped or started again. Type rally view to open the dashboard.",
             "Everything is running"
         ]),
         "{seen}"
@@ -2268,6 +2268,47 @@ fn enter_sends_an_answer_once() {
     assert_eq!(p["tab"], "Send", "{seen}");
     assert_eq!(p["button"]["sent"], json!(["blue"]), "{seen}");
     assert_eq!(p["done"], json!({"sent": [], "box": null}), "{seen}");
+}
+
+/// RAL-336: a tab that can't reach Rally says it may have stopped or started again, and to type `rally view`.
+#[test]
+fn a_tab_that_has_lost_rally_says_how_to_open_it() {
+    let Some(chrome) = browser() else { return };
+    let viewer = start();
+    let probe = r##"(async () => {
+        const until = Date.now() + 20000;
+        while (!lastStatus && Date.now() < until) await new Promise((r) => setTimeout(r, 50));
+        const had = document.getElementById("ledger").textContent.length > 0;
+        // As a stopped viewer looks to the page: every fetch fails.
+        window.fetch = () => Promise.reject(new TypeError("Failed to fetch"));
+        await refresh();
+        return {
+            had,
+            freshness: document.getElementById("freshness").textContent,
+            ledger: document.getElementById("ledger").textContent,
+        };
+    })()"##;
+    let (ok, seen, stderr) = run_browser_env(
+        &viewer,
+        &chrome,
+        Some(probe),
+        None,
+        None,
+        &[("RALLY_BROWSER_PAGE", "/details")],
+    );
+    assert!(ok, "{seen}\n{stderr}");
+    let p = &seen["probe"];
+    assert_eq!(p["had"], true, "the page drew before it lost Rally: {seen}");
+    let freshness = p["freshness"].as_str().unwrap();
+    let ledger = p["ledger"].as_str().unwrap();
+    assert!(
+        freshness.contains("Can't reach Rally") && freshness.contains("rally view"),
+        "{freshness}"
+    );
+    assert!(
+        ledger.contains("stopped or started again") && ledger.contains("rally view"),
+        "{ledger}"
+    );
 }
 
 /// RAL-90, in the browser: ages tick between polls, the live indicator shows, Verified is green
