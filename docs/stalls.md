@@ -187,11 +187,11 @@ entry may say what stalls checks for it, as the file's keeper declares it:
 ```
 
 With a rally open and no `--lock` given, each of the rally's projects' `stalls.locks` is read, with its own
-`hung_after` (sampled over `--cpu-sample`, 5 s by default). Flags still override: `--lock` and `--hung-after` given
-on the command line are used instead, for every lock. The check-in, `--quiet-after`, stays a flag or
-`RALLY_WAKE_QUIET_AFTER`, since it's the muster's window, not a project's. `--prompts-only` prints nothing at all
-when there's nothing to ask (no prompt, no every-team-waiting, no error) and it saw everything it needed, so the
-watchman's cron line can be:
+`hung_after` (sampled over `--cpu-sample`, 5 s by default). Flags still override: `--lock` and `--hung-after` given on
+the command line are used instead, for every lock. The check-in, `--quiet-after`, stays a flag or
+`RALLY_WAKE_QUIET_AFTER`, since it's the window of the whole swarm/flock/fleet etc of agents, not a project's.
+`--prompts-only` prints nothing at all when there's nothing to ask (no prompt, no every-team-waiting, no error) and it
+saw everything it needed, so the watchman's cron line can be:
 
 ```cron
 */10 * * * * PATH=$HOME/.local/bin:$HOME/.cargo/bin:/usr/local/bin:/usr/bin:/bin $HOME/.local/bin/rally stalls --prompts-only --quiet-after 20m --lock '/tmp/discosim-heavy*.lock' --digest-quiet-after 10m >> $HOME/.local/state/rally/stalls.log 2>&1

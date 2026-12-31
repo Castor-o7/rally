@@ -33,8 +33,9 @@ With Rally, agents have a method of reporting their current working state, and w
 
 ## Status
 
-This describes `main`. The release that the install line gives, 0.1.1, lacks the dashboard's present look and its Ring |
-Table switch, agent files, an agent for each role, Codex (setup lists it, and refuses it) and the `NOT SENT` mark.
+This describes `main`. The release that the install line gives, 0.1.1, lacks the dashboard's present look, its Ring |
+Table switch and its keeping of choices after a restart, agent files, an agent for each role, Codex (setup lists it, and
+refuses it), the `NOT SENT` mark, and `rally wait-green` waiting for `local/*` checks.
 
 | | |
 |---|---|
@@ -107,9 +108,12 @@ service, messages ─────────────── Unix socket ─>
 
 - **Messages from `digest` and `checks`** go to a role whose agent can receive messages, and start a turn if it can also
   be woken. To one that can't receive, nothing is sent: not the digest, the scheduled checks or the warnings of short
-  memory or disk. When the Watchman's or the Lamplighter's agent can't receive, or can't be woken, `rally status` marks
-  the processes `NOT SENT`, says what to ask the Watchman and the Lamplighter instead, and shows a shortage nobody was
-  told of. The dashboard says it too.
+  memory or disk.
+- **`NOT SENT`** in `rally status` marks a process whose messages don't do that: the agent can't receive, can't be woken, or
+  hasn't told Rally its conversation 30 seconds after starting, as when Codex's hooks aren't trusted. `digest` depends on
+  the Watchman's agent, and `checks` on the Watchman's and the Lamplighter's, while a rally is open. Status also says what to
+  ask them instead, and shows a shortage of memory or disk that the Lamplighter's agent can't receive. The dashboard shows
+  that messages aren't being sent, and points to `rally status`.
 - **Ports** are picked from those free at the first start, kept in `~/.rally/parts/parts.json`, and reused.
   The viewer's is the exception: it changes at every start, so a bookmark doesn't last.
 - **Starting again** finds what is running and starts only what isn't. A process counts as Rally's only if both its pid
@@ -290,9 +294,9 @@ shows that Rally and the file fit together, not that the real program works.
 
 **An agent for each role.** `agents` in [`settings.json`](#configuration) names another agent for the Watchman, the
 Lamplighter or the teams. All teams run the same one. A role given another agent starts a new conversation, with its
-role and what the ledger holds. Given back an agent it had before, it goes on with that agent's old conversation, if the
-agent can resume. Setup doesn't ask about roles, and `rally setup --yes` removes `agents`. Setup and `rally key` save a
-key only for the agent in `agent`, so a role's own `key_variable` isn't set today.
+role and what the ledger holds. Rally keeps one conversation for each role, so changing from Claude Code to Codex and back
+starts a new one each time. Setup doesn't ask about roles, and `rally setup --yes` removes `agents`. Setup and `rally key`
+save a key only for the agent in `agent`, so a role's own `key_variable` isn't set today.
 
 **Where one agent is still assumed.** These are in the code today:
 

@@ -5,7 +5,7 @@ For people who want to know how Rally works, or to work on it. To install and us
 
 ## What Rally is for
 
-Rally is the ledger of progress for a muster of agents: what work exists, who has it, how
+Rally is the ledger of progress for a swarm/flock/fleet etc of agents: what work exists, who has it, how
 far along it is, and what evidence backs that up.
 
 What Rally gives a team. Some of it needs a service set up by hand, and isn't in the Rally that typing `rally` starts;
