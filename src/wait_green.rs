@@ -153,37 +153,15 @@ pub fn expected_names(on_base: &[Vec<Check>]) -> Vec<String> {
 /// The prefix of ci-local's commit statuses on Murph (`local/check`, `local/ci-config`, ...).
 pub const LOCAL: &str = "local/";
 
-/// Which checks gate (RAL-246, docs/wait-green.md "Which checks gate"): from `expected` (what ran
-/// on the base, or `--check`'s names when `named`), the ones to wait for, and whether ci-local's
-/// `local/*` statuses that aren't among them are only reported. The hosted checks gate wherever
-/// the base has them (the operator's ruling of 2026-12-17): a `local/*` status there is shown but
-/// not waited for, since the local runner queues every pull request behind one target directory
-/// and can leave one pending for most of an hour after the hosted checks passed. Where the base
-/// has nothing but `local/*` (a private repository such as RootyRoopsDAW, whose workflows only run
-/// by hand), those are the gate and are waited for. `--check` names what gates: a `local/*` it
-/// names is waited for, one it doesn't is reported.
-pub fn gate(expected: Vec<String>, named: bool) -> (Vec<String>, bool) {
-    if named {
-        return (expected, true);
-    }
-    if expected.iter().any(|name| !name.starts_with(LOCAL)) {
-        let hosted = expected
-            .into_iter()
-            .filter(|name| !name.starts_with(LOCAL))
-            .collect();
-        (hosted, true)
-    } else {
-        (expected, false)
-    }
+/// Whether `check` is only reported, not waited for: a `local/*` that `--check` was used without
+/// naming. Without `--check` (`named` is `None`) nothing is: the hosted checks and `local/*` both
+/// gate, by the operator's ruling of 2026-12-21, so one still pending on the head is never passed
+/// over (RAL-351, docs/wait-green.md "Which checks gate").
+pub fn reported_only(check: &Check, named: Option<&[String]>) -> bool {
+    named.is_some_and(|named| check.name.starts_with(LOCAL) && !named.contains(&check.name))
 }
 
-/// Whether `check` is only reported, not waited for, given what gates (`waited`) and whether
-/// `local/*` outside it is reported (from [`gate`]).
-pub fn reported_only(check: &Check, waited: &[String], local_reported: bool) -> bool {
-    local_reported && check.name.starts_with(LOCAL) && !waited.contains(&check.name)
-}
-
-/// The reported-only checks that finished and didn't pass: not the gate, but a local red with the
+/// The reported-only checks that finished and didn't pass: not named, but a local red with the
 /// hosted checks green usually means something real the hosted runners don't exercise.
 pub fn finished_red(reported: &[Check]) -> Vec<Check> {
     reported
@@ -398,56 +376,41 @@ mod tests {
         }
     }
 
+    /// RAL-351: `rally wait-green 442` said green on 12-31 with `local/check` still pending.
     #[test]
-    fn the_hosted_checks_gate_where_the_base_has_them() {
-        let base = vec![
-            "check".to_owned(),
-            "local/check".to_owned(),
-            "local/ci-config".to_owned(),
+    fn a_pending_local_check_on_the_head_is_never_passed_over() {
+        let head = [
+            named("check", "success"),
+            named("local/ci-config", "success"),
+            named("local/check", "pending"),
         ];
-        let (waited, local_reported) = gate(base, false);
-        assert_eq!(waited, ["check"]);
-        assert!(local_reported);
-        let pending = named("local/check", "pending");
-        assert!(reported_only(&pending, &waited, local_reported));
-        assert!(!reported_only(
-            &named("check", "pending"),
-            &waited,
-            local_reported
-        ));
-        // A local red is reported, not hidden.
-        let reds = finished_red(&[pending, named("local/ci-config", "failure")]);
-        assert_eq!(reds.len(), 1);
-        assert_eq!(reds[0].name, "local/ci-config");
-    }
-
-    #[test]
-    fn where_local_is_all_there_is_it_gates() {
-        // RootyRoopsDAW: private, its workflows only run by hand.
-        let base = vec!["local/check".to_owned(), "local/ci-config".to_owned()];
-        let (waited, local_reported) = gate(base.clone(), false);
-        assert_eq!(waited, base);
-        assert!(!local_reported);
-        assert!(!reported_only(
-            &named("local/check", "pending"),
-            &waited,
-            local_reported
-        ));
+        assert!(head.iter().all(|check| !reported_only(check, None)));
+        // Whether or not the base had it.
+        for expected in [vec!["check".to_owned()], vec!["local/check".to_owned()]] {
+            assert_eq!(
+                judge(&head, &expected),
+                Standing::Waiting {
+                    pending: vec!["local/check".into()],
+                    missing: vec![]
+                }
+            );
+        }
     }
 
     #[test]
     fn check_names_what_gates_local_included() {
-        let (waited, local_reported) = gate(vec!["check".into(), "local/check".into()], true);
-        assert!(!reported_only(
-            &named("local/check", "pending"),
-            &waited,
-            local_reported
-        ));
-        assert!(reported_only(
-            &named("local/conformance", "pending"),
-            &waited,
-            local_reported
-        ));
+        let names = ["check".to_owned(), "local/check".to_owned()];
+        let only = |check: Check| reported_only(&check, Some(&names));
+        assert!(!only(named("local/check", "pending")));
+        assert!(only(named("local/conformance", "pending")));
+        assert!(!only(named("dependency-audit", "pending")));
+        // A local red is reported, not hidden.
+        let reds = finished_red(&[
+            named("local/conformance", "pending"),
+            named("local/ci-config", "failure"),
+        ]);
+        assert_eq!(reds.len(), 1);
+        assert_eq!(reds[0].name, "local/ci-config");
     }
 
     fn check_named(name: &str, state: &str) -> Check {
