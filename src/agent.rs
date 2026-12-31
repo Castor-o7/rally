@@ -10,7 +10,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::agent_file::{AgentFile, Filling, KNOWN, When, fill};
+use crate::agent_file::{AgentFile, Filling, KNOWN, NotNeeded, When, fill};
 use crate::home::Home;
 use crate::key;
 use crate::parts::write_whole;
@@ -107,6 +107,18 @@ pub struct Start<'a> {
     pub resume: bool,
     /// What it's told first.
     pub line: &'a str,
+}
+
+/// Whether an agent that's signed out can work as it is: with a model on this computer, say.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum WithoutSignIn {
+    /// It needs the sign-in, as far as Rally knows.
+    #[default]
+    No,
+    Yes,
+    /// It needs no sign-in, but something else, which it says in a sentence.
+    Lacks(String),
+    CantTell,
 }
 
 impl Agent {
@@ -238,6 +250,53 @@ impl Agent {
             Some(field) => serde_json::from_str::<Value>(printed).ok()?[field].as_bool(),
             None => Some(ok),
         }
+    }
+
+    fn not_needed(&self) -> Option<&NotNeeded> {
+        self.file()?.sign_in.as_ref()?.not_needed.as_ref()
+    }
+
+    /// The arguments that make it say whether it needs a sign-in, once it's signed out: see [`Agent::without_sign_in`].
+    pub fn not_needed_check(&self) -> Option<&[String]> {
+        Some(&self.not_needed()?.check)
+    }
+
+    /// What `printed`, the answer to [`Agent::not_needed_check`], says.
+    pub fn without_sign_in(&self, printed: &str) -> WithoutSignIn {
+        let read = || {
+            let no = self.not_needed()?;
+            let said: Value = serde_json::from_str(printed).ok()?;
+            let status = said.pointer(&no.status)?.as_str()?;
+            let not_needed = said.pointer(&no.field);
+            if !not_needed
+                .is_some_and(|needed| *needed == json!("false") || *needed == json!(false))
+            {
+                return Some(WithoutSignIn::No);
+            }
+            if status == "ok" {
+                return Some(WithoutSignIn::Yes);
+            }
+            let missing = said.pointer(&no.missing)?.as_str()?;
+            let missing = missing.split_whitespace().collect::<Vec<_>>().join(" ");
+            let missing = missing.trim_end_matches('.');
+            (!missing.is_empty()).then(|| WithoutSignIn::Lacks(format!("{missing}.")))
+        };
+        read().unwrap_or(WithoutSignIn::CantTell)
+    }
+
+    /// The arguments that make it say whether it would open with `folder` besides the project's: see
+    /// [`Agent::takes_folder`]. `None`: it always does.
+    pub fn folder_check(&self, folder: &Path) -> Option<Vec<OsString>> {
+        let value = |name: &str| (name == "other_folder").then(|| folder.into());
+        let check = &self.file()?.other_folder.as_ref()?.check;
+        check.iter().map(|word| fill(word, &value)).collect()
+    }
+
+    /// Whether `printed`, the answer to [`Agent::folder_check`], says it would.
+    pub fn takes_folder(&self, printed: &str) -> bool {
+        self.file()
+            .and_then(|file| file.other_folder.as_ref())
+            .is_none_or(|one| one.taken.iter().any(|says| printed.contains(says)))
     }
 
     /// The variable whose key it uses before any other, ours included.
