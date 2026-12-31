@@ -292,11 +292,20 @@ shows that Rally and the file fit together, not that the real program works.
 | API key | Through its `apiKeyHelper`, not in the environment | Not taken. It uses the user's own sign-in | In the variable named at setup, so its child processes inherit it |
 | First time in a folder | It asks whether to trust it. A No closes the session, and `rally` starts it again | It asks the same, then to review hooks, where Rally's can be trusted. If they weren't: `/hooks`, then `rally stop` and `rally`. Codex 0.180.0 was seen to ask both when run without Rally | Up to the agent. Rally can't see it |
 
-**An agent for each role.** `agents` in [`settings.json`](#configuration) names another agent for the Watchman, the
-Lamplighter or the teams. All teams run the same one. A role given another agent starts a new conversation, with its
-role and what the ledger holds. Rally keeps one conversation for each role, so changing from Claude Code to Codex and back
-starts a new one each time. Setup doesn't ask about roles, and `rally setup --yes` keeps `agents`. Setup asks for a key
-only for the agent in `agent`. `rally key` asks whose key it is when the roles use more than one agent that takes a key.
+**An agent for each role.** `rally agent watchman codex` has Codex take over the Watchman; `lamplighter` and `teams` work the
+same, and all teams run the same agent. It is kept as `agents` in [`settings.json`](#configuration). Only the user can run it.
+
+- It first checks that the new agent is installed and signed in, and asks before it stops one that is working.
+- The new agent always starts a new conversation, also when the role goes back to an agent it had before. It is given its role
+  and what is on record, and is told to show the user their instructions before anything else. The Watchman is told to
+  wait for the answer.
+- Rally watches the new agent for five seconds. If it closes, the old one goes on in the conversation it had. Rally doesn't see
+  one that closes later, or that stays open and doesn't work.
+- What the old agent hadn't written down is lost.
+
+This was tested with stand-in programs for Claude Code and Codex, not with the real ones. Setup doesn't ask about roles, and
+`rally setup --yes` keeps `agents`. A command of the user's own is set for a role in `settings.json` by hand. Setup asks for a
+key only for the agent in `agent`. `rally key` asks whose key it is when the roles use more than one agent that takes a key.
 
 **What each role keeps on record.** An agent can't read another agent's conversation, so what matters is written down as the
 work goes. `rally role watchman`, `rally role lamplighter` and `rally role team-1` show it to the user and to the agent alike:
@@ -391,7 +400,7 @@ Ledger commands print JSON. `rally <command> --help` gives the arguments.
 
 | Group | Commands |
 |---|---|
-| Run | `rally`, `begin`, `stop`, `status`, `attach`, `restart`, `setup`, `key`, `view` |
+| Run | `rally`, `begin`, `stop`, `status`, `attach`, `restart`, `setup`, `agent`, `key`, `view` |
 | Do a story | `next`, `claim`, `release`, `head`, `submit`, `amend`, `shelve` |
 | Read another team's work | `waiting`, `verify`, `send-back`, `request-read`, `withdraw-read`, `read-merged`, `merge` |
 | Plan | `new-story`, `ready`, `assign`, `withdraw`, `leg`, `roadmap`, `levi` |
