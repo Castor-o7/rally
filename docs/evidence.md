@@ -69,6 +69,9 @@ in review is refused, saying to amend. Once a submission is amended, a verify or
 must name the amended evidence's commit, so a read of the work as it was before the amendment can't verify it;
 the refusal says which record amended it and which commit to read. A send-back naming no commit still stands.
 
+A submission whose commit changes no file is recorded and flagged, not refused: see "A commit with no work in it" in
+[service.md](service.md).
+
 The record is evidence, not a verdict. `ci: passed` is GitHub's word on that one commit. A reader still reads
 the work, and RAL-31 still compares the commit that's merged with the one that was read.
 

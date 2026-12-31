@@ -115,6 +115,21 @@ fn on_github(dir: &Path) -> Result<bool, String> {
         .any(|remote| repo_of(dir, remote).is_some()))
 }
 
+/// How evidence is written for the repository at `dir`, with its own name in it (RAL-365); `None`
+/// where it can't be told, such as with several repositories on GitHub.
+pub fn form(dir: &Path) -> Option<String> {
+    let remotes = git(dir, &["remote"]).ok()?;
+    let mut repos: Vec<String> = remotes.lines().filter_map(|r| repo_of(dir, r)).collect();
+    repos.sort();
+    repos.dedup();
+    let name = match &repos[..] {
+        [] => local_head(dir).ok()?.rsplit_once('@')?.0.to_owned(),
+        [repo] => repo.clone(),
+        _ => return None,
+    };
+    Some(format!("{name}@<full commit>"))
+}
+
 /// The commit checked out in `dir`, as `local:<folder>@<full sha>` (RAL-278), for a repository
 /// that isn't on GitHub or work that isn't pushed. The folder is the repository's own, the same
 /// from each of its worktrees.

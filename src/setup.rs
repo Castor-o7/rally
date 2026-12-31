@@ -674,11 +674,10 @@ impl Asking<'_> {
         let last = known.len() + 1;
         let mut menu = String::from("Which agent do you use?\n");
         for (at, agent) in known.iter().enumerate() {
-            let mark = if agent.tried() {
-                ""
-            } else {
-                " (not tried yet)"
-            };
+            let mark = agent
+                .not_ready()
+                .map(|(mark, _)| format!(" ({mark})"))
+                .unwrap_or_default();
             menu += &format!("\x20 {}  {}{mark}\n", at + 1, agent.name());
         }
         self.say_question(&format!(
@@ -731,15 +730,8 @@ impl Asking<'_> {
                     agent.install_from().unwrap_or_default()
                 ));
             }
-            if !agent.tried() {
-                say(
-                    self.out,
-                    &format!(
-                        "Nobody has run Rally with {} yet. It's written from its documentation, so something may not\n\
-                         work, and your word on what does is welcome.\n",
-                        agent.name()
-                    ),
-                )?;
+            if let Some((_, why)) = agent.not_ready() {
+                say(self.out, &format!("{}\n", why.trim()))?;
             }
             if !agent.gaps().is_empty() {
                 say(self.out, &cant(&agent))?;
@@ -1284,7 +1276,7 @@ mod tests {
         assert_eq!(got.settings.agent, OWN_COMMAND);
         assert_eq!(got.settings.agent_command, ["My-Agent", "-m", "a b"]);
         for says in [
-            "Codex (not tried yet)",
+            "Codex (doesn't work yet)",
             "Please type the command",
             "`missing` doesn't run here. Check the spelling",
             "a quote in it is never closed",
@@ -1313,14 +1305,14 @@ mod tests {
 
     /// RAL-348: it can be chosen, and what isn't known or doesn't work is said before it is used.
     #[test]
-    fn codex_is_offered_as_not_tried() {
+    fn codex_is_offered_as_not_working_yet() {
         // It has two questions fewer: no key, and no rules for commands.
         let (got, out) = asked_with(None, SIGNED_IN, "2\n\n\n");
         assert!(got.finished && got.key.is_none(), "{out}");
         assert_eq!(got.settings.agent, "codex");
         assert!(!got.settings.allow_rally_commands);
         for says in [
-            "Nobody has run Rally with Codex yet.",
+            "Codex starts, but it can't finish a story yet: its sandbox blocks `rally` commands",
             "Rally can't:\n  - wake it.",
             "type /hooks to do it later",
             "2 of 5. Rally can't give Codex an API key.",
