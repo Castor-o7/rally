@@ -1619,12 +1619,19 @@ fn launcher(command: Option<&Command>, with_db: bool) -> Option<Result<(), Strin
                 // Not being able to keep it is no reason to hide the status.
                 let _ = last_check::note(home, &status, now_ms);
             }
+            let project = status["project"].as_str().map(Path::new);
+            let room = rally::room::measure(home.root(), project);
             if *json {
                 status["last_check"] = json!(last);
+                status["computer"] = room.json();
                 println!("{status:#}");
             } else {
                 print!("{}", launch::status_words(&status));
-                print!("{}", last_check::words(last.as_ref(), now_ms));
+                print!(
+                    "{}{}",
+                    room.words(),
+                    last_check::words(last.as_ref(), now_ms)
+                );
             }
             Ok(())
         }),

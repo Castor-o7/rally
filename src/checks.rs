@@ -3,6 +3,8 @@
 //! Only while a rally is open, since each check uses some of the person's plan, and never a second
 //! one while the last is unread. It sends through Rally's own Marshal, so it works with any agent
 //! that hears messages, whether or not that agent has a timer.
+//!
+//! It also wakes the Lamplighter early when memory or disk runs short (RAL-328, `room.rs`).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -14,6 +16,7 @@ use serde_json::Value;
 use crate::home::Home;
 use crate::launch::{self, LAMPLIGHTER, WATCHMAN};
 use crate::marshal::{self, Sent};
+use crate::room::{self, Room};
 use crate::{client, parts, view};
 
 const MINUTE_MS: i64 = 60 * 1000;
@@ -39,6 +42,7 @@ pub struct Kept {
     pub last: BTreeMap<String, Last>,
     /// Who couldn't be sent a check that was due, and why.
     pub unreached: BTreeMap<String, String>,
+    pub room: room::Kept,
 }
 
 /// The last check someone was sent.
@@ -129,6 +133,36 @@ fn look_with(
     kept
 }
 
+/// Tells the Lamplighter what's new about memory and disk, while a rally is open.
+fn tell_room(
+    kept: &mut Kept,
+    room: &Room,
+    now_ms: i64,
+    address: impl Fn(&str) -> Option<String>,
+    send: impl Fn(&str, &str) -> Sent,
+) {
+    kept.room.look(room, now_ms);
+    if kept.open_since_ms.is_none() {
+        kept.room.skip_kills(room, now_ms);
+        return;
+    }
+    let Some((news, to)) = kept.room.news(room, now_ms).zip(address(LAMPLIGHTER)) else {
+        return;
+    };
+    match send(&to, &news) {
+        Sent::Delivered { .. } => kept.room.told(room, now_ms),
+        // It may have arrived, so it isn't sent again.
+        Sent::Failed(why) => {
+            kept.unreached.insert(LAMPLIGHTER.to_owned(), why);
+            kept.room.told(room, now_ms);
+        }
+        // Tried again at the next look.
+        Sent::NotHere(why) => {
+            kept.unreached.insert(LAMPLIGHTER.to_owned(), why);
+        }
+    }
+}
+
 /// What's kept. A file that can't be read is started again: at worst, one check comes early.
 fn read(home: &Home) -> Kept {
     view::read_json(&file(home))
@@ -151,7 +185,8 @@ pub fn starting(home: &Home, now_ms: i64) -> Result<(), String> {
 
 /// One look, through Rally's Marshal at `marshal`.
 pub fn look(home: &Home, marshal: &str, now_ms: i64) -> Result<Kept, String> {
-    let kept = look_with(
+    let send = |to: &str, body: &str| marshal::send_from(marshal, "checks", to, body);
+    let mut kept = look_with(
         read(home),
         now_ms,
         || rallies(&parts::person_pairing(home)),
@@ -160,7 +195,16 @@ pub fn look(home: &Home, marshal: &str, now_ms: i64) -> Result<Kept, String> {
             Some(message) => marshal::unread_at(marshal, message, &last.to, LIMIT),
             None => Ok(false),
         },
-        |to, body| marshal::send_from(marshal, "checks", to, body),
+        send,
+    );
+    let project = launch::running(home).ok().flatten();
+    let room = room::measure(home.root(), project.as_deref());
+    tell_room(
+        &mut kept,
+        &room,
+        now_ms,
+        |who| launch::address(home, who),
+        send,
     );
     parts::write_whole(&file(home), &kept)?;
     Ok(kept)
@@ -220,7 +264,7 @@ pub fn health(home: &Home, now_ms: i64) -> Result<String, String> {
         return Err(format!("can't tell whether a rally is open: {why}"));
     }
     if let Some((who, why)) = kept.unreached.first_key_value() {
-        return Ok(format!("couldn't tell the {who} its check is due: {why}"));
+        return Ok(format!("couldn't send the {who} a message: {why}"));
     }
     Ok(match kept.open_since_ms {
         Some(_) => "tells the Watchman and the Lamplighter when a check is due",
@@ -322,6 +366,55 @@ mod tests {
             ["new-id"],
             "and none to one that can't hear"
         );
+    }
+
+    #[test]
+    fn a_shortage_is_told_to_the_lamplighter_while_a_rally_is_open_and_once_even_after_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().join("r"));
+        std::fs::create_dir_all(home.root().join("parts")).unwrap();
+        let gb = 1u64 << 30;
+        let low = Room {
+            memory: Some(room::Space {
+                free: gb,
+                total: 16 * gb,
+            }),
+            ..Room::default()
+        };
+        let sent = RefCell::new(Vec::new());
+        let look = |minute: i64, open: bool, answer: fn() -> Sent| {
+            // As a restart leaves it: what the last one wrote, and nothing else.
+            starting(&home, OPEN + minute * MINUTE_MS).unwrap();
+            let mut kept = read(&home);
+            kept.open_since_ms = open.then_some(OPEN);
+            tell_room(
+                &mut kept,
+                &low,
+                OPEN + minute * MINUTE_MS,
+                |who| Some(format!("{who}-id")),
+                |to, body| {
+                    sent.borrow_mut().push((minute, to.to_owned()));
+                    assert!(body.contains("Memory: 1.0 GB available"), "{body}");
+                    answer()
+                },
+            );
+            parts::write_whole(&file(&home), &kept).unwrap();
+            kept
+        };
+        for minute in 0..5 {
+            look(minute, false, delivered);
+        }
+        assert!(sent.borrow().is_empty(), "no rally is open");
+        let kept = look(5, true, || Sent::NotHere("not running".into()));
+        assert_eq!(kept.unreached[LAMPLIGHTER], "not running");
+        for minute in 6..60 {
+            look(minute, true, delivered);
+        }
+        // Another rally, the same shortage.
+        look(60, false, delivered);
+        look(61, true, delivered);
+        let to = |minute| (minute, format!("{LAMPLIGHTER}-id"));
+        assert_eq!(*sent.borrow(), [to(5), to(6)]);
     }
 
     #[test]
