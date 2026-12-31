@@ -15,7 +15,7 @@ a language model may not follow. What the code enforces is listed under [Story s
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/lantern-dark.webp">
-  <img src="docs/images/lantern-light.webp" alt="Rally's dashboard for a rally named Billing platform cutover. A ring of 18 stories, 7 of them verified, with three legs listed under it. Beside it, a table of four teams with each one's story and state, and an operator inbox with three items.">
+  <img src="docs/images/lantern-light.webp" alt="Rally's dashboard for a rally named Billing platform cutover. A ring of 18 stories, 7 of them verified, with three legs listed under it and a switch to show it as a table. Beside it, a table of four teams with each one's story and state, and an operator inbox with three items.">
 </picture>
 
 *The dashboard's first page, with made-up data. This look is on `main`, and isn't in 0.1.1.*
@@ -28,7 +28,8 @@ With Rally, agents have a method of reporting their current working state, and w
 
 ## Status
 
-This describes version 0.1.1.
+This describes version 0.1.1, and what has landed on `main` since: the dashboard's present look and its Ring | Table
+switch.
 
 | | |
 |---|---|
