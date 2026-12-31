@@ -426,6 +426,16 @@ fn hands_over(from: &Agent, to: &Agent) {
         !line.contains("Your role's text has changed"),
         "{name}: {line}"
     );
+
+    // Away and back with no start in between: its conversation is still there, and isn't gone on with.
+    assert!(trial.rally(&["stop"]).status.success());
+    for (terminal, agent) in [("away", from), ("again", to)] {
+        let wanted = format!("The Lamplighter uses {} from the next start.", agent.name());
+        change(terminal, "lamplighter", agent.key_name(), &wanted);
+    }
+    trial.type_rally("three");
+    let lamp = trial.event("lamplighter", "began", 3);
+    assert_eq!(lamp["resumed"], false, "{name}");
 }
 
 fn conforms(agent: &Agent) {
