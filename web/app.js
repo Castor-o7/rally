@@ -2190,26 +2190,35 @@ async function refresh() {
 }
 
 // RAL-193: the operator inbox folds away with the arrow beside its heading, remembered by this browser
-// across reloads and restarts of the viewer. Storage that can't be read leaves it open. Folded, the
+// across reloads and restarts of the viewer. A browser that keeps no cookies leaves it open. Folded, the
 // heading still gives the counts, urgent included, so an urgent item is never silently hidden.
 const INBOX_FOLDED = "rally-inbox-folded";
-function foldInbox(folded, remember) {
+// What this browser remembers (RAL-352): in a cookie, since the viewer takes a new port at each start, and local
+// storage is kept for each port. The viewer doesn't read it, and it holds nothing private: cookies go to every
+// port of 127.0.0.1. It lasts a year from the last change. A browser that keeps none starts at the default.
+// lantern.js has the same two functions.
+function remembered(name) {
+  try {
+    const kept = document.cookie.split("; ").find((pair) => pair.startsWith(name + "="));
+    return kept ? kept.slice(name.length + 1) : null;
+  } catch (error) { return null; }
+}
+function remember(name, value) {
+  try {
+    document.cookie = name + "=" + (value || "") + "; Path=/; SameSite=Strict; Max-Age=" + (value ? 31536000 : 0);
+  } catch (error) { /* Not kept, and it still works until the page is closed. */ }
+}
+function foldInbox(folded, keep) {
   const button = document.getElementById("inbox-fold");
   const body = document.getElementById("inbox-body");
   if (!button || !body) return;
   body.hidden = folded;
   button.setAttribute("aria-expanded", String(!folded));
   button.title = folded ? "Show the inbox" : "Hide the inbox";
-  if (!remember) return;
-  try {
-    if (folded) localStorage.setItem(INBOX_FOLDED, "yes");
-    else localStorage.removeItem(INBOX_FOLDED);
-  } catch (error) { /* not remembered; it still folds for now */ }
+  if (keep) remember(INBOX_FOLDED, folded ? "yes" : null);
 }
 (() => {
-  let folded = false;
-  try { folded = localStorage.getItem(INBOX_FOLDED) === "yes"; } catch (error) { folded = false; }
-  foldInbox(folded, false);
+  foldInbox(remembered(INBOX_FOLDED) === "yes", false);
   const button = document.getElementById("inbox-fold");
   if (button) button.addEventListener("click", () => foldInbox(button.getAttribute("aria-expanded") === "true", true));
 })();
