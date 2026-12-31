@@ -4,13 +4,17 @@
 usage: licences.py <out-file> --source <url> --agpl <text> [--also <name>=<text>]... <package>...
 
 Run in the workspace. For each crate the programs link to: its name, version, licence and where it came from, then the
-licence files it was published with. A crate published without one is listed by its declared licence, and the standard
-AGPL, Apache and MIT texts are at the end. It fails on a crate that declares no licence.
+licence files it was published with. For one published without, the text from its own repository, kept in licences/ here as
+<crate>-<version>.txt. Without that either, it's listed by its declared licence, and the standard AGPL, Apache and MIT
+texts are at the end. It fails on a crate that declares no licence, and on one that's under MIT alone and has no text:
+MIT asks for its authors' copyright line, which the standard text can't give.
+Rust's standard library is in every program too: its notices go beside <out-file>, as LICENSES.rust-library.html.
 """
 import argparse
 import json
 import pathlib
 import re
+import shutil
 import subprocess
 import sys
 
@@ -75,7 +79,12 @@ for p in sorted(packages, key=lambda p: (p["name"], p["version"])):
         texts.append((f"{p['name']} {p['version']}, {f.relative_to(where)}", text))
         if apache is None and "Apache License" in text[:300] and "END OF TERMS AND CONDITIONS" in text:
             apache = text
-    if not files:
+    kept = pathlib.Path(__file__).parent / "licences" / f"{p['name']}-{p['version']}.txt"
+    if not files and kept.is_file():
+        texts.append((f"{p['name']} {p['version']}", kept.read_text().strip()))
+    elif not files:
+        if p["license"] == "MIT":
+            sys.exit(f"licences: {title} has no licence file: put its repository's in {kept}")
         bare.append(title)
 if len(crates) != len(linked):
     sys.exit(f"licences: {len(linked)} crates are linked, and cargo described {len(crates)}")
@@ -92,11 +101,20 @@ if apache:
 shared = {}
 for title, text in texts:
     shared.setdefault(text, []).append(title)
+notices = "LICENSES.rust-library.html"
+shutil.copyfile(
+    pathlib.Path(subprocess.run(["rustc", "--print", "sysroot"], check=True, capture_output=True, text=True).stdout.strip())
+    / "share/doc/rust/COPYRIGHT-library.html",
+    pathlib.Path(args.out).with_name(notices),
+)
+rust = subprocess.run(["rustc", "--version"], check=True, capture_output=True, text=True).stdout.split()[1]
 rule = "=" * 80
 out = [
     f"{' and '.join(args.package)} are built from {args.source}",
     "They include crates under the GNU Affero General Public License, so the programs as a whole are distributed under",
     "it. Their complete source is at that address and those below, and Cargo.lock there names each exact version.",
+    f"They also include the standard library of Rust {rust}, by the Rust Project Developers, under Apache-2.0 OR MIT. Its",
+    f"notices, and those of what it's made with, are in {notices}, beside this file.",
     "", rule, f"The {len(crates)} crates in them", rule, "", *crates,
     "", rule, "Published without a licence file, so under the standard text of what they declare", rule, "", *bare,
 ]

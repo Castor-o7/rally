@@ -7,7 +7,7 @@ set -euo pipefail
 rally=$1 postgres=$2 marshal=$3 tmux=$4 version=$5 out=$6
 here=$(cd "$(dirname "$0")" && pwd -P)
 [[ $version =~ ^[0-9A-Za-z][0-9A-Za-z.+-]*$ ]] || { echo "package: $version can't be a version" >&2; exit 2; }
-for needed in "$rally/rally" "$rally/LICENSES.rally" "$postgres/bin/postgres" "$postgres/LICENSE.postgresql" "$marshal/marshal-daemon" "$marshal/marshal-shim" "$marshal/LICENSES.marshal" \
+for needed in "$rally/rally" "$rally/LICENSES.rally" "$rally/LICENSES.rust-library.html" "$postgres/bin/postgres" "$postgres/LICENSE.postgresql" "$marshal/marshal-daemon" "$marshal/marshal-shim" "$marshal/LICENSES.marshal" "$marshal/LICENSES.rust-library.html" \
   "$tmux/bin/tmux" "$tmux/LICENSE.tmux" "$here/../../LICENSE"; do
   [ -f "$needed" ] || { echo "package: $needed is missing" >&2; exit 1; }
 done
@@ -20,7 +20,7 @@ install -m 755 "$rally/rally" "$top/bin/rally"
 cp -R "$postgres" "$top/lib/rally/postgres"
 cp -R "$marshal" "$top/lib/rally/marshal"
 cp -R "$tmux" "$top/lib/rally/tmux"
-cp "$rally/LICENSES.rally" "$rally/COMMIT" "$top/"
+cp "$rally/LICENSES.rally" "$rally/LICENSES.rust-library.html" "$rally/COMMIT" "$top/"
 cp "$here/../../LICENSE" "$top/LICENSE"
 install -m 755 "$here/uninstall.sh" "$top/uninstall.sh"
 echo "$version" >"$top/VERSION"
