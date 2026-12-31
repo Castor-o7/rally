@@ -5958,9 +5958,10 @@ fn run(cli: Cli, command: Command) -> Result<String, Box<dyn std::error::Error>>
                 return Ok(said);
             }
             // Which program has the role is this computer's to say, not the ledger's.
-            let settings = rally::home::Home::from_env()
-                .ok()
-                .and_then(|home| rally::settings::Settings::load(&home).ok().flatten());
+            let home = rally::home::Home::from_env().ok();
+            let here = home.as_ref().and_then(rally::launch::project_name);
+            let settings =
+                home.and_then(|home| rally::settings::Settings::load(&home).ok().flatten());
             let agent = settings.and_then(|settings| settings.agent_of(&role).ok());
             let now = now_ms()?;
             let date = |at_ms| rally::launch::local_time(at_ms, "%-d %B");
@@ -5970,7 +5971,13 @@ fn run(cli: Cli, command: Command) -> Result<String, Box<dyn std::error::Error>>
             };
             let value: Value = serde_json::from_str(&said)?;
             let agent = agent.as_ref().map(|agent| agent.name());
-            return Ok(rally::role::text(&value, agent, date, time));
+            return Ok(rally::role::text(
+                &value,
+                agent,
+                here.as_deref(),
+                date,
+                time,
+            ));
         }
         Command::TrackRecord { team, as_of, after } => {
             let backend = Backend::choose(location.as_ref(), &config_path(cli.config)?, false)?;
@@ -6076,6 +6083,15 @@ fn run(cli: Cli, command: Command) -> Result<String, Box<dyn std::error::Error>>
                 (true, _) => json!({"from": "direct"}),
                 (false, Some(by)) => json!({"from": "relayed", "by": by}),
                 (false, None) => return Err("say --direct or --relayed-by".into()),
+            };
+            // An agent of Rally's own says what the person told it: the project is this computer's to add.
+            let scope = match std::env::var_os(rally::launch::AGENT_ENV) {
+                Some(_) if scope.trim() == rally::role::INSTRUCTION => {
+                    let home = rally::home::Home::from_env().ok();
+                    let project = home.and_then(|home| rally::launch::project_name(&home));
+                    rally::role::scope(project.as_deref())
+                }
+                _ => scope,
             };
             let mut body = json!({"change": "standing", "standing": "grant", "team": team,
                                   "scope": scope, "note": note, "given": given});

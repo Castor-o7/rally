@@ -23,9 +23,34 @@ const ROWS: usize = 12;
 /// The roles with one agent each. They declare a state as teams do, and aren't counted as teams.
 const ALONE: [&str; 2] = ["watchman", "lamplighter"];
 
+/// Between [`INSTRUCTION`] and the project it was given in, in the scope. The operator hasn't decided for good whether an
+/// instruction names its project: without it, [`scope`] is [`INSTRUCTION`] again, and what's recorded still reads.
+const IN: &str = " in ";
+
+/// The scope of an instruction given in `project`, by its folder's name.
+pub fn scope(project: Option<&str>) -> String {
+    match project {
+        Some(project) => format!("{INSTRUCTION}{IN}{project}"),
+        None => INSTRUCTION.to_owned(),
+    }
+}
+
+/// What follows [`INSTRUCTION`] in the scope of one. `None`: it's no instruction.
+fn after_the_word(standing: &Standing) -> Option<&str> {
+    let scope = standing.scope.as_deref()?.trim();
+    let rest = scope.strip_prefix(INSTRUCTION)?;
+    let ours =
+        standing.standing == StandingKind::Grant && (rest.is_empty() || rest.starts_with(IN));
+    ours.then_some(rest)
+}
+
 pub fn is_instruction(standing: &Standing) -> bool {
-    standing.standing == StandingKind::Grant
-        && standing.scope.as_deref().map(str::trim) == Some(INSTRUCTION)
+    after_the_word(standing).is_some()
+}
+
+/// The project it was given in, if that was recorded.
+fn project_of(standing: &Standing) -> Option<&str> {
+    after_the_word(standing)?.strip_prefix(IN).map(str::trim)
 }
 
 /// What a standing record is called wherever they're listed. An instruction is never called a grant, so nothing that
@@ -60,7 +85,7 @@ pub fn statement(ledger: &Ledger, who: &str) -> Result<Value, String> {
                 Some(Answer::Relayed { by }) => Some(by),
                 _ => None,
             };
-            json!({"seq": one.seq, "at_ms": one.at_ms, "words": one.note, "relayed_by": relayed_by,
+            json!({"seq": one.seq, "at_ms": one.at_ms, "words": one.note, "project": project_of(one), "relayed_by": relayed_by,
                    "declared_by": one.source.declared_name})
         })
         .collect();
@@ -176,10 +201,11 @@ fn whole(text: &str) -> String {
 }
 
 /// `statement` for a person to read. `agent`: the program that has the role. `date` and `time`: a moment in the
-/// person's own words for it.
+/// person's own words for it. `here`: the project Rally runs in, which goes without saying.
 pub fn text(
     statement: &Value,
     agent: Option<&str>,
+    here: Option<&str>,
     date: impl Fn(i64) -> String,
     time: impl Fn(i64) -> String,
 ) -> String {
@@ -205,8 +231,12 @@ pub fn text(
             Some(by) => format!(" (passed on by {})", whole(by)),
             None => String::new(),
         };
+        let given_in = match one["project"].as_str() {
+            Some(project) if Some(project) != here => format!(", in {}", whole(project)),
+            _ => String::new(),
+        };
         lines.push(format!(
-            "- {}: \"{}\"{by}",
+            "- {}{given_in}: \"{}\"{by}",
             date(at(one)),
             clean(&one["words"])
         ));
@@ -317,6 +347,7 @@ mod tests {
         let said = text(
             &watchman,
             Some("Codex"),
+            None,
             |_| "29 December".into(),
             |_| "14:05".into(),
         );
@@ -333,7 +364,7 @@ mod tests {
         let team = statement(&ledger, "team-1").unwrap();
         assert_eq!(team["instructions"][0]["words"], "never touch the old API");
         assert_eq!(team["instructions"].as_array().unwrap().len(), 1);
-        let said = text(&team, None, |_| String::new(), |_| String::new());
+        let said = text(&team, None, None, |_| String::new(), |_| String::new());
         assert!(said.ends_with("In hand: nothing noted yet."), "{said}");
         assert!(
             statement(&ledger, "lamplighter").unwrap()["instructions"]
@@ -342,6 +373,40 @@ mod tests {
                 .is_empty()
         );
         assert!(statement(&ledger, "teams").is_err());
+    }
+
+    /// One given in another project says so, and one with no project recorded doesn't.
+    #[test]
+    fn an_instruction_names_its_project_where_it_differs() {
+        let given = |scope: String, words: &str| {
+            let mut body = told("watchman", words);
+            body["scope"] = json!(scope);
+            by("watchman", body)
+        };
+        let ledger = Ledger::replay(&[
+            given(scope(Some("shop")), "one"),
+            given(scope(Some("the app")), "two"),
+            given(scope(None), "three"),
+            given("instructions for deploys".into(), "a real grant"),
+        ])
+        .unwrap();
+        let statement = statement(&ledger, "watchman").unwrap();
+        let said = |here| {
+            text(
+                &statement,
+                None,
+                here,
+                |_| "1 May".into(),
+                |_| String::new(),
+            )
+        };
+        let shop = said(Some("shop"));
+        assert!(
+            shop.contains("- 1 May: \"one\"\n- 1 May, in the app: \"two\"\n- 1 May: \"three\"\n"),
+            "{shop}"
+        );
+        assert!(!shop.contains("a real grant"), "{shop}");
+        assert!(said(None).contains("- 1 May, in shop: \"one\""));
     }
 
     /// The next agent has nothing but these words, so none is cut, escaped or dropped.
@@ -363,6 +428,7 @@ mod tests {
         .unwrap();
         let said = text(
             &statement(&ledger, "watchman").unwrap(),
+            None,
             None,
             |_| "1 May".into(),
             |_| "14:05".into(),

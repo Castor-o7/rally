@@ -307,9 +307,10 @@ records:
 - An instruction is a `rally grant` with the scope `instruction`, ended with `rally end-standing`. It is an agent's note of what
   the user said. It approves nothing, and no list calls it a grant.
 - What a role is doing is the note of its `rally team-state`.
-- An instruction belongs to the role, not to a project, so it also shows when Rally is started in another project.
+- An instruction belongs to the role, so it also shows when Rally is started in another project. It then names the project it
+  was given in, by its folder's name: "29 December, in shop". This may change.
 
-0.1.1 can read and write the same ledger. It lists an instruction as a grant with the scope `instruction`, and shows the
+0.1.1 can read and write the same ledger. It lists an instruction as a grant with the scope `instruction in <project>`, and shows the
 Watchman and the Lamplighter among the teams with that note.
 
 **Where one agent is still assumed.** These are in the code today:
