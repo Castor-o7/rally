@@ -119,7 +119,7 @@ current (RAL-90). A poll doesn't rebuild the page (RAL-89). Each section is draw
 the page's own section is patched to match: a node that hasn't changed stays the same node, and only text and
 attributes that differ are changed. So nothing flashes, and focus, a selection, a field being typed in and the
 scroll position stay where they were. A section the reader opened or closed keeps that state, even on a draw
-that isn't a poll, such as a change of page. The line under the title says "● Live · updated 3s ago": the dot turns amber once a poll is more
+that isn't a poll, such as a change of page. The header says "Live · updated 3s ago": the dot turns amber once a poll is more
 than 45 seconds late, and the line turns red after 3 minutes, or when the viewer can't be reached. Only a change
 of that state is announced to a screen reader, not each second. Verified is green and In review amber, on every
 bar too (RAL-91, below). A commit
@@ -129,16 +129,21 @@ agreed with the operator (RAL-26).
 
 ## The main screen (RAL-282)
 
-The viewer opens on the open rally drawn as a ring, one piece for each story, grouped by the rally's legs or else by
-project. A solid piece was checked by someone other than its team, normally the Watchman; a striped one is only what its team says, and an outline isn't
-started; each kind of stripe leans its own way, so nothing rests on colour alone. Each team stands beside the story
-it's on. Pointing at a piece, or moving along the ring with the arrow keys, shows its story in the middle; Enter opens
-it: a page of its own with its title, state, team, evidence, what was sent back and its history, whether or not its
-project is listed or has a roadmap (RAL-312). Everything below in this document is the **Details** page, `/details`. Addresses such as `/#/story/RAL-1` go there.
+Every page has the same header: the views, the open rally's name, whether Rally's services run, the Lamplighter's last
+check and whether the page is live. The Lantern and the Board add a row of counts by state, which is also the key to
+the ring's fills, and the operator inbox.
 
-**Board**, `/board`, is the same page drawing every story by name (RAL-283), in columns from not started to checked. What
-has waited longest is first, and in Checked what was checked last; stories not started keep their own order. Long lists
-of those two fold behind "Show all".
+The **Lantern**, `/`, has two panes. **Progress** draws the open rally as a ring, one piece for each story, grouped by the
+rally's legs or else by project, with the legs listed under it by number. Verified is solid, in review is hatched, sent
+back is crossed, claimed is a flat tint and ready is an outline, so nothing rests on colour alone. Pointing at a piece, or
+moving along the ring with the arrow keys, shows its story in the middle; Enter opens it: a page of its own with its
+title, state, team, evidence, send-back note and history, whether or not its project is listed or has a roadmap
+(RAL-312). **Teams** lists each team with its story and state. Everything below in this document is the **Details**
+page, `/details`. Addresses such as `/#/story/RAL-1` go there.
+
+The **Board**, `/board`, lists every story by name (RAL-283) in four columns: ready, claimed or sent back, in review, and
+verified. What has waited longest is first, and in Verified what was verified last; ready stories keep their own order.
+Long lists of those two fold behind "Show all".
 
 What it shows is worked out in `src/lantern.rs`, from what the viewer has read, so the page only draws. What isn't
 known is shown as not known, never as fine:
@@ -148,34 +153,23 @@ known is shown as not known, never as fine:
   passes, and are looked at every 5 seconds. Without it, only a team found on Marshal's roster is known to run.
 - **The Lamplighter's last check** is when its session last ran `rally status` (RAL-281), kept in `last-check.json`
   in Rally's home. It says that the check ran, not that anyone read it well. After 20 minutes in an open rally it's
-  late. "Everything is running" never comes from it, only from the parts themselves.
+  late. "All services running" never comes from it, only from the parts themselves.
 
-## The look (RAL-115)
+## The look (RAL-340)
 
-The viewer's style is "modern sci-fi magitech", from the operator on 2026-11-08, and serves the dashboard pillar of
-[ideals.md](ideals.md) (P6 to P10): smoked-glass panels with corner brackets on a solid black page (RAL-137), section
-names in spaced monospace capitals after a small rune and a measure-like rule, and a live indicator that pings when a
-record arrives (RAL-138). The
-decoration has colours of its own (`--arc-1`, `--arc-2`), which never stand for a meaning: every state colour and
-`--ticked` keep the values RAL-91's test reads, and a bar's sheen is a shadow, so its background is exactly its
-meaning's colour. Motion stops under `prefers-reduced-motion`. And it must stay light (RAL-118): no `backdrop-filter`, which
-recomputed a blur under every panel on every scrolled frame; no filter on anything that moves; and every endless
-animation only turns or fades a box of its own, which the compositor does without the page repainting. Everything is served by the viewer itself, as the
-page's CSP requires, so there are no web fonts: the font stacks name ones the machine may have, and fall back to the
-system's. A section fades up only when it's first drawn; a poll patches it in place (RAL-89), so it never replays.
+The style is that of pulse-leptos-ui, whose colour, type, spacing and radius values Rally copies; it doesn't use the
+crate, which is for Leptos pages. They're custom properties in `web/base.css`, with the page header and controls, and
+`src/web.rs` puts that file before each page's own stylesheet, so every page has one palette. Pulse is dark only: the
+light palette is Rally's, the same hues darkened until text meets WCAG AA. It replaces the "modern sci-fi magitech" look
+(RAL-115), its solid black page (RAL-137) and its moving outlines (RAL-142).
 
-**Motion** (RAL-138, RAL-142). Nothing animates while nothing changes, with one agreed exception: the ambient
-outlines. Each panel has an edge (`.edge`, its first child, so a patch keeps it and the motion never restarts on a
-poll) along which two thin lights run, one along the top and one back along the bottom, out of phase, over nine
-seconds. Each light is a small box that only translates, so the compositor moves it without the page repainting,
-and it moves in steps, twenty a second, so the compositor draws a third of the frames it would for continuous
-motion; measured in headless Chrome, the page's idle cost with them is a few percent of one core above a still
-page (the numbers are in the PR for RAL-142). Everything else moves only
-on a cue: a new record pings the live indicator, turns the sigil once and sends one bright green pass along the board's
-outline; a story whose state changed lights its row and sends one pass in the state's colour along the panel around
-it; a session going busy or idle lights its row. A cue's colour is set with `style.setProperty`, since the page's
-CSP applies no whole `style` attribute (RAL-139). Under `prefers-reduced-motion` the edges are hidden and a cue is a
-still outline for the same few seconds.
+Colour is for a state, a link or a warning, never decoration, and there are no gradients, glows, filters or pictures. A
+test checks that on each view. Everything is served by the viewer itself, as the page's CSP requires, so there are no web
+fonts: the font is the system's.
+
+**Motion** (RAL-138). Nothing moves at rest. When a record arrives the live indicator is marked for 2.4 seconds, and a row whose
+story or session changed is tinted in the colour of what it became. Its colour is set with `style.setProperty`, since the
+page's CSP applies no whole `style` attribute (RAL-139). Under `prefers-reduced-motion` the same cue is a still mark.
 
 ## Narrow windows (RAL-111, RAL-125)
 
@@ -208,7 +202,7 @@ runs past the window. Reaching the page from a phone is a separate matter, RAL-3
 - **Verified** comes only from the ledger, and is never worked out from ticks. It reads "not available
   yet" for a project with no stories in the ledger, and it covers only the stories the ledger tracks.
 - **Colours follow meaning** (RAL-91). Each Verified bar, and each Progress from the ledger, is one bar over
-  the stories tracked: Verified green, In review amber and Sent back pink, in the colours of the stories-by-state
+  the stories tracked: Verified green, In review amber and Sent back red, in the colours of the stories-by-state
   bar, each segment titled with its count, with a legend under it, and the rest as empty track. Ticks aren't a
   ledger state, so tick bars have a neutral colour of their own (`--ticked`), which the legend under each tick
   figure names. Green only ever means Verified, so a ticked box the ledger hasn't verified can't pass for one.
@@ -238,7 +232,7 @@ runs past the window. Reaching the page from a phone is a separate matter, RAL-3
   hooks registered (a harness with no shim, or a shim not yet attached) that hooked within 10 minutes is live
   (RAL-253): Marshal's own window for a session still hooking, from its `last_activity_at` and `last_tool_at`. Stale rows fold under one "N stale sessions" line, closed until clicked, each
   saying why with its fact's label, and never "connected N ago". A live row that was never bound reads "on the
-  roster since" instead. A stale row's "busy" never shows under "Now". `rally stalls`, `wake` and `brief` use
+  roster since" instead. A stale row's "busy" never shows under "Active sessions". `rally stalls`, `wake` and `brief` use
   the same rule (`shims::stale`): a stale row is never taken for a team's live session, and their reports
   count them as `stale_sessions`. So do `rally wake`'s send and the rally's room under `--rally-rooms`
   (`marshal::reach`), where a live row holding a name wins over one only hooked lately. A session parked on its

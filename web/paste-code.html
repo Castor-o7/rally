@@ -9,12 +9,14 @@
 <link rel="stylesheet" href="/sign-in.css">
 </head>
 <body>
+<main>
 <h1>Rally</h1>
 {{REFUSED}}<form class="paste" method="post" action="/">
 <label for="code">Paste the code from your terminal</label>
 <input id="code" name="code" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" required autofocus>
-<button type="submit">Open the dashboard</button>
+<button type="submit" class="primary">Sign in</button>
 </form>
-<p>No code there? Type <code>rally view</code> in a terminal for a new one. Each works once, for 10 minutes.</p>
+<p>A code is valid once, for 10 minutes. Run <code>rally view</code> for a new one.</p>
+</main>
 </body>
 </html>

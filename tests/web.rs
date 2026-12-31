@@ -1776,8 +1776,8 @@ fn the_main_screen_draws_the_open_rally() {
     };
     has("text", "Launch");
     has("text", "Not known");
-    has("text", "Building");
-    has("whole", "of 2 checked");
+    has("text", "Claimed");
+    has("whole", "of 2 verified");
     has("first", ATTACK);
     has("second", "Second");
     assert_eq!(probe["fills"], json!(["url(#h-claimed)", "none"]), "{seen}");
@@ -1815,7 +1815,7 @@ fn the_main_screen_draws_the_open_rally() {
     assert_eq!(
         seen["probe"],
         json!({
-            "columns": [["Not started", "Second"], ["Being built", ATTACK], ["Waiting for a check"], ["Checked"]],
+            "columns": [["Ready", "Second"], ["Claimed or sent back", ATTACK], ["In review"], ["Verified"]],
             "link": "/details#/story/APP-2", "here": "Board", "markup": 0,
         }),
         "{seen}"
@@ -1880,7 +1880,7 @@ fn a_closed_rally_names_what_was_planned_and_never_started() {
                 r##"[...texts("#middle .title"), ...texts(".planned p, .planned li")]"##
             ),
             json!([
-                "Nothing was started",
+                "No stories were started",
                 "12 planned, not started",
                 ATTACK,
                 "Story 2",
@@ -1911,14 +1911,14 @@ fn a_closed_rally_names_what_was_planned_and_never_started() {
     let ring = look("/", ".planned", counted);
     let ring = ring.as_array().unwrap();
     assert!(
-        ring.contains(&json!("of 1 checked")) && ring.contains(&json!("12 planned, not started")),
+        ring.contains(&json!("of 1 verified")) && ring.contains(&json!("12 planned, not started")),
         "{ring:?}"
     );
     assert_eq!(
         look("/board", ".planned", counted),
         json!(
             [
-                "1 of 1 checked".to_owned(),
+                "1 of 1 verified".to_owned(),
                 "12 planned, not started".to_owned()
             ]
             .into_iter()
@@ -1956,19 +1956,19 @@ fn before_a_rally_the_main_screen_says_where_the_watchman_is() {
         seen["probe"],
         json!([
             [
+                "No open rally",
                 "Watchman",
-                "No rally yet",
-                "Tell the Watchman, in its terminal, what you want built."
+                "Give the Watchman the work in its terminal."
             ],
             [
+                "No open rally",
                 "Watchman is starting",
-                "No rally yet",
-                "Once it's up, tell it what you want built."
+                "Once it has started, give it the work in its terminal."
             ],
             [
+                "No open rally",
                 "Watchman isn't running",
-                "No rally yet",
-                "Type rally in a terminal to start it. Then tell the Watchman what you want built."
+                "Run rally in a terminal to start it, then give the Watchman the work."
             ],
         ]),
         "{seen}"
@@ -2014,11 +2014,8 @@ fn a_team_not_started_yet_isn_t_drawn_as_one_that_stopped() {
             json!([
                 ["Waiting for the Watchman to start it", false],
                 ["Not running", true],
-                ["Waiting for you, 3 min: rally attach team-1", false],
-                [
-                    "Hasn't begun, may be asking you: rally attach team-1",
-                    false
-                ]
+                ["Needs input, 3 min: rally attach team-1", false],
+                ["Not begun, may need input: rally attach team-1", false]
             ]),
             "{page}: {seen}"
         );
@@ -2119,23 +2116,18 @@ fn a_story_opens_on_a_page_of_its_own() {
     assert_eq!(seen["test"], json!(["Done when: it's saved"]), "{seen}");
     assert_eq!(
         seen["panels"],
-        json!([
-            "What was sent back",
-            "What it waits on",
-            "The work",
-            "History"
-        ])
+        json!(["Send-back note", "Blockers", "Evidence", "History"])
     );
     assert_eq!(
         seen["did"],
-        json!(["Sent back", "Handed in", "Taken", "Planned"]),
+        json!(["Sent back", "Submitted", "Claimed", "Created"]),
         "{seen}"
     );
     let words = seen["words"].as_str().unwrap();
     for part in [
-        "Sent back to be fixed",
+        "Sent back",
         "Empty when there are no notes",
-        "Waiting for you: Which format?",
+        "Waiting for the operator: Which format?",
         "Phones",
         sha,
     ] {
@@ -2149,7 +2141,7 @@ fn a_story_opens_on_a_page_of_its_own() {
     assert!(missing.contains("APP-2 isn't in the ledger"), "{missing}");
 }
 
-/// "Everything is running" is said only when it is, and Rally can be reached (RAL-312).
+/// "All services running" is said only when it is, and Rally can be reached (RAL-312).
 #[test]
 fn everything_is_running_is_said_only_when_it_is() {
     let Some(chrome) = browser() else { return };
@@ -2190,14 +2182,14 @@ fn everything_is_running_is_said_only_when_it_is() {
     assert_eq!(
         seen["probe"],
         json!([
-            "Everything is running",
+            "All services running",
             "team-2 isn't running",
             "2 teams aren't running",
             "Teams not started yet",
             "Watchman isn't running",
-            "Everything is running",
-            "Can't reach RallyRally may have stopped or started again. Type rally view to open the dashboard.",
-            "Everything is running"
+            "All services running",
+            "Can't reach RallyRally may have stopped or restarted. Run rally view to open the dashboard.",
+            "All services running"
         ]),
         "{seen}"
     );
@@ -2315,7 +2307,7 @@ fn enter_sends_an_answer_once() {
     assert!(ok, "{seen}\n{stderr}");
     let p = &seen["probe"];
     assert_eq!(p["focused"], true, "{seen}");
-    assert_eq!(p["says"], "Enter sends, Shift+Enter makes a new line");
+    assert_eq!(p["says"], "Enter to send, Shift+Enter for a new line");
     assert_eq!(p["blank"], json!({"sent": [], "box": "  "}), "{seen}");
     assert_eq!(p["shift"], json!({"sent": [], "box": "one\ntwo"}), "{seen}");
     assert_eq!(
@@ -2491,8 +2483,8 @@ fn the_board_keeps_its_ages_current_and_shows_commits_short() {
         "{probe}"
     );
     // Verified is green and In review amber (light scheme).
-    assert_eq!(probe["verified"], "rgb(27, 175, 122)", "{probe}");
-    assert_eq!(probe["inReview"], "rgb(237, 161, 0)", "{probe}");
+    assert_eq!(probe["verified"], "rgb(22, 123, 38)", "{probe}");
+    assert_eq!(probe["inReview"], "rgb(154, 90, 0)", "{probe}");
     assert_eq!(probe["firstCellWraps"], "nowrap", "{probe}");
     assert_eq!(probe["ageCellWraps"], "nowrap", "{probe}");
     // RAL-96: the state shows once, as its coloured dot and name, labelled declared while in review.
@@ -2587,18 +2579,18 @@ fn every_bar_is_coloured_by_what_it_measures() {
     // The colours app.css gives each meaning, as Chrome computes them.
     let expected = |scheme: &str, class: &str| -> &'static str {
         match (scheme, class) {
-            ("light", "ticked") => "rgb(95, 94, 89)",
-            ("light", "s-ready") => "rgb(42, 120, 214)",
-            ("light", "s-claimed") => "rgb(235, 104, 52)",
-            ("light", "s-in_review") => "rgb(237, 161, 0)",
-            ("light", "s-verified") => "rgb(27, 175, 122)",
-            ("light", "s-sent_back") => "rgb(232, 123, 164)",
-            ("dark", "ticked") => "rgb(166, 165, 156)",
-            ("dark", "s-ready") => "rgb(57, 135, 229)",
-            ("dark", "s-claimed") => "rgb(217, 89, 38)",
-            ("dark", "s-in_review") => "rgb(201, 133, 0)",
-            ("dark", "s-verified") => "rgb(25, 158, 112)",
-            ("dark", "s-sent_back") => "rgb(213, 81, 129)",
+            ("light", "ticked") => "rgb(81, 82, 86)",
+            ("light", "s-ready") => "rgb(133, 134, 138)",
+            ("light", "s-claimed") => "rgb(0, 103, 189)",
+            ("light", "s-in_review") => "rgb(154, 90, 0)",
+            ("light", "s-verified") => "rgb(22, 123, 38)",
+            ("light", "s-sent_back") => "rgb(194, 23, 37)",
+            ("dark", "ticked") => "rgb(157, 158, 162)",
+            ("dark", "s-ready") => "rgb(103, 105, 108)",
+            ("dark", "s-claimed") => "rgb(39, 168, 255)",
+            ("dark", "s-in_review") => "rgb(230, 141, 0)",
+            ("dark", "s-verified") => "rgb(0, 199, 52)",
+            ("dark", "s-sent_back") => "rgb(255, 91, 89)",
             _ => panic!("a fill with no meaning: {class:?} ({scheme})"),
         }
     };
@@ -3112,16 +3104,16 @@ fn the_page_uses_a_wide_window() {
     let probe = r##"(async () => {
       return {
         window: window.innerWidth,
-        body: document.body.getBoundingClientRect().width,
-        maxWidth: getComputedStyle(document.body).maxWidth,
+        header: document.querySelector("body > header").getBoundingClientRect().width,
+        main: document.getElementById("overview").getBoundingClientRect().width,
         overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth,
       };
     })()"##;
     let seen = in_browser(&viewer, &chrome, Some(probe));
     let probe = &seen["probe"];
     assert_eq!(probe["window"], 1500, "{seen}");
-    assert_eq!(probe["maxWidth"], "1200px", "{probe}");
-    assert_eq!(probe["body"], 1200, "{probe}");
+    assert_eq!(probe["main"], 1280, "{probe}");
+    assert!(probe["header"].as_u64().unwrap() > 1280, "{probe}");
     assert_eq!(probe["overflow"], false, "{probe}");
 }
 
@@ -3203,7 +3195,7 @@ fn the_page_fits_a_narrow_window() {
           for (let at = node; at; at = at.parentElement) layers.unshift(rgba(getComputedStyle(at).backgroundColor));
           return layers.reduce((under, over) => under.map((v, i) => over[i] * over[3] + v * (1 - over[3])), [0, 0, 0]);
         };
-        return [...document.querySelectorAll(".eyebrow, .muted, .good, .story-id, nav a, #overview a, h3, th, td")]
+        return [...document.querySelectorAll(".brand, .muted, .good, .story-id, nav a, #overview a, h3, th, td")]
           .filter((node) => node.checkVisibility() && node.textContent.trim())
           .map((node) => {
             const [a, b] = [light(rgba(getComputedStyle(node).color)), light(behind(node))].sort((x, y) => y - x);
@@ -3447,11 +3439,10 @@ fn a_change_cues_what_changed_and_an_unchanged_poll_cues_nothing() {
       await new Promise((r) => setTimeout(r, 2700));
       const afterwards = cued();
       redraw(structuredClone(status));
-      // With the cues gone, nothing on the page is animating but the ambient outlines (RAL-142, the
-      // agreed exception): the page idles between changes.
+      // With the cues gone, nothing on the page is animating: it idles between changes.
       await new Promise((r) => setTimeout(r, 2700));
       const running = document.getAnimations()
-        .filter((a) => a.playState === "running" && !a.effect.target.classList.contains("edge")).length;
+        .filter((a) => a.playState === "running").length;
       return { changed, colour, afterwards, unchanged: cued(), running };
     })()"##;
     let seen = in_browser(&viewer, &chrome, Some(probe));
@@ -3490,81 +3481,42 @@ fn a_change_cues_what_changed_and_an_unchanged_poll_cues_nothing() {
         probe["running"], 0,
         "nothing animates while nothing changes: {probe}"
     );
-    assert!(
-        changed
-            .iter()
-            .any(|c| c.ends_with("cue-arrive") && !c.starts_with("freshness")),
-        "the sigil turns for a new record: {probe}"
-    );
 }
 
-/// RAL-142: the ambient outlines. Every panel has one edge, first among its children so a patch keeps
-/// it (and its motion never restarts on a poll); its two lights are the only animations running while
-/// nothing changes, and they only move (transform), which the compositor does alone (RAL-118); they're
-/// hidden from assistive technology; and the page still draws its frames while they run.
+/// RAL-340: nothing on any page moves at rest, and nothing glows: no animation runs once the page is
+/// drawn, and no element has a filter, a text shadow, a gradient or a picture.
 #[test]
-fn the_panel_outlines_run_on_their_own_and_only_by_moving() {
+fn the_pages_are_still_and_plain_at_rest() {
     let Some(chrome) = browser() else { return };
     let viewer = start();
-    let probe = r##"(async () => {
-      for (let i = 0; i < 100 && !document.querySelector("#ledger .edge"); i++) {
-        await new Promise((r) => setTimeout(r, 100));
-      }
-      // Let the sections' first-draw fade-up (0.5 s, RAL-89) finish: it's a first draw, not idling.
-      await new Promise((r) => setTimeout(r, 900));
-      const panels = [...document.querySelectorAll(".panel, .roadmap")];
-      const edges = panels.map((p) => [...p.children].filter((c) => c.classList.contains("edge")).length);
-      const first = panels.every((p) => p.firstElementChild && p.firstElementChild.classList.contains("edge"));
-      const ariaHidden = [...document.querySelectorAll(".edge")].every((e) => e.getAttribute("aria-hidden") === "true");
-      const running = document.getAnimations().filter((a) => a.playState === "running");
-      const onEdges = running.filter((a) => a.effect.target.classList.contains("edge"));
-      const skip = ["offset", "computedOffset", "easing", "composite"];
-      const props = [...new Set(onEdges.flatMap((a) => a.effect.getKeyframes().flatMap((k) => Object.keys(k))))]
-        .filter((k) => !skip.includes(k)).sort();
-      let frames = 0;
-      const started = performance.now();
-      await new Promise((done) => {
-        const frame = () => { frames++; if (performance.now() - started < 1000) requestAnimationFrame(frame); else done(); };
-        requestAnimationFrame(frame);
-      });
-      const before = document.querySelector("#ledger > .edge");
-      show(lastStatus, Date.now());
-      const same = before === document.querySelector("#ledger > .edge");
-      // A moment's settle, or Chrome is asked to close mid-frame and takes longer than the script waits.
-      await new Promise((r) => setTimeout(r, 1000));
-      return { panels: panels.length, edges, first, ariaHidden, running: running.length,
-        onEdges: onEdges.length, props, frames, same };
-    })()"##;
-    let seen = in_browser(&viewer, &chrome, Some(probe));
-    let probe = &seen["probe"];
-    let panels = probe["panels"].as_u64().unwrap();
-    assert!(panels >= 3, "the board's panels are drawn: {probe}");
-    let edges: Vec<u64> = serde_json::from_value(probe["edges"].clone()).unwrap();
-    assert!(edges.iter().all(|&n| n == 1), "one edge per panel: {probe}");
-    assert_eq!(probe["first"], true, "the edge is the first child: {probe}");
-    assert_eq!(probe["ariaHidden"], true, "{probe}");
-    assert_eq!(
-        probe["onEdges"].as_u64().unwrap(),
-        2 * panels,
-        "two lights run on every panel: {probe}"
-    );
-    assert_eq!(
-        probe["running"], probe["onEdges"],
-        "nothing else animates while nothing changes: {probe}"
-    );
-    assert_eq!(
-        probe["props"],
-        json!(["transform"]),
-        "the lights only move: {probe}"
-    );
-    assert!(
-        probe["frames"].as_u64().unwrap() >= 24,
-        "the page keeps drawing frames while they run: {probe}"
-    );
-    assert_eq!(
-        probe["same"], true,
-        "a redraw keeps the edge, so its motion never restarts: {probe}"
-    );
+    for page in ["/", "/board", "/details"] {
+        let probe = r##"(async () => {
+          const drawn = () => document.querySelector("#middle p, #ledger p");
+          for (let i = 0; i < 100 && !drawn(); i++) await new Promise((r) => setTimeout(r, 100));
+          await new Promise((r) => setTimeout(r, 500));
+          const dressed = [...document.querySelectorAll("*")].flatMap((node) => ["", "::before", "::after"].map((part) => {
+            const style = getComputedStyle(node, part || null);
+            return style.filter !== "none" || style.textShadow !== "none" || style.backgroundImage !== "none"
+              ? node.tagName + part : null;
+          })).filter(Boolean);
+          return { drawn: Boolean(drawn()), dressed,
+            running: document.getAnimations().filter((a) => a.playState === "running").length };
+        })()"##;
+        let (ok, seen, stderr) = run_browser_env(
+            &viewer,
+            &chrome,
+            Some(probe),
+            None,
+            None,
+            &[("RALLY_BROWSER_PAGE", page)],
+        );
+        assert!(ok, "{seen}\n{stderr}");
+        assert_eq!(
+            seen["probe"],
+            json!({"drawn": true, "dressed": [], "running": 0}),
+            "{page}: {seen}"
+        );
+    }
 }
 
 /// RAL-140: the Activity strip lists the rally's busy sessions with what they say they're doing, as
@@ -4505,7 +4457,7 @@ fn ticking_an_item_in_the_browser_takes_it_off_the_list() {
         probe["questionText"]
             .as_str()
             .unwrap_or_default()
-            .contains("Ticking it says you've answered it elsewhere"),
+            .contains("Ticking it records that it was answered elsewhere"),
         "{seen}"
     );
     assert!(
