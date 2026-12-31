@@ -2995,3 +2995,77 @@ fn a_verified_story_in_parts_says_which_part_is_meant() {
         &["verify", "APP-2", "--commit", &moved, "--note", "all"],
     );
 }
+
+/// RAL-373: a verify names what the team submitted, or a commit built on it, never one of the reader's own.
+#[test]
+fn a_commit_the_team_never_submitted_isnt_verified() {
+    let db = Ledger::new();
+    let repo = db.dir.path().join("app");
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    let commit = |message: &str| {
+        git(&["commit", "-q", "--allow-empty", "-m", message]);
+        git(&["rev-parse", "HEAD"])
+    };
+    std::fs::create_dir(&repo).unwrap();
+    git(&["init", "-q", "-b", "main"]);
+    let before = commit("first");
+    let submitted = commit("the team's");
+    let on_top = commit("main taken in");
+    git(&["switch", "-q", "--detach", &before]);
+    let own = commit("the reader's own");
+
+    let verify = |story: &str, commit: &str| {
+        let args = ["verify", story, "--commit", commit, "--note", "read"];
+        rally_command(&db, "w", &args)
+            .current_dir(&repo)
+            .output()
+            .unwrap()
+    };
+    let submit = |story: &str| {
+        ok(&db, "t", &["ready", story]);
+        ok(&db, "t", &["claim", story, "--team", "t"]);
+        let evidence = format!("me/app@{submitted}");
+        let args = ["submit", story, "--team", "t", "--evidence", &evidence];
+        ok(&db, "t", &args);
+    };
+    submit("APP-1");
+    // Its own, and one from before the work.
+    for wrong in [&own, &before] {
+        let out = verify("APP-1", wrong);
+        assert!(!out.status.success(), "{out:?}");
+        let why = String::from_utf8_lossy(&out.stderr);
+        let said = format!(
+            "The team submitted {submitted}. {wrong} isn't that one, and isn't built on it. Read what the \
+             team submitted and verify that. If the work has moved to another commit, the team records it \
+             first with `rally amend`."
+        );
+        assert!(why.contains(&said), "{why}");
+    }
+    let out = verify("APP-1", COMMIT);
+    let why = String::from_utf8_lossy(&out.stderr);
+    let said = format!(
+        "Can't tell whether {COMMIT} is built on {submitted}, which the team submitted: this copy of the \
+         project doesn't have both. Run `git fetch`, then verify again."
+    );
+    assert!(!out.status.success() && why.contains(&said), "{out:?}");
+    let shown = ok(&db, "x", &["show", "APP-1"]);
+    assert_eq!(shown["detail"]["state"], "in_review", "{shown}");
+
+    submit("APP-2");
+    for (story, right) in [("APP-1", &submitted), ("APP-2", &on_top)] {
+        let out = verify(story, right);
+        assert!(out.status.success(), "{out:?}");
+        let shown = ok(&db, "x", &["show", story]);
+        assert_eq!(shown["detail"]["verified_commit"], json!(right), "{shown}");
+    }
+}
