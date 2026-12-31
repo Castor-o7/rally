@@ -13,9 +13,9 @@ tried = false
 install_from = "https://developers.openai.com/codex/cli"
 plan = "the account or provider Codex is set up with"
 first_time = """
-The first time, Codex warns that some hooks need review. They're Rally's: type /hooks in the Watchman's window and
-trust them, then type `rally stop` and `rally`. Without them, Rally can't send it messages, continue its conversation
-or see that it waits for you."""
+The first time, Codex asks whether to trust this folder, then says some hooks need review. They're Rally's: choose
+"Trust all and continue". Without them, Rally can't send it messages, continue its conversation or see that it waits
+for you. If you continued without trusting them, type /hooks to do it later, then `rally stop` and `rally`."""
 # Codex 0.180.0 calls `-c` deprecated, and it works. Nothing else there takes hooks and an MCP server for one session: a
 # `--profile` is a file in the person's own Codex folder, in the place of one they may use.
 arguments = [
@@ -50,6 +50,12 @@ check = ["doctor", "--json"]
 field = "/checks/auth.credentials/details/model provider requires OpenAI auth"
 status = "/checks/auth.credentials/status"
 missing = "/checks/auth.credentials/remediation"
+
+# With a read-only sandbox, which is what a folder not yet trusted gets and what some choose, it refuses `--add-dir` and
+# closes before it asks anything. This prints what a model would be told, and sends it to none. Seen in 0.180.0.
+[other_folder]
+check = ["--add-dir", "{other_folder}", "debug", "prompt-input", "hi"]
+taken = ["sandbox_mode` is `workspace-write`", "sandbox_mode` is `danger-full-access`"]
 
 [conversations]
 folder = "~/.codex"

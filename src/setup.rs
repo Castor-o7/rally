@@ -3,7 +3,7 @@
 //! default. It writes the settings file, and the key's own file (RAL-291), and starts nothing.
 
 use std::io::{BufRead, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -394,9 +394,26 @@ fn without_sign_in(agent: &Agent, run: RunTool) -> WithoutSignIn {
     }
 }
 
+/// Whether `agent`, started in `project`, would open with `folder` besides. One that can't say goes without: that beats
+/// a session that closes.
+pub fn takes_folder(agent: &Agent, project: &Path, folder: &Path) -> bool {
+    let Some(check) = agent.folder_check(folder) else {
+        return true;
+    };
+    let mut command = Command::new(agent.program());
+    command.args(check).current_dir(project);
+    match run_command(&mut command) {
+        Ok(Ran::Finished { ok, printed }) => ok && agent.takes_folder(&printed),
+        _ => false,
+    }
+}
+
 fn run_tool(name: &str, args: &[&str]) -> Result<Ran, std::io::Error> {
-    let mut child = Command::new(name)
-        .args(args)
+    run_command(Command::new(name).args(args))
+}
+
+fn run_command(command: &mut Command) -> Result<Ran, std::io::Error> {
+    let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -1238,7 +1255,7 @@ mod tests {
         for says in [
             "Nobody has run Rally with Codex yet.",
             "Rally can't:\n  - wake it.",
-            "type /hooks in the Watchman's window",
+            "type /hooks to do it later",
             "2 of 5. Rally can't give Codex an API key.",
             "Its sessions use the account or provider Codex is set up with,",
             "Codex session, and all of them use the account or provider Codex is set up with",

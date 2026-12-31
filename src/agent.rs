@@ -284,6 +284,21 @@ impl Agent {
         read().unwrap_or(WithoutSignIn::CantTell)
     }
 
+    /// The arguments that make it say whether it would open with `folder` besides the project's: see
+    /// [`Agent::takes_folder`]. `None`: it always does.
+    pub fn folder_check(&self, folder: &Path) -> Option<Vec<OsString>> {
+        let value = |name: &str| (name == "other_folder").then(|| folder.into());
+        let check = &self.file()?.other_folder.as_ref()?.check;
+        check.iter().map(|word| fill(word, &value)).collect()
+    }
+
+    /// Whether `printed`, the answer to [`Agent::folder_check`], says it would.
+    pub fn takes_folder(&self, printed: &str) -> bool {
+        self.file()
+            .and_then(|file| file.other_folder.as_ref())
+            .is_none_or(|one| one.taken.iter().any(|says| printed.contains(says)))
+    }
+
     /// The variable whose key it uses before any other, ours included.
     pub fn key_variable(&self) -> Option<&str> {
         Some(&self.file()?.key.as_ref()?.variable)

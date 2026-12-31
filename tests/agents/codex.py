@@ -34,7 +34,12 @@ if words == ["doctor", "--json"]:
                        "remediation": None}}[provider]
     print(json.dumps({"schemaVersion": 1, "checks": {"auth.credentials": auth}}))
     sys.exit(auth["status"] != "ok")
+sandbox = "read-only" if os.path.exists(os.path.join(HERE, "read-only")) else "workspace-write"
+if words[:1] == ["--add-dir"] and words[2:4] == ["debug", "prompt-input"]:
+    # It takes the option here and only says what the sandbox would be, as the real one does.
+    sys.exit(print(json.dumps([{"text": f"`sandbox_mode` is `{sandbox}`: ..."}])))
 
+other_folder = False
 resumed = words[:1] == ["resume"]
 session = str(uuid.uuid4())
 if resumed:
@@ -51,6 +56,9 @@ while words:
         into[last] = tomllib.loads("value = " + value)["value"]
     elif word == "--add-dir":
         words.pop(0)
+        other_folder = True
+        if sandbox == "read-only":
+            sys.exit("Error adding directories: Ignoring --add-dir because the effective permissions do not allow additional writable roots.")
     elif word == "--no-daemon":
         pass
     elif word.startswith("-"):
@@ -96,7 +104,7 @@ open(saved, "a").write("{}\n")
 start, end = "Read ", " and do what it says."
 line = rest[0]
 role = open(line[len(start):-len(end)]).read() if line.startswith(start) and line.endswith(end) else ""
-log("began", role=role, line=line, id=session, resumed=resumed, key=None, allowed=[])
+log("began", role=role, line=line, id=session, resumed=resumed, key=None, allowed=[], other_folder=other_folder)
 fire("Stop")
 
 to_do = os.path.join(HERE, f"{who}.do")

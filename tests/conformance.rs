@@ -240,6 +240,12 @@ fn conforms(agent: &Agent) {
         std::fs::remove_file(trial.path("stand-in/signed-out")).unwrap();
     }
 
+    // RAL-364: in a folder it has yet to be told to trust, one may refuse the Watchman's other folder, and close.
+    let read_only = trial.path("stand-in/read-only");
+    let can_refuse = agent.folder_check(&read_only).is_some();
+    if can_refuse {
+        std::fs::write(&read_only, "").unwrap();
+    }
     trial.type_rally("one");
     let began = trial.event("watchman", "began", 1);
     trial.event("lamplighter", "began", 1);
@@ -359,8 +365,15 @@ fn conforms(agent: &Agent) {
     if needs_none {
         std::fs::write(trial.path("stand-in/provider"), "ollama").unwrap();
     }
+    if can_refuse {
+        std::fs::remove_file(&read_only).unwrap();
+    }
     trial.type_rally("two");
     let again = trial.event("watchman", "began", 2);
+    if can_refuse {
+        let given = [&began, &again].map(|start| start["other_folder"].as_bool());
+        assert_eq!(given, [Some(false), Some(true)], "{name}: once it's taken");
+    }
     assert_eq!(again["resumed"], can.resume, "{name}");
     assert_eq!(again["id"] == began["id"], can.resume, "{name}");
     assert_eq!(

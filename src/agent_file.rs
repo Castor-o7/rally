@@ -49,6 +49,7 @@ pub struct AgentFile {
     pub can: Can,
     pub trust: Option<Trust>,
     pub sign_in: Option<SignIn>,
+    pub other_folder: Option<OtherFolder>,
     pub key: Option<Key>,
     pub conversations: Option<Conversations>,
     pub waiting: Option<Waiting>,
@@ -116,6 +117,16 @@ pub struct NotNeeded {
     pub status: String,
     /// What to do about it otherwise, as a sentence for the person.
     pub missing: String,
+}
+
+/// How it says whether it would open with `{other_folder}`, for one that closes instead when it wouldn't.
+#[derive(Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OtherFolder {
+    /// The arguments that make it say so, run in the project's folder.
+    pub check: Vec<String>,
+    /// It would, if what it prints has one of these in it.
+    pub taken: Vec<String>,
 }
 
 #[derive(Debug, PartialEq, Eq, Deserialize)]
@@ -277,6 +288,9 @@ impl AgentFile {
         };
         for word in self.arguments.iter().flatten() {
             only(word, &argument)?;
+        }
+        for word in self.other_folder.iter().flat_map(|one| &one.check) {
+            only(word, &|name| name == "other_folder")?;
         }
         for (name, words) in &self.words {
             if slots(&format!("{{{name}}}")).next().is_none() || plain(name) {
