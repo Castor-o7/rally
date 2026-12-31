@@ -75,6 +75,16 @@ A submission whose commit changes no file is recorded and flagged, not refused: 
 The record is evidence, not a verdict. `ci: passed` is GitHub's word on that one commit. A reader still reads
 the work, and RAL-31 still compares the commit that's merged with the one that was read.
 
+## A commit the team didn't submit (RAL-373)
+
+`rally verify` refuses a commit that is neither the one the team submitted nor built on it, and says which was
+submitted. Work that has moved, by a rebase for example, is recorded first by its team with `rally amend`. The command
+asks git in the folder it's run in, so a copy that lacks either commit is refused too, saying to fetch.
+
+**Only the command checks this.** The service has no copy of the project, so a request sent straight to it isn't
+checked. Neither is a second read, which a story's own verifier adds to a story that's already verified, nor history
+entered with `--entered-at-ms`, nor evidence that names no commit.
+
 ## When the merged commit isn't the one read (RAL-85)
 
 `rally show` flags `commit_differs` when a Verified story's latest recorded merge isn't a commit its verification
