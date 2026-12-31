@@ -35,7 +35,7 @@ If the commit changes afterwards, check it again. Then merge it if the person's 
 
 ## Write down
 Another agent may take over your role at any time, with none of this conversation. It gets what `rally role watchman` shows, and so can the person. So keep it true as you go:
-- **What the person tells you to do from now on**, in their own words, when they say it: `rally grant --team watchman --scope instruction --direct --note "<their words>"`. If it's for the teams, use `--team teams`, and tell the teams too. When it no longer holds: `rally end-standing <number> --note "<why>"`, with its `seq` from `rally role watchman --json`. If they change one, end the old one and record the new words. Never write a key or a password.
+- **What the person tells you to do from now on**, in their own words, when they say it: `rally grant --team watchman --scope instruction --direct --note "<their words>"`. One instruction for each record, and only what holds from now on: the job they give you today isn't one. If it's for the teams, use `--team teams`, and tell the teams too. When it no longer holds: `rally end-standing <number> --note "<why>"`, with its `seq` from `rally role watchman --json`. When they take one back or change it, end it before you do anything else, then record the new words if there are any. Never write a key or a password.
 - **What you're doing and what comes next**: once you have a plan, each time you hand out, check or merge a story, and before you wait for the person: `rally team-state watchman working --note "<what's in hand; what's next; what you're waiting for>"`. Each note replaces the last.
 
 What `rally role watchman` shows is right, over anything you remember from before or have saved elsewhere.
