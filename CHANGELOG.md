@@ -1,0 +1,51 @@
+# Changes
+
+The notes for 0.1.0 and 0.1.1 are on the [releases page](https://github.com/Castor-o7/rally/releases).
+
+## 0.2.0
+
+To update from 0.1.1: `rally stop`, run the install line again, then `rally`. The ledger, settings and conversations stay.
+
+### Agents
+
+- What Rally knows about an agent is now in a data file, one for each agent, in `agents/`. Claude Code is started as before.
+- The Watchman, the Lamplighter and the teams can each run a different agent, set under `agents` in `settings.json`.
+- Setup offers Codex, marked as not tried yet.
+- For each agent, setup lists what Rally can't do with it. `rally status` says `NOT SENT` for messages that don't reach an
+  agent, or don't wake it, where it used to say `ok`. The dashboard says so too.
+
+Codex and Qwen Code have been tried and aren't supported. Each was run on one computer, with a small local model, as a
+command of the user's own.
+
+- Codex 0.180.0 did not finish a story. Its default sandbox blocks the network, which `rally` commands need, and blocks a
+  commit in a team's worktree. Its agent file has not been run with a model that answers.
+- Qwen Code 0.35.1 has no agent file. It can be started as a command, without messages, resuming or prompt detection. As
+  a team it finished one small story. As the Watchman it recorded a merge that it hadn't made.
+
+### Dashboard
+
+- A new look, in light and dark. Nothing moves when nothing changes.
+- The ring of stories can be shown as a table. The browser remembers the choice, also after Rally starts again.
+
+### Submissions
+
+- `rally submit` reads a local commit's diff against the project's default branch, as it did for a commit on GitHub.
+- A submission that changes no file, or whose commit is already on the default branch, is recorded and marked: in the
+  command's output, for the Watchman, and on the dashboard.
+- A refused submission ends with what to do, and the form that evidence takes in that project.
+
+### Other commands
+
+- `rally wait-green` waits for `local/*` checks as well as hosted ones, for 3 hours by default. It was 1 hour.
+
+### Missing
+
+- **Changing a role's agent with a command** (`rally agent`). It takes an edit of `settings.json`, and the new agent isn't
+  told what the old one was doing beyond its role and the ledger.
+- **Setup for each role.** Setup asks for one agent. Enter alone takes Claude Code when none was chosen before.
+- **Choosing the model.** Setup doesn't ask. Each agent uses the model in its own settings.
+- **Codex's sandbox.** Setup doesn't ask whether to open the network and the project's git folders to Codex. Without both,
+  its sessions can't run `rally` or commit, unless the user's own Codex settings allow it.
+- **A mark on a merge that didn't happen.** `rally merge --unconfirmed` records a merge without checking it, and only the
+  record's history shows that.
+- **macOS.** There is no download.
