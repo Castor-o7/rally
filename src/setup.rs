@@ -407,16 +407,22 @@ impl Asking<'_> {
         settings.lamplighter = lamplighter;
 
         let now = (settings.teams, settings.teams_in.unwrap_or(Place::Window));
+        // The place that isn't shown, so that both are seen.
+        let example = match now.1 {
+            Place::Window => "3 background",
+            Place::Background => "3 window",
+        };
         let Some((teams, place)) = self.answer(
             &format!(
                 "How many teams should work at once, and where?\n\
                  Each team is its own {each}.\n\
                  Each can have its own window, or they can all run in the background. The Watchman tells\n\
-                 you how they're doing, and `rally attach team-1` shows one."
+                 you how they're doing, and `rally attach team-1` shows one.\n\
+                 Or type a number, a place or both, for example: {example}"
             ),
             &format!("{} {}", now.0, now.1.word()),
             &format!(
-                "Please type a number from 1 to {MAX_TEAMS}, window or background, or both, such as: 3 background"
+                "Please type a number from 1 to {MAX_TEAMS}, window or background, or both, such as: {example}"
             ),
             |typed| teams(typed, now),
         )?
@@ -883,6 +889,10 @@ mod tests {
             assert!(
                 out.contains("both, such as: 3 background"),
                 "{wrong}: {out}"
+            );
+            assert!(
+                out.contains("or both, for example: 3 background\n"),
+                "{out}"
             );
         }
         // Someone who set Rally up with 0.1.0 has said nothing yet.
