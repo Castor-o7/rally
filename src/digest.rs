@@ -92,10 +92,13 @@ pub struct CiPending {
 /// What the base's CI says about a commit that landed (RAL-102).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Ci {
-    /// A run failed, was cancelled or timed out: the first such, with its workflow and address.
+    /// A run failed or timed out: the first such, with its workflow and address.
     Failed { workflow: String, url: String },
     /// Some run hasn't finished, and none failed.
     Running,
+    /// A run was cancelled, as GitHub does when a newer push replaces it, and none failed or is still going
+    /// (RAL-329). It says nothing about the commit, good or bad.
+    Cancelled { workflow: String, url: String },
     /// Every run finished well.
     Passed,
     /// No run for it on a push.
@@ -122,23 +125,21 @@ pub fn ci_from_runs(runs: &Value) -> Ci {
     if pushes.is_empty() {
         return Ci::NoRun;
     }
-    let bad = [
-        "failure",
-        "cancelled",
-        "timed_out",
-        "startup_failure",
-        "action_required",
-    ];
-    if let Some(run) = pushes.iter().find(|run| {
-        run["status"] == "completed" && bad.contains(&run["conclusion"].as_str().unwrap_or(""))
-    }) {
-        return Ci::Failed {
-            workflow: clean(run["workflowName"].as_str().unwrap_or("CI")),
-            url: clean(run["url"].as_str().unwrap_or("")),
-        };
+    let bad = ["failure", "timed_out", "startup_failure", "action_required"];
+    let ended = |how: &[&str]| {
+        let run = pushes.iter().find(|run| {
+            run["status"] == "completed" && how.contains(&run["conclusion"].as_str().unwrap_or(""))
+        })?;
+        let workflow = clean(run["workflowName"].as_str().unwrap_or("CI"));
+        Some((workflow, clean(run["url"].as_str().unwrap_or(""))))
+    };
+    if let Some((workflow, url)) = ended(&bad) {
+        return Ci::Failed { workflow, url };
     }
     if pushes.iter().any(|run| run["status"] != "completed") {
         Ci::Running
+    } else if let Some((workflow, url)) = ended(&["cancelled"]) {
+        Ci::Cancelled { workflow, url }
     } else {
         Ci::Passed
     }
@@ -520,6 +521,14 @@ pub fn check_ci_gated(
                     short(&commit)
                 ));
                 report.urgent = true;
+            }
+            Ok((commit, Ci::Cancelled { workflow, url })) => {
+                report.lines.push(format!(
+                    "{head}: {workflow} on {} was cancelled before it finished [observed], so it \
+                     neither passed nor failed; a newer commit's run covers it, if there is one {url}",
+                    short(&commit)
+                ));
+                report.held = true;
             }
             Ok((commit, Ci::Running)) if waited >= CI_GIVE_UP_MS => {
                 report.lines.push(format!(
@@ -1905,10 +1914,53 @@ mod tests {
                 url: "https://github.com/o/r/actions/runs/1".into()
             }
         );
+        let cancelled = run("push", "completed", "cancelled");
+        assert_eq!(
+            ci_from_runs(&json!([
+                run("push", "completed", "success"),
+                cancelled.clone()
+            ])),
+            Ci::Cancelled {
+                workflow: "CI".into(),
+                url: "https://github.com/o/r/actions/runs/1".into()
+            }
+        );
+        // One that failed, or is still going, says more.
         assert!(matches!(
-            ci_from_runs(&json!([run("push", "completed", "cancelled")])),
+            ci_from_runs(&json!([
+                cancelled.clone(),
+                run("push", "completed", "timed_out")
+            ])),
             Ci::Failed { .. }
         ));
+        assert_eq!(
+            ci_from_runs(&json!([cancelled, run("push", "in_progress", "")])),
+            Ci::Running
+        );
+    }
+
+    /// RAL-329: a run cancelled for a newer push isn't a red base. It's told once, in a digest that's going anyway.
+    #[test]
+    fn a_cancelled_run_is_told_as_that_and_wakes_nobody() {
+        let mut kept = start_at(0);
+        let recs = [merge_rec(1, "a", "RAL-1", "aaaaaaa")];
+        take_in_merges(&mut kept, &recs, &stories_with_repo(), 0);
+        let landed = |_: &str, _: &str| -> Result<Option<(String, String)>, String> { Ok(None) };
+        let ci = |_: &str, _: &str| -> Result<Ci, String> {
+            Ok(Ci::Cancelled {
+                workflow: "CI".into(),
+                url: "u".into(),
+            })
+        };
+        let report = check_ci(&mut kept, &landed, &ci, 1_000);
+        assert!(!report.urgent && report.held, "{report:?}");
+        assert_eq!(report.lines.len(), 1);
+        assert!(
+            report.lines[0].contains("CI on aaaaaaa was cancelled before it finished"),
+            "{report:?}"
+        );
+        assert!(!report.lines[0].contains("red"), "{report:?}");
+        assert!(kept.ci.is_empty(), "nothing more to wait for");
     }
 
     /// RAL-102: each merge is taken in once, the watchman's own included, with its repository.
