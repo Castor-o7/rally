@@ -821,7 +821,7 @@ fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
     }
 }
 
-fn running(home: &Home) -> Result<Option<PathBuf>, String> {
+pub(crate) fn running(home: &Home) -> Result<Option<PathBuf>, String> {
     Ok(read_running(home)?.map(|running| running.project))
 }
 

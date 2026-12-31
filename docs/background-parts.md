@@ -10,7 +10,7 @@ is, and `rally restart <part>` starts one again.
 | `service` | The ledger's service |
 | `viewer` | The page that shows the ledger. Its pairing can tick off your inbox items and record your answers, and nothing else |
 | `digest` | Tells the Watchman what the teams record, within about a minute |
-| `checks` | While a rally is open, tells the Watchman every 10 minutes and the Lamplighter every 15 that a check is due, unless they haven't read the last one |
+| `checks` | While a rally is open, tells the Watchman every 10 minutes and the Lamplighter every 15 that a check is due, unless they haven't read the last one. Wakes the Lamplighter early when memory or disk runs short |
 | `backups` | Copies the ledger each day |
 
 Everything is in `~/.rally`, or the folder `RALLY_HOME` names, and only your account can open it. The database listens on
@@ -20,6 +20,23 @@ Rally can run beside a Postgres, a Marshal or another Rally you already have, an
 - `parts/`: the data, the pairings and `parts.json`, which says what's running
 - `logs/`: a log for each part
 - `backups/`: a folder for each day
+
+## When memory or disk runs short
+
+`rally status` says how much memory is available and how much disk is free, where Rally's data is and where the project is.
+While a rally is open, the `checks` part looks every minute and tells the Lamplighter, once per shortage:
+
+- when less than a fifth of the memory has been available for two looks in a row
+- when less than 20 GB of disk has been free for two looks in a row, or the disk would be full within the hour at its rate over the last
+  10 to 20 minutes
+- when the kernel has stopped a program for lack of memory. Linux counts every program on the computer, those that reached a limit
+  of their own too, and doesn't say which it was
+
+It tells again when only half as much is left, or when it happens again after there was enough for 15 minutes. A restart of the
+part doesn't start this over. It only says what it measured: Rally stops and deletes nothing by itself. On a Mac it measures disk
+alone.
+
+## When the computer restarts
 
 They keep running when you close the terminal, but not when the computer restarts. Type `rally` again.
 
