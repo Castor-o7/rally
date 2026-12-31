@@ -43,6 +43,7 @@ const LANTERN: &str = include_str!("../web/lantern.html");
 const LANTERN_JS: &str = include_str!("../web/lantern.js");
 const LANTERN_CSS: &str = include_str!("../web/lantern.css");
 const SIGN_IN: &str = include_str!("../web/sign-in.html");
+const CODE_REFUSED: &str = include_str!("../web/code-refused.html");
 const SIGN_IN_CSS: &str = include_str!("../web/sign-in.css");
 
 /// A fingerprint of the page code this viewer serves (RAL-112): the first 16 hex digits of the
@@ -3223,11 +3224,7 @@ const SIGN_IN_BODY_LIMIT: usize = 1024;
 /// in the address can reach the page's markup.
 fn sign_in_page(offered: &str) -> Response {
     if !is_key(offered) {
-        return (
-            StatusCode::UNAUTHORIZED,
-            "that code isn't good: it was used, it expired, or it's wrong; type `rally view` in a terminal for a new one",
-        )
-            .into_response();
+        return code_refused();
     }
     (
         StatusCode::OK,
@@ -3237,6 +3234,19 @@ fn sign_in_page(offered: &str) -> Response {
         )],
         axum::Extension(SignInPage),
         SIGN_IN.replace("{{CODE}}", offered),
+    )
+        .into_response()
+}
+
+/// For a code that was used, has expired or is wrong: what to do, as a page like the one before it.
+fn code_refused() -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/html; charset=utf-8"),
+        )],
+        CODE_REFUSED,
     )
         .into_response()
 }
@@ -3270,10 +3280,7 @@ fn sign_in(app: &App, offered: &str) -> Response {
             .filter(|(_, until)| *until > now)
     };
     let (Some(_), Some(key)) = (found, current_key(app)) else {
-        return refused(
-            StatusCode::UNAUTHORIZED,
-            "that code isn't good: it was used, it expired, or it's wrong; type `rally view` in a terminal for a new one",
-        );
+        return code_refused();
     };
     let Ok(session) = new_key() else {
         return refused(

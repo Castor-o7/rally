@@ -365,13 +365,40 @@ fn rally_starts_reattaches_begins_and_stops() {
     assert!(!refused.status.success() && said(&refused).contains("Ask them"));
     assert!(trial.rally(&["stop", "--teams"]).status.success());
     trial.wait_for(&["lamplighter 0", "watchman 2"]);
+    let none = said(&trial.rally(&["stop", "--teams"]));
+    assert_eq!(none.trim(), "No team was running.");
+    let which = trial.rally(&["attach"]);
+    let wanted = "`rally attach lamplighter`. Running now: lamplighter, watchman.";
+    assert!(
+        !which.status.success() && said(&which).contains(wanted),
+        "{}",
+        said(&which)
+    );
 
     let parts = std::fs::read_to_string(trial.path("h/parts/parts.json")).unwrap();
     let parts: serde_json::Value = serde_json::from_str(&parts).unwrap();
     let parts = parts["processes"].as_object().unwrap().clone();
     assert_eq!(parts.len(), rally::parts::NAMES.len(), "{parts:?}");
+    // With every agent gone, the parts still run, and `rally stop` stops them.
+    for who in ["=lamplighter", "=watchman"] {
+        let ended = Command::new("tmux")
+            .arg("-S")
+            .arg(trial.path("h/sessions/tmux.sock"))
+            .args(["kill-session", "-t", who])
+            .status();
+        assert!(ended.unwrap().success());
+    }
+    let left = said(&trial.rally(&["status"]));
+    assert!(
+        left.starts_with("Rally's background parts are running, but none of its agents."),
+        "{left}"
+    );
     let stopped = trial.rally(&["stop"]);
-    assert!(stopped.status.success(), "{}", said(&stopped));
+    assert!(
+        said(&stopped).starts_with("Rally is stopped."),
+        "{}",
+        said(&stopped)
+    );
     trial.wait_for(&[]);
     let status = trial.rally(&["status"]);
     assert!(said(&status).contains("isn't running"), "{}", said(&status));
@@ -585,6 +612,14 @@ fn help_is_one_short_page_and_all_of_it_is_still_there() {
             "{own}"
         );
         assert_eq!(help(&["help", command]), own);
+        let first = own.lines().next().unwrap();
+        assert!(
+            first.len() <= 100,
+            "{command} opens with one plain line: {first}"
+        );
+        for ours in ["view-settings.json", "rally web", "pairing"] {
+            assert!(!own.contains(ours), "{command} says {ours}: {own}");
+        }
     }
     // The agents' commands keep them, and the everyday ones still take them.
     for command in ["submit", "claim", "begin"] {
@@ -595,6 +630,71 @@ fn help_is_one_short_page_and_all_of_it_is_still_there() {
         );
     }
     help(&["status", "--on-behalf"]);
+    // The options most people never need are there, after the rest.
+    let view = help(&["view", "--help"]);
+    let (usual, advanced) = view.split_once("Advanced options:").unwrap();
+    for option in [
+        "--restart",
+        "--stop",
+        "--no-open",
+        "--browser",
+        "--window",
+        "--at",
+    ] {
+        assert!(usual.contains(option), "{option}: {view}");
+    }
+    for option in [
+        "--bind",
+        "--projects",
+        "--backup-dir",
+        "--summaries",
+        "--watchman-summaries",
+        "--key-file",
+    ] {
+        assert!(advanced.contains(option), "{option}: {view}");
+    }
+}
+
+/// RAL-313: a name left out, and Rally stopped, each get an answer, and nothing starts.
+#[test]
+fn a_name_left_out_or_rally_stopped_says_what_to_do_and_starts_nothing() {
+    let trial = Trial::new();
+    let asked = |words: &[&str], ok: bool, wanted: &str| {
+        let out = trial.rally(words);
+        assert_eq!(out.status.success(), ok, "{words:?}: {}", said(&out));
+        assert!(said(&out).contains(wanted), "{words:?}: {}", said(&out));
+    };
+    asked(
+        &["attach"],
+        false,
+        "Rally isn't running. Type `rally` to start it.",
+    );
+    asked(
+        &["restart"],
+        false,
+        "say which part, such as `rally restart viewer`: they are ",
+    );
+    asked(
+        &["restart", "nonsense"],
+        false,
+        "there's no part called nonsense",
+    );
+    asked(
+        &["restart", "viewer"],
+        false,
+        "Rally isn't running. Type `rally` to start it.",
+    );
+    asked(
+        &["status"],
+        true,
+        "Rally isn't running. Type `rally` to start it.",
+    );
+    asked(&["stop", "--teams"], true, "No team was running.");
+    asked(&["stop"], true, "Nothing was running.");
+    assert!(
+        !trial.path("h/parts/parts.json").exists(),
+        "a part was started"
+    );
 }
 
 #[test]

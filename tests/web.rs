@@ -694,6 +694,10 @@ fn the_sign_in_page_shows_nothing_but_a_code() {
         let (status, text) = bare(&viewer, "GET", &path, &viewer.address, "");
         assert_eq!(status, 401, "{offered}: {text}");
         assert!(
+            text.contains("This link no longer works"),
+            "{offered}: {text}"
+        );
+        assert!(
             !text.contains("<form") && !text.contains(&offered),
             "{text}"
         );
@@ -1969,7 +1973,7 @@ fn a_story_opens_on_a_page_of_its_own() {
                 String::from_utf8_lossy(&out.stderr)
             );
         };
-        let title = format!("Export {ATTACK}");
+        let title = format!("Export {ATTACK}. Done when: it's saved");
         let evidence = format!("local:app@{sha}");
         write("a1", "watchman", &["new-story", "APP", "--title", &title]);
         write("a1", "team-1", &["claim", "APP-1", "--team", "team-1"]);
@@ -2022,7 +2026,7 @@ fn a_story_opens_on_a_page_of_its_own() {
         await wait(() => page.querySelector(".story-history li"));
         const texts = (chosen) => [...page.querySelectorAll(chosen)].map((node) => node.textContent);
         const seen = {
-            title: texts("h2"), panels: texts("h3"), did: texts(".story-history b"),
+            title: texts("h2"), test: texts(".story-test"), panels: texts("h3"), did: texts(".story-history b"),
             words: page.textContent, note: document.getElementById("focus-note").hidden,
             alone: document.getElementById("overview").hidden && document.getElementById("project-page").hidden,
             markup: page.querySelectorAll("img, script").length,
@@ -2042,6 +2046,7 @@ fn a_story_opens_on_a_page_of_its_own() {
     assert!(ok, "{seen}\n{stderr}");
     let seen = &seen["probe"];
     assert_eq!(seen["title"], json!([format!("Export {ATTACK}")]), "{seen}");
+    assert_eq!(seen["test"], json!(["Done when: it's saved"]), "{seen}");
     assert_eq!(
         seen["panels"],
         json!([
@@ -2931,7 +2936,33 @@ fn the_page_fits_a_narrow_window() {
         tables: document.querySelectorAll("table").length,
         overflow: root.scrollWidth > root.clientWidth,
         sticking,
+        cut: [...document.querySelectorAll("table.stacks")]
+          .filter((node) => node.parentElement.scrollWidth > node.parentElement.clientWidth + 1).length,
+        faint: faint(),
       };
+      // Text whose contrast with what's behind it is under 4.5 to 1.
+      function faint() {
+        const rgba = (text) => {
+          const parts = text.match(/[\d.]+/g).map(Number);
+          return parts.length > 3 ? parts : [...parts, 1];
+        };
+        const light = (c) => [0.2126, 0.7152, 0.0722].reduce((sum, weight, i) => {
+          const v = c[i] / 255;
+          return sum + weight * (v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4);
+        }, 0);
+        const behind = (node) => {
+          const layers = [];
+          for (let at = node; at; at = at.parentElement) layers.unshift(rgba(getComputedStyle(at).backgroundColor));
+          return layers.reduce((under, over) => under.map((v, i) => over[i] * over[3] + v * (1 - over[3])), [0, 0, 0]);
+        };
+        return [...document.querySelectorAll(".eyebrow, .muted, .good, .story-id, nav a, #overview a, h3, th, td")]
+          .filter((node) => node.checkVisibility() && node.textContent.trim())
+          .map((node) => {
+            const [a, b] = [light(rgba(getComputedStyle(node).color)), light(behind(node))].sort((x, y) => y - x);
+            return [node.tagName + "." + node.className, node.textContent.slice(0, 20), (a + 0.05) / (b + 0.05)];
+          })
+          .filter(([, , ratio]) => ratio < 4.5);
+      }
     })()"##;
     for (window, width) in [("800,1000", 800), ("390,844", 390)] {
         let seen = in_browser_at(&viewer, &chrome, Some(probe), Some(window));
@@ -2940,6 +2971,10 @@ fn the_page_fits_a_narrow_window() {
         assert!(probe["tables"].as_u64().unwrap() > 0, "{probe}");
         assert_eq!(probe["sticking"], json!([]), "{width}: {probe}");
         assert_eq!(probe["overflow"], false, "{width}: {probe}");
+        assert_eq!(probe["faint"], json!([]), "{width}: {probe}");
+        if width == 390 {
+            assert_eq!(probe["cut"], 0, "{probe}");
+        }
     }
 }
 
@@ -3661,7 +3696,7 @@ fn the_holds_and_grants_in_force_show_beside_the_rally() {
     })()"##;
     let seen = in_browser(&viewer, &chrome, Some(probe));
     let text = seen["probe"]["text"].as_str().unwrap_or_default();
-    assert!(text.contains("Standing in force"), "{seen}");
+    assert!(text.contains("Rules in force"), "{seen}");
     assert!(
         text.contains("cutover in progress") && text.contains("step 7 passes"),
         "{seen}"

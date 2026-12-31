@@ -161,15 +161,13 @@ enum InboxAction {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Choose how Rally starts: the Lamplighter's place, the number of teams, and what agents may
-    /// do without asking.
+    /// Choose the agent, the number of teams and how Rally starts. It asks a few questions.
     Setup {
         /// Take the usual answers and ask nothing.
         #[arg(long)]
         yes: bool,
     },
-    /// Add, replace or remove your agent's API key. It asks for the key, and shows nothing as you
-    /// type.
+    /// Add, replace or remove your agent's API key. It asks for the key, and shows nothing as you type.
     Key {
         /// Nothing goes here: this is only to refuse a key without showing it again.
         #[arg(hide = true, trailing_var_arg = true, allow_hyphen_values = true)]
@@ -188,22 +186,28 @@ enum Command {
     /// gives its sessions (RAL-291).
     #[command(hide = true)]
     ReadKey { agent: String },
-    /// Show one agent's session in this terminal: watchman, lamplighter or team-1.
-    Attach { who: String },
-    /// Say what's running.
+    /// Show one agent's session in this terminal.
+    Attach {
+        /// Which one: watchman, lamplighter, team-1 and so on. Without it, says which are running.
+        who: Option<String>,
+    },
+    /// See what's running, and what to do about anything that isn't.
     Status {
-        /// As JSON, for a program.
+        /// Print it as JSON, for a program.
         #[arg(long)]
         json: bool,
     },
     /// Stop Rally. Everything recorded is kept, and `rally` starts it again.
     Stop {
-        /// Close only the teams' terminals.
+        /// Stop only the teams. The Watchman and the Lamplighter go on.
         #[arg(long)]
         teams: bool,
     },
-    /// Restart one of Rally's background parts, named as `rally status` names it.
-    Restart { part: String },
+    /// Restart one of Rally's background parts, if `rally status` shows it failing.
+    Restart {
+        /// Its name, as `rally status` gives it, such as viewer. Without it, lists them.
+        part: Option<String>,
+    },
     /// The background part that backs the ledger up each day (RAL-274). `rally` starts it.
     #[command(hide = true)]
     KeepBackups,
@@ -273,51 +277,49 @@ enum Command {
         #[arg(long)]
         home: Option<PathBuf>,
     },
-    /// Open the viewer in your browser, or with --window in a window of its own (RAL-208), signed
-    /// in, starting it first if it isn't running (RAL-82).
-    /// It's restarted when it runs another build or other settings. Settings given here are
-    /// remembered in view-settings.json beside the pairing, so next time `rally view` alone is enough.
-    /// The viewer keeps running after this ends; its output is in view.log there.
-    /// With the Rally that `rally` starts, it opens that Rally's own viewer, and starts none of its own (RAL-306).
+    /// Open the dashboard in your browser, signed in.
+    // With the Rally that `rally` starts, it opens that Rally's own viewer, and starts none of its own
+    // (RAL-306). With a pairing of its own, it starts one when none runs, and again when the build or
+    // the settings differ (RAL-82).
+    #[command(after_help = "\
+The advanced options are remembered, so next time `rally view` alone is enough. The dashboard keeps \
+running after this command ends.")]
     View {
-        /// Restart it even if it's current, including a viewer started by hand with `rally web`.
+        /// Restart the dashboard, even if nothing is wrong with it.
         #[arg(long, conflicts_with = "stop")]
         restart: bool,
-        /// Stop it, including a viewer started by hand, and open nothing.
+        /// Stop the dashboard, and open nothing.
         #[arg(long)]
         stop: bool,
-        /// Start or restart it, and print the address to open instead of opening a browser.
+        /// Print the address to open, instead of opening a browser.
         #[arg(long)]
         no_open: bool,
-        /// Where it listens. Remembered; defaults to 127.0.0.1:7300.
-        #[arg(long)]
+        /// Where the dashboard listens, on this computer only. Usually 127.0.0.1:7300.
+        #[arg(long, help_heading = ADVANCED)]
         bind: Option<String>,
-        /// As for `rally web`. Remembered.
-        #[arg(long)]
+        /// The projects list: a JSON file that says where each project's roadmap is.
+        #[arg(long, help_heading = ADVANCED)]
         projects: Option<PathBuf>,
-        /// As for `rally web`. Remembered.
-        #[arg(long)]
+        /// A backup folder made by `rally backup`, to show how old the backup is.
+        #[arg(long, help_heading = ADVANCED)]
         backup_dir: Option<PathBuf>,
-        /// As for `rally web`, PREFIX=FOLDER. Repeatable; given at all, it replaces the saved list.
-        #[arg(long = "summaries", value_name = "PREFIX=FOLDER")]
+        /// A folder of a project's day summaries. Repeatable; given at all, it replaces the saved list.
+        #[arg(long = "summaries", value_name = "PREFIX=FOLDER", help_heading = ADVANCED)]
         summaries: Vec<String>,
-        /// As for `rally web`. Remembered.
-        #[arg(long, value_name = "FOLDER")]
+        /// A folder of the Watchman's own day summaries.
+        #[arg(long, value_name = "FOLDER", help_heading = ADVANCED)]
         watchman_summaries: Option<PathBuf>,
-        /// As for `rally web`. Remembered.
-        #[arg(long)]
+        /// The file that holds the dashboard's key.
+        #[arg(long, help_heading = ADVANCED)]
         key_file: Option<PathBuf>,
-        /// The browser to open it in, such as `flatpak run com.google.Chrome`, instead of the
-        /// desktop's default (xdg-open).
+        /// The browser to use, such as `flatpak run com.google.Chrome`, instead of your usual one.
         #[arg(long, conflicts_with = "window")]
         browser: Option<String>,
-        /// Open it in a window of its own instead of a browser: a plain, movable, resizable window
-        /// that remembers its size and place (RAL-208). It signs in as a browser would.
+        /// Open it in a window of its own instead of a browser. The window remembers its size and place.
         #[arg(long, conflicts_with_all = ["stop", "no_open"])]
         window: bool,
-        /// With --window, the viewer route to open at: `inbox/<record>`, `team/<name>`,
-        /// `story/<ID>` or `project/<PREFIX>`. A window that's already open is brought forward
-        /// and goes there, rather than a second one opening.
+        /// With --window, the page to open: `inbox/<record>`, `team/<name>`, `story/<ID>` or
+        /// `project/<PREFIX>`. A window that's already open goes there.
         #[arg(long, requires = "window", value_name = "ROUTE")]
         at: Option<String>,
     },
@@ -1193,12 +1195,13 @@ enum Command {
         #[arg(long, default_value_t = 24.0)]
         max_age_hours: f64,
     },
-    /// Put Rally's ledger back as it was in a backup, keeping what it holds now. Without --from, list
-    /// the backups. With --db and --head-file naming a new, empty ledger instead: restore a backup
-    /// directory into that, then check it, refusing a ledger that already exists. See
-    /// docs/background-parts.md and docs/service.md.
+    /// List the ledger's backups, or put it back as it was in one. What it holds now is kept too.
+    // With --db and --head-file it fills a new, empty ledger instead: docs/service.md.
+    #[command(after_help = "\
+Advanced: with --db and --head-file before `restore`, naming a new, empty ledger, it restores a backup \
+folder into that one and checks it. It refuses a ledger that already exists.")]
     Restore {
-        /// A backup's name, such as 2026-12-30, or its folder
+        /// The backup to go back to: its name, such as 2026-12-30, or its folder. Without it, lists them.
         #[arg(long)]
         from: Option<PathBuf>,
     },
@@ -1548,6 +1551,9 @@ fn asks_for_all_help(words: &[std::ffi::OsString]) -> bool {
         && words.iter().all(|word| all(word) || help(word))
 }
 
+/// Where an everyday command's help puts the options most people never need.
+const ADVANCED: &str = "Advanced options";
+
 /// Rally's commands, as its help shows them.
 fn commands() -> clap::Command {
     let mut command = plain_help(Cli::command());
@@ -1601,7 +1607,7 @@ fn launcher(command: Option<&Command>, with_db: bool) -> Option<Result<(), Strin
             println!("{}", key.reveal());
             Ok(())
         }),
-        Some(Command::Attach { who }) => run(&|home| launch::attach(home, who)),
+        Some(Command::Attach { who }) => run(&|home| launch::attach_named(home, who.as_deref())),
         Some(Command::Status { json }) => run(&|home| {
             let mut status = launch::status(home)?;
             // The check before this one, for the Lamplighter itself.
@@ -1626,7 +1632,7 @@ fn launcher(command: Option<&Command>, with_db: bool) -> Option<Result<(), Strin
             println!("{}", launch::stop(home, *teams)?);
             Ok(())
         }),
-        Some(Command::Restart { part }) => run(&|home| parts::restart(home, part)),
+        Some(Command::Restart { part }) => run(&|home| parts::restart(home, part.as_deref())),
         Some(Command::Restore { from }) if !with_db => run(&|home| {
             let from = from.as_deref().map(|from| from.to_string_lossy());
             println!("{}", parts::restore(home, from.as_deref())?);
@@ -5077,6 +5083,37 @@ fn view_command(
     open_viewer(config, &settings, notes, &log, no_open, open)
 }
 
+/// What `rally view` did, for a person at a terminal (RAL-313).
+fn view_words(done: &Value) -> String {
+    let sentence = |text: &str| {
+        let mut letters = text.chars();
+        let first = letters.next().map(|c| c.to_uppercase().to_string());
+        format!("{}{}.", first.unwrap_or_default(), letters.as_str())
+    };
+    let list = |of: &str| {
+        let items = done[of].as_array().cloned().unwrap_or_default();
+        items
+            .iter()
+            .filter_map(Value::as_str)
+            .map(sentence)
+            .collect::<Vec<_>>()
+    };
+    if done["stopped"].is_array() {
+        return list("stopped").join("\n");
+    }
+    let mut lines = list("notes");
+    if let Some(url) = done["open"].as_str() {
+        lines.push(format!(
+            "Open this address in your browser. It works once, for one minute:\n  {url}"
+        ));
+    } else if done["window"].is_null() {
+        lines.push("The dashboard is open in your browser.".to_owned());
+    } else {
+        lines.push("The dashboard is open in its own window.".to_owned());
+    }
+    lines.join("\n")
+}
+
 /// Opens the viewer that runs with `settings`, signed in.
 fn open_viewer(
     config: &Path,
@@ -5548,7 +5585,7 @@ fn run(cli: Cli, command: Command) -> Result<String, Box<dyn std::error::Error>>
             } else {
                 Open::Browser(browser)
             };
-            return view_command(
+            let done = view_command(
                 &config,
                 launched.as_ref(),
                 &given,
@@ -5556,7 +5593,13 @@ fn run(cli: Cli, command: Command) -> Result<String, Box<dyn std::error::Error>>
                 stop,
                 no_open,
                 open,
-            );
+            )?;
+            // A program reads it as it always has.
+            return Ok(if std::io::IsTerminal::is_terminal(&std::io::stdout()) {
+                view_words(&serde_json::from_str(&done)?)
+            } else {
+                done
+            });
         }
         Command::ViewWindow => {
             let config = config_path(cli.config)?;
