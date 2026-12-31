@@ -171,6 +171,25 @@ pub fn check_way_in(home: &Home) -> Result<(), String> {
     Ok(())
 }
 
+/// Why `agent` can't start here, in the words of a change that wasn't made (RAL-354).
+pub fn cant_start(home: &Home, agent: &Agent) -> Result<(), String> {
+    agent
+        .find()
+        .map_err(|why| format!("{why}. Nothing was changed."))?;
+    if !WayIn::now(home, agent).shut() {
+        return Ok(());
+    }
+    let or_key = match agent.takes_key() {
+        true => ", or `rally key` to add a key",
+        false => "",
+    };
+    Err(format!(
+        "{} isn't signed in, so nothing was changed. Type `{}` to sign in{or_key}, then try again.",
+        agent.name(),
+        agent.program()
+    ))
+}
+
 fn no_way_in(agent: &Agent) -> String {
     if !agent.takes_key() {
         return format!(

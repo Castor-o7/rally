@@ -186,6 +186,14 @@ enum Command {
     /// gives its sessions (RAL-291).
     #[command(hide = true)]
     ReadKey { agent: String },
+    /// Have another agent take over a role, such as `rally agent watchman codex`. It is given your standing instructions
+    /// and what was in hand, and shows them to you first (RAL-354).
+    Agent {
+        /// watchman, lamplighter or teams.
+        role: String,
+        /// claude or codex.
+        agent: String,
+    },
     /// What a role is told and is doing: its standing instructions from the person, in their words, and its priorities
     /// now, with what came since they were written (RAL-353).
     Role {
@@ -1633,6 +1641,9 @@ fn launcher(command: Option<&Command>, with_db: bool) -> Option<Result<(), Strin
             println!("{}", key.reveal());
             Ok(())
         }),
+        Some(Command::Agent { role, agent }) => {
+            run(&|home| launch::change_agent(home, role, agent))
+        }
         Some(Command::SawPrompt) => run(&launch::saw_prompt),
         Some(Command::SawSession) => run(&launch::saw_session),
         Some(Command::Attach { who }) => run(&|home| launch::attach_named(home, who.as_deref())),
@@ -5454,6 +5465,7 @@ fn run(cli: Cli, command: Command) -> Result<String, Box<dyn std::error::Error>>
         | Command::Key { .. }
         | Command::WithKey { .. }
         | Command::ReadKey { .. }
+        | Command::Agent { .. }
         | Command::SawPrompt
         | Command::SawSession
         | Command::MarshalShim { .. }

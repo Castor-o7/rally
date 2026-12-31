@@ -17,7 +17,7 @@ use sha2::{Digest as _, Sha256};
 use crate::agent::{self, Agent, Can, Start};
 use crate::digest_loop::now_ms;
 use crate::home::{HOME_ENV, Home};
-use crate::settings::{MAX_TEAMS, Place, Settings};
+use crate::settings::{MAX_TEAMS, Place, Role, Settings};
 use crate::terminal::{self, Desktop};
 use crate::{parts, prompts, setup, view};
 
@@ -38,6 +38,21 @@ const NO_MESSAGES: &str = include_str!("../roles/no-messages.md");
 /// Added to the role of one that can be, and isn't woken by them.
 const NO_WAKE: &str = include_str!("../roles/no-wake.md");
 
+/// Added to the role of one that takes it over from another agent (RAL-354).
+const TAKING_OVER: &str = include_str!("../roles/taking-over.md");
+/// What it does with the person's instructions first. The Watchman waits for the answer: that is this one line, so it
+/// can become a choice.
+const SHOW_AND_WAIT: &str = "Begin with this message to the person, filled in from the lines above and `rally brief \
+    --watchman`, and wait for the answer before you do anything else:\n\n\
+    \"I've taken over as your Watchman from {{BEFORE}}. Your instructions, as I have them:\n\
+    - <date>: \"<their words>\" (one line for each; if there are none: I have no instructions from you on record.)\n\
+    <what was in hand, and what came since>. Is anything here wrong or missing? I'll wait for your answer before I go \
+    on.\"";
+const SHOW_AND_GO_ON: &str = "Begin by showing the person those instructions, each with its date, and what was in hand. \
+    Then carry on: don't wait for an answer.";
+
+/// A screen that changed within this has an agent at work.
+const BUSY_MS: i64 = 10_000;
 const FIRST_LINE: &str = "Start, as your role says.";
 const RESUMED_LINE: &str =
     "Rally was stopped and has been started again. Look at where things stand, then carry on.";
@@ -804,6 +819,192 @@ fn not_from_an_agent(what: &str) -> Result<(), String> {
 
 // ---- One agent ----
 
+/// Whose role `who` takes over, while it still has to be told.
+#[derive(Serialize, Deserialize)]
+struct TakingOver {
+    /// The agent that had it, by name.
+    before: String,
+}
+
+fn taking_over_file(ours: &Path, who: &str) -> PathBuf {
+    ours.join(format!("{who}.taking-over.json"))
+}
+
+/// What's added to the role of one that takes it over. It holds the statement itself, since a new agent may not think to
+/// ask for it.
+fn taking_over(home: &Home, who: &str, before: &str) -> String {
+    let statement = rally(home)
+        .and_then(|mut rally| {
+            let out = rally.args(["role", who]).stdin(Stdio::null()).output();
+            let out = out.map_err(|why| why.to_string())?;
+            match out.status.success() {
+                true => Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned()),
+                false => Err(String::from_utf8_lossy(&out.stderr).trim().to_owned()),
+            }
+        })
+        .unwrap_or_else(|why| {
+            format!("It couldn't be read ({why}). Run `rally role {who}` yourself before anything else, and say so if it fails.")
+        });
+    let show = if who == WATCHMAN {
+        SHOW_AND_WAIT
+    } else {
+        SHOW_AND_GO_ON
+    };
+    // The person's words go in last, so that nothing in them is taken for a slot.
+    TAKING_OVER
+        .replace("{{SHOW}}", show)
+        .replace("{{BEFORE}}", before)
+        .replace("{{WHO}}", who)
+        .replace("{{STATEMENT}}", &statement)
+}
+
+/// How a role is spoken of in a sentence of its own, and whether it's more than one session.
+fn role_said(role: Role) -> (&'static str, bool) {
+    match role {
+        Role::Watchman => ("The Watchman", false),
+        Role::Lamplighter => ("The Lamplighter", false),
+        Role::Teams => ("The teams", true),
+    }
+}
+
+/// `rally agent <role> <agent>` (RAL-354): another agent has the role from now on, and is told what's on record.
+pub fn change_agent(home: &Home, role: &str, id: &str) -> Result<(), String> {
+    not_from_an_agent("`rally agent`")?;
+    let role = Role::ALL
+        .into_iter()
+        .find(|known| known.word() == role)
+        .ok_or_else(|| {
+            let all: Vec<&str> = Role::ALL.iter().map(|role| role.word()).collect();
+            format!(
+                "there's no role called {role:?}. The roles: {}",
+                all.join(", ")
+            )
+        })?;
+    let known = || {
+        let all: Vec<String> = Agent::all()
+            .map(|agent| agent.key_name().to_owned())
+            .collect();
+        format!(
+            "there's no agent called {id:?}. The agents: {}",
+            all.join(", ")
+        )
+    };
+    let agent = Agent::known(id).ok_or_else(known)?;
+    let mut settings =
+        Settings::load(home)?.ok_or("Rally isn't set up yet. Type `rally` first.")?;
+    let who_first = match role {
+        Role::Watchman => WATCHMAN.to_owned(),
+        Role::Lamplighter => LAMPLIGHTER.to_owned(),
+        Role::Teams => team(1),
+    };
+    let before = settings.agent_of(&who_first)?;
+    let (said, many) = role_said(role);
+    let (uses, it, has, shows) = match many {
+        true => ("use", "They", "have", "show"),
+        false => ("uses", "It", "has", "shows"),
+    };
+    if before == agent {
+        println!(
+            "{said} already {uses} {}. Nothing was changed.",
+            agent.name()
+        );
+        return Ok(());
+    }
+    crate::setup::cant_start(home, &agent)?;
+    let tmux = Tmux::new(home)?;
+    let theirs = |sessions: Vec<Session>| -> Vec<Session> {
+        let theirs = |session: &Session| !session.dead && Role::of(&session.name) == role;
+        sessions.into_iter().filter(theirs).collect()
+    };
+    let now = now_ms();
+    let busy = theirs(tmux.sessions()?)
+        .iter()
+        .any(|session| now - session.active < BUSY_MS && stopped_at(home, session, now).is_none());
+    if busy && !go_on(said, many)? {
+        println!("Nothing was changed.");
+        return Ok(());
+    }
+
+    let _lock = Lock::take(home)?;
+    let running = running(home)?;
+    let sessions = theirs(tmux.sessions()?);
+    let old = settings.clone();
+    settings.choose(role, id);
+    settings.save(home)?;
+    // In every project, since the role's agent is one for all: the next start is a new conversation, and is told.
+    begin_afresh(home, role, before.name())?;
+    let Some(project) = running.filter(|_| !sessions.is_empty()) else {
+        println!("{said} {uses} {} from the next start.", agent.name());
+        return Ok(());
+    };
+    for session in &sessions {
+        let who = &session.name;
+        tmux.run(&["kill-session", "-t", &format!("={who}")])?;
+        if let Err(why) = ensure(home, &tmux, &project, who) {
+            old.save(home)?;
+            let back = match ensure(home, &tmux, &project, who) {
+                Ok(_) => format!("{who} runs {} again, in a new conversation", before.name()),
+                Err(why) => format!("{who} isn't running now: {why}"),
+            };
+            return Err(format!("{why}. {back}"));
+        }
+    }
+    println!(
+        "{said} now {uses} {}. {it} {has} your instructions and {shows} them to you first. `rally attach {}` opens {}.",
+        agent.name(),
+        sessions[0].name,
+        if many { "one" } else { "it" }
+    );
+    Ok(())
+}
+
+/// Forgets the conversations of `role`, and notes whose role its next ones take over.
+fn begin_afresh(home: &Home, role: Role, before: &str) -> Result<(), String> {
+    let before = before.to_owned();
+    let told = serde_json::to_string(&TakingOver { before }).map_err(|why| why.to_string())?;
+    let said = |why: std::io::Error| format!("can't look at the conversations: {why}");
+    for project in std::fs::read_dir(home.sessions()?).map_err(said)?.flatten() {
+        // What isn't a project's folder has none.
+        for file in std::fs::read_dir(project.path())
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let name = file.file_name().to_string_lossy().into_owned();
+            let Some(who) = name.strip_suffix(".json").filter(|who| is_ours(who)) else {
+                continue;
+            };
+            if Role::of(who) == role {
+                write(&taking_over_file(&project.path(), who), &told)?;
+                let _ = std::fs::remove_file(project.path().join(format!("{who}.id")));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Asked before an agent that works is stopped. No, unless they type a yes.
+fn go_on(said: &str, many: bool) -> Result<bool, String> {
+    if !at_a_terminal() {
+        return Err(format!(
+            "{said} may be working now. Type this in a terminal, which asks first"
+        ));
+    }
+    let (is, them, they, have) = match many {
+        true => ("are", "them", "they", "haven't"),
+        false => ("is", "it", "it", "hasn't"),
+    };
+    print!(
+        "{said} {is} working now, and this stops {them}. What {they} {have} written down is lost. Go on? y/N "
+    );
+    std::io::Write::flush(&mut std::io::stdout()).map_err(|why| why.to_string())?;
+    let mut typed = String::new();
+    std::io::stdin()
+        .read_line(&mut typed)
+        .map_err(|why| why.to_string())?;
+    Ok(["y", "yes"].contains(&typed.trim().to_lowercase().as_str()))
+}
+
 /// Starts `who` unless it's running. `true`: it wasn't.
 fn ensure(home: &Home, tmux: &Tmux, project: &Path, who: &str) -> Result<bool, String> {
     if let Some(session) = tmux.sessions()?.into_iter().find(|s| s.name == who) {
@@ -855,9 +1056,22 @@ fn ensure(home: &Home, tmux: &Tmux, project: &Path, who: &str) -> Result<bool, S
     } else if !can.wake {
         text += NO_WAKE;
     }
+    // Without what's only for this start, or the next would call the role changed.
+    let hash = hex::encode(Sha256::digest(text.as_bytes()));
+    // Until it's in a conversation, however often the start is tried.
+    let over_file = taking_over_file(&ours, who);
+    let over: Option<TakingOver> = std::fs::read(&over_file)
+        .ok()
+        .and_then(|text| serde_json::from_slice(&text).ok());
+    match over {
+        Some(_) if resume => {
+            let _ = std::fs::remove_file(&over_file);
+        }
+        Some(over) => text += &taking_over(home, who, &over.before),
+        None => {}
+    }
     write(&role, &text)?;
     // It has this role only if it said something since it was given it: a start can fail before that.
-    let hash = hex::encode(Sha256::digest(text.as_bytes()));
     let has_it = |given: &Given| given.role == hash && agent.spoke_since(&id, given.at_ms);
     let (given, new_role) = match started_as(home, who).given {
         // Another agent's start says nothing about the conversation that's kept.

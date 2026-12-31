@@ -36,15 +36,18 @@ impl Trial {
         for folder in ["bin", "marshal", "h/keys", "app", "home", "stand-in"] {
             std::fs::create_dir_all(trial.path(folder)).unwrap();
         }
-        let file = format!("tests/agents/{}.py", agent.key_name());
-        let stand_in = std::fs::read_to_string(&file)
-            .unwrap_or_else(|why| panic!("{} needs a stand-in, {file}: {why}", agent.name()));
-        for (path, text) in [
-            (&*format!("bin/{}", agent.program()), &*stand_in),
-            ("marshal/marshal-daemon", MARSHAL),
-            ("marshal/marshal-shim", MARSHAL),
-        ] {
-            let path = trial.path(path);
+        let mut programs = vec![
+            ("marshal/marshal-daemon".to_owned(), MARSHAL.to_owned()),
+            ("marshal/marshal-shim".to_owned(), MARSHAL.to_owned()),
+        ];
+        for agent in Agent::all() {
+            let file = format!("tests/agents/{}.py", agent.key_name());
+            let stand_in = std::fs::read_to_string(&file)
+                .unwrap_or_else(|why| panic!("{} needs a stand-in, {file}: {why}", agent.name()));
+            programs.push((format!("bin/{}", agent.program()), stand_in));
+        }
+        for (path, text) in programs {
+            let path = trial.path(&path);
             std::fs::write(&path, text).unwrap();
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
@@ -201,6 +204,228 @@ fn every_agent_does_what_its_file_says() {
             scope.spawn(move || conforms(&agent));
         }
     });
+}
+
+/// RAL-354: a role goes from each agent to each other and back, after a long run, and nothing in force is lost.
+#[test]
+fn a_role_goes_from_each_agent_to_each_other() {
+    std::thread::scope(|scope| {
+        for from in Agent::all() {
+            for to in Agent::all().filter(|to| *to != from) {
+                let from = from.clone();
+                scope.spawn(move || hands_over(&from, &to));
+            }
+        }
+    });
+}
+
+fn hands_over(from: &Agent, to: &Agent) {
+    let name = format!("{} to {}", from.name(), to.name());
+    let trial = Trial::new(from);
+    let records = |who: &str, args: &[&str]| {
+        let mut rally = trial.command(env!("CARGO_BIN_EXE_rally"));
+        let out = rally.env("RALLY_NAME", who).args(args).output().unwrap();
+        assert!(out.status.success(), "{name}: {args:?}: {}", said(&out));
+        serde_json::from_slice::<Value>(&out.stdout).unwrap_or_default()["recorded"].to_string()
+    };
+    // Types it, and a yes if the old one looks busy.
+    let change = |terminal: &str, role: &str, id: &str, wanted: &str| {
+        let line = format!(
+            "'{}' agent {role} {id}; sleep 300",
+            env!("CARGO_BIN_EXE_rally")
+        );
+        let new = [
+            "new-session",
+            "-d",
+            "-s",
+            terminal,
+            "-x",
+            "200",
+            "-y",
+            "50",
+            "sh",
+            "-c",
+            &line,
+        ];
+        assert!(trial.outer(&new).status.success());
+        let asked = std::cell::Cell::new(false);
+        trial.until(&format!("{name}: {wanted}"), || {
+            let screen = trial.screen(terminal);
+            if screen.contains("Go on? y/N") && !asked.replace(true) {
+                trial.outer(&["send-keys", "-t", terminal, "y", "Enter"]);
+            }
+            screen.contains(wanted).then_some(())
+        });
+    };
+    trial.type_rally("one");
+    trial.event("watchman", "began", 1);
+    trial.event("lamplighter", "began", 1);
+
+    // Hours of work: four teams, with instructions given, ended and replaced.
+    let told = |team: &str, words: &str| {
+        let what = [
+            "grant",
+            "--team",
+            team,
+            "--scope",
+            "instruction",
+            "--direct",
+            "--note",
+            words,
+        ];
+        records("watchman", &what)
+    };
+    let first = told("watchman", "merge everything once it's checked");
+    told("watchman", "ask me before a release, {{BEFORE}} or not");
+    told("teams", "never touch the old API");
+    records(
+        "watchman",
+        &["open-rally", "--name", "r", "--project", "APP"],
+    );
+    for n in 1..=4 {
+        let (story, team) = (format!("APP-{n}"), format!("team-{n}"));
+        records("watchman", &["ready", &story]);
+        records(&team, &["claim", &story, "--team", &team]);
+    }
+    records(
+        "watchman",
+        &["end-standing", &first, "--note", "they changed their mind"],
+    );
+    told("watchman", "merge nothing until Friday");
+    records(
+        "watchman",
+        &["team-state", "watchman", "working", "--note", "an old plan"],
+    );
+    records(
+        "watchman",
+        &[
+            "team-state",
+            "watchman",
+            "working",
+            "--note",
+            "checking APP-1; then the notes",
+        ],
+    );
+    records(
+        "team-3",
+        &[
+            "block",
+            "--team",
+            "team-3",
+            "--on-team",
+            "watchman",
+            "--story",
+            "APP-3",
+            "--note",
+            "which port?",
+        ],
+    );
+
+    // One that can't start changes nothing, and no agent changes another.
+    let settings = || std::fs::read_to_string(trial.path("h/settings.json")).unwrap();
+    let before = settings();
+    if to.sign_in_check().is_some() {
+        std::fs::write(trial.path("stand-in/signed-out"), "").unwrap();
+        let out = trial.rally(&["agent", "watchman", to.key_name()]);
+        let wanted = format!("{} isn't signed in, so nothing was changed.", to.name());
+        assert!(
+            !out.status.success() && said(&out).contains(&wanted),
+            "{name}: {}",
+            said(&out)
+        );
+        std::fs::remove_file(trial.path("stand-in/signed-out")).unwrap();
+    }
+    let mut agent = trial.command(env!("CARGO_BIN_EXE_rally"));
+    let out = agent
+        .env("RALLY_AGENT", "lamplighter")
+        .args(["agent", "watchman", to.key_name()])
+        .output()
+        .unwrap();
+    assert!(
+        !out.status.success() && said(&out).contains("for the person to type"),
+        "{name}: {}",
+        said(&out)
+    );
+    assert_eq!(settings(), before, "{name}");
+
+    // The old conversation is gone, so nothing can come from it.
+    for folder in ["home/.claude/projects", "home/.codex/sessions"] {
+        let _ = std::fs::remove_dir_all(trial.path(folder));
+    }
+    change(
+        "to",
+        "watchman",
+        to.key_name(),
+        &format!("The Watchman now uses {}.", to.name()),
+    );
+    let began = trial.event("watchman", "began", 2);
+    let given = began["role"].as_str().unwrap();
+    assert_eq!(began["resumed"], false, "{name}");
+    for part in [
+        "# You are the Watchman",
+        "## You are taking over",
+        &format!("{} had this role until now", from.name()),
+        "\"ask me before a release, {{BEFORE}} or not\"",
+        "\"merge nothing until Friday\"",
+        "checking APP-1; then the notes",
+        "team-3 waits for the watchman on APP-3",
+        "I'll wait for your answer",
+    ] {
+        assert!(given.contains(part), "{name}: no {part:?} in {given}");
+    }
+    for part in [
+        "merge everything once",
+        "an old plan",
+        "never touch the old API",
+        "{{WHO}}",
+    ] {
+        assert!(!given.contains(part), "{name}: {part:?} in {given}");
+    }
+
+    // Back again is a new conversation too, though the first agent still has its own.
+    change(
+        "back",
+        "watchman",
+        from.key_name(),
+        &format!("The Watchman now uses {}.", from.name()),
+    );
+    let began = trial.event("watchman", "began", 3);
+    let given = began["role"].as_str().unwrap();
+    assert_eq!(began["resumed"], false, "{name}");
+    assert!(
+        given.contains(&format!("{} had this role until now", to.name())),
+        "{name}: {given}"
+    );
+    assert_eq!(
+        settings().parse::<Value>().unwrap()["agents"]
+            .as_object()
+            .map_or(0, |a| a.len()),
+        0,
+        "{name}"
+    );
+
+    // The Lamplighter's changes while Rally is stopped: it's told at the next start, and the Watchman just goes on.
+    assert!(trial.rally(&["stop"]).status.success());
+    change(
+        "later",
+        "lamplighter",
+        to.key_name(),
+        &format!("The Lamplighter uses {} from the next start.", to.name()),
+    );
+    trial.type_rally("two");
+    let lamp = trial.event("lamplighter", "began", 2);
+    let given = lamp["role"].as_str().unwrap();
+    assert!(
+        given.contains("## You are taking over") && given.contains("don't wait for an answer"),
+        "{name}: {given}"
+    );
+    let watchman = trial.event("watchman", "began", 4);
+    assert_eq!(watchman["resumed"], from.can().resume, "{name}");
+    let line = watchman["line"].as_str().unwrap();
+    assert!(
+        !line.contains("Your role's text has changed"),
+        "{name}: {line}"
+    );
 }
 
 fn conforms(agent: &Agent) {
