@@ -1615,6 +1615,7 @@ fn launcher(command: Option<&Command>, with_db: bool) -> Option<Result<(), Strin
         Some(Command::Attach { who }) => run(&|home| launch::attach_named(home, who.as_deref())),
         Some(Command::Status { json }) => run(&|home| {
             let mut status = launch::status(home)?;
+            status["stopped_with_rally"] = json!(launch::stopped_with_rally(home));
             // The check before this one, for the Lamplighter itself.
             let last = last_check::read(home);
             let now_ms = SystemTime::now()

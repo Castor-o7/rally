@@ -13,10 +13,12 @@ use std::time::{Duration, Instant};
 const CLAUDE: &str = r#"#!/bin/sh
 [ "$1" = auth ] && { echo '{"loggedIn": true}'; exit; }
 [ -e "$CLAUDE_CONFIG_DIR/no" ] && { sleep 1; exit "$(cat "$CLAUDE_CONFIG_DIR/no")"; }
-echo "$RALLY_AGENT|$PWD|$*|${CLAUDE_CODE_SESSION_ID:-}${RALLY_DB:-}|${MY_AGENT_KEY:-}" >> "$STAND_IN_LOG"
+echo "$RALLY_AGENT|$PWD|$(printf %s "$*" | tr '\n|' '  ')|${CLAUDE_CODE_SESSION_ID:-}${RALLY_DB:-}|${MY_AGENT_KEY:-}" >> "$STAND_IN_LOG"
 last=
 for word in "$@"; do
   [ "$last" = --session-id ] && [ ! -e "$CLAUDE_CONFIG_DIR/untrusted" ] && : > "$CLAUDE_CONFIG_DIR/projects/p/$word.jsonl"
+  # What a conversation that goes on is told is written there too, once it has begun.
+  [ "$last" = --resume ] && [ ! -e "$CLAUDE_CONFIG_DIR/fails" ] && echo >> "$CLAUDE_CONFIG_DIR/projects/p/$word.jsonl"
   last=$word
 done
 exec sleep 300
@@ -445,6 +447,110 @@ fn rally_starts_reattaches_begins_and_stops() {
         );
     }
     assert!(!said(&status).contains("NOT OK"), "{}", said(&status));
+}
+
+/// RAL-335: the teams of an open rally come back, and an agent whose role changed is given the new one, once.
+#[test]
+fn after_a_stop_the_teams_come_back_and_a_changed_role_is_given_once() {
+    const NEW_ROLE: &str = "This one replaces the one you were given before";
+    let trial = Trial::new();
+    // Starts everything again, and gives what the Watchman, the Lamplighter and the teams were told.
+    let again = |terminal: &str, before: usize| -> Vec<Vec<String>> {
+        trial.close("one");
+        trial.type_rally(terminal, "app");
+        trial.starts(before + 2);
+        let status = said(&trial.rally(&["status"]));
+        assert!(
+            status.contains("team-1, team-2 stopped with Rally")
+                && status.contains("`rally begin --teams-only --teams 2`"),
+            "{status}"
+        );
+        let begun = trial.rally(&["begin", "--teams-only", "--teams", "2"]);
+        assert!(begun.status.success(), "{}", said(&begun));
+        let starts = trial.starts(before + 4).split_off(before);
+        assert!(
+            !said(&trial.rally(&["status"])).contains("stopped with Rally"),
+            "they're back"
+        );
+        let stopped = trial.rally(&["stop"]);
+        assert!(stopped.status.success(), "{}", said(&stopped));
+        trial.close(terminal);
+        starts
+    };
+    let told = |starts: &[Vec<String>], who: &str| -> String {
+        let start = starts.iter().find(|start| start[0] == who).unwrap();
+        assert!(start[2].contains("--resume"), "{start:?}");
+        start[2].clone()
+    };
+    let everyone = ["watchman", "lamplighter", "team-1", "team-2"];
+
+    trial.type_rally("one", "app");
+    trial.starts(2);
+    let begun = trial.rally(&["begin", "--name", "First", "--project", "APP"]);
+    assert!(begun.status.success(), "{}", said(&begun));
+    let first = trial.starts(4);
+    trial.rally(&["stop"]);
+
+    // As 0.1.0 left it: no word of which role anyone was given. And this start fails before anyone reads it.
+    let ours = std::fs::read_dir(trial.path("h/sessions"))
+        .unwrap()
+        .flatten()
+        .find(|entry| entry.path().is_dir())
+        .unwrap()
+        .path();
+    for who in everyone {
+        let file = ours.join(format!("{who}.json"));
+        let mut started: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert!(started.as_object_mut().unwrap().remove("given").is_some());
+        std::fs::write(&file, started.to_string()).unwrap();
+    }
+    std::fs::write(trial.path("cc/fails"), "").unwrap();
+    let failed = again("two", 4);
+    std::fs::remove_file(trial.path("cc/fails")).unwrap();
+    let read = again("three", 8);
+    for starts in [&failed, &read] {
+        for who in everyone {
+            assert!(told(starts, who).contains(NEW_ROLE), "{who}: {starts:?}");
+        }
+        assert!(told(starts, "watchman").contains("# You are the Watchman"));
+        assert!(told(starts, "watchman").contains("`rally begin --teams-only --teams 2`"));
+        assert!(!told(starts, "team-1").contains("--teams-only"));
+    }
+    for who in ["team-1", "team-2"] {
+        let folder = |starts: &[Vec<String>]| {
+            let start = starts.iter().find(|start| start[0] == who).unwrap();
+            start[1].clone()
+        };
+        assert_eq!(folder(&first), folder(&read), "its own copy");
+    }
+
+    // Read once, it isn't sent again. The teams still are named, while the rally is open.
+    let after = again("four", 12);
+    for who in everyone {
+        assert!(!told(&after, who).contains(NEW_ROLE), "{who}: {after:?}");
+    }
+    assert!(told(&after, "watchman").contains("team-1, team-2"));
+
+    // Closed, it has no teams to bring back.
+    trial.type_rally("five", "app");
+    trial.starts(18);
+    let mut close = trial.command(env!("CARGO_BIN_EXE_rally"), "app");
+    let pairing = trial.path("h/parts/pairing/agent-watchman.json");
+    let closed = close
+        .args(["close-rally", "--note", "done"])
+        .env_remove("RALLY_DB")
+        .env("RALLY_CONFIG", pairing)
+        .env("RALLY_NAME", "watchman")
+        .output()
+        .unwrap();
+    assert!(closed.status.success(), "{}", said(&closed));
+    trial.rally(&["stop"]);
+    trial.close("five");
+    trial.type_rally("six", "app");
+    let last = trial.starts(20).split_off(18);
+    assert!(!told(&last, "watchman").contains("team-1"), "{last:?}");
+    assert!(!said(&trial.rally(&["status"])).contains("stopped with Rally"));
 }
 
 /// Claude Code asks about a new folder in the Watchman's session, where the person is; until they
