@@ -904,6 +904,60 @@ fn each_role_runs_its_own_agent() {
     );
 }
 
+/// RAL-360: a role's program that's missing is said before anything starts, and never leaves a rally open.
+#[test]
+fn a_role_s_missing_program_is_said_before_anything_starts() {
+    let trial = Trial::new();
+    let settings = |program: &str| {
+        let text = format!(
+            r#"{{"teams": 1, "terminal": "none", "agents": {{"teams": {{"agent": "other", "command": ["{program}"]}}}}}}"#
+        );
+        std::fs::write(trial.path("h/settings.json"), text).unwrap();
+    };
+    let missing = "`not-here` isn't on the PATH";
+    settings("not-here");
+    // Its last words stay on the screen.
+    let typed = format!("{}; sleep 300", env!("CARGO_BIN_EXE_rally"));
+    let new = ["new-session", "-d", "-s", "no", "-x", "120", "-y", "40"];
+    trial.outer(&[&new[..], &["sh", "-c", &typed]].concat());
+    let until = Instant::now() + Duration::from_secs(30);
+    loop {
+        let shown = said(&trial.outer(&["capture-pane", "-p", "-t", "no"]));
+        if shown.contains(missing) {
+            break;
+        }
+        assert!(Instant::now() < until, "{shown}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(trial.sessions().is_empty() && !trial.path("h/parts/parts.json").exists());
+
+    // It went away after the start.
+    std::fs::copy(trial.path("bin/claude"), trial.path("bin/was-here")).unwrap();
+    settings("was-here");
+    trial.type_rally("one", "app");
+    trial.wait_for(&["lamplighter 0", "watchman 1"]);
+    settings("not-here");
+    let begun = trial.rally(&["begin", "--name", "x", "--project", "APP"]);
+    assert!(
+        !begun.status.success() && said(&begun).contains(missing),
+        "{}",
+        said(&begun)
+    );
+    settings("was-here");
+    let begun = trial.rally(&["begin", "--name", "y", "--project", "APP"]);
+    assert!(
+        begun.status.success(),
+        "no rally was left open: {}",
+        said(&begun)
+    );
+    // Its teams run, so nothing has to be started, and the Watchman can still be seen.
+    settings("not-here");
+    let again = trial.rally(&["begin", "--teams-only"]);
+    assert!(again.status.success(), "{}", said(&again));
+    trial.type_rally("two", "app");
+    trial.wait_for(&["lamplighter 0", "team-1 0", "watchman 2"]);
+}
+
 /// RAL-359: a role's own agent can be given its key, whether or not another role's agent takes one.
 #[test]
 fn a_role_s_own_agent_gets_its_key() {

@@ -11,7 +11,8 @@ The file's name, without `.toml`, is what `settings.json` calls the agent and wh
 | Field | Meaning |
 |---|---|
 | `name`, `program` | What the person calls it, and the command that starts it |
-| `tried`, `first_time` | `false` until someone has run Rally with the real program, which setup says; and what the person has to do the first time |
+| `not_ready`, `not_ready_why` | For an agent that Rally doesn't work with yet: the mark beside its name in setup's list, and what setup says when it's chosen. Both or neither |
+| `first_time` | What the person has to do the first time |
 | `install_from` | Where to get it, said when it isn't there |
 | `plan` | What it's paid with when it isn't by a key: the person's plan, or whatever it's set up with |
 | `session_variables` | Variables that tie a program to a session of this agent. Rally starts sessions without them. A `*` at the end is every name starting so |

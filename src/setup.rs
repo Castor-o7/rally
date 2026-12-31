@@ -549,12 +549,25 @@ impl Asking<'_> {
         let Some(key) = taken else {
             return Ok(None);
         };
-        let each = if matches!(agent, Agent::Own(_)) {
+        // The teams' agent, which isn't always the one these questions are about (RAL-360).
+        let theirs = settings.agent_of("team-1")?;
+        let apart = settings.agents.contains_key(&Role::Teams);
+        let (name, keyed, signed_in, new_key) = match apart {
+            true => {
+                let way_in = (here.way_in)(&theirs);
+                let keyed = way_in.in_shell || way_in.kept;
+                (theirs.name(), keyed, way_in.signed_in, false)
+            }
+            false => (name, keyed, signed_in, key.is_some()),
+        };
+        let each = if apart && matches!(theirs, Agent::Own(_)) {
+            format!("session of {name}, and uses whatever account or key it uses")
+        } else if !apart && matches!(agent, Agent::Own(_)) {
             "session of your agent, and uses whatever account or key it uses".to_owned()
-        } else if keyed || key.is_some() {
+        } else if keyed || new_key {
             format!("{name} session, and all of them are billed to your API key")
-        } else if signed_in == Some(true) || !agent.takes_key() {
-            format!("{name} session, and all of them use {}", agent.plan())
+        } else if signed_in == Some(true) || !theirs.takes_key() {
+            format!("{name} session, and all of them use {}", theirs.plan())
         } else {
             format!("{name} session, and all of them use the same account")
         };
@@ -718,11 +731,10 @@ impl Asking<'_> {
         let last = known.len() + 1;
         let mut menu = String::from("Which agent do you use?\n");
         for (at, agent) in known.iter().enumerate() {
-            let mark = if agent.tried() {
-                ""
-            } else {
-                " (not tried yet)"
-            };
+            let mark = agent
+                .not_ready()
+                .map(|(mark, _)| format!(" ({mark})"))
+                .unwrap_or_default();
             menu += &format!("\x20 {}  {}{mark}\n", at + 1, agent.name());
         }
         self.say_question(&format!(
@@ -767,15 +779,8 @@ impl Asking<'_> {
                     agent.install_from().unwrap_or_default()
                 ));
             }
-            if !agent.tried() {
-                say(
-                    self.out,
-                    &format!(
-                        "Nobody has run Rally with {} yet. It's written from its documentation, so something may not\n\
-                         work, and your word on what does is welcome.\n",
-                        agent.name()
-                    ),
-                )?;
+            if let Some((_, why)) = agent.not_ready() {
+                say(self.out, &format!("{}\n", why.trim()))?;
             }
             if !agent.gaps().is_empty() {
                 say(self.out, &cant(&agent))?;
@@ -1320,7 +1325,7 @@ mod tests {
         assert_eq!(got.settings.agent, OWN_COMMAND);
         assert_eq!(got.settings.agent_command, ["My-Agent", "-m", "a b"]);
         for says in [
-            "Codex (not tried yet)",
+            "Codex (doesn't work yet)",
             "Please type the command",
             "`missing` doesn't run here. Check the spelling",
             "a quote in it is never closed",
@@ -1349,14 +1354,14 @@ mod tests {
 
     /// RAL-348: it can be chosen, and what isn't known or doesn't work is said before it is used.
     #[test]
-    fn codex_is_offered_as_not_tried() {
+    fn codex_is_offered_as_not_working_yet() {
         // It has no key to ask for, and its limits in place of rules for commands.
         let (got, out) = asked_with(None, SIGNED_IN, "2\n\n\n\n");
         assert!(got.finished && got.key.is_none(), "{out}");
         assert_eq!(got.settings.agent, "codex");
         assert!(!got.settings.allow_rally_commands);
         for says in [
-            "Nobody has run Rally with Codex yet.",
+            "Codex starts, but it can't finish a story yet: its sandbox blocks `rally` commands",
             "Rally can't:\n  - wake it.",
             "type /hooks to do it later",
             "2 of 5. Rally can't give Codex an API key.",
@@ -1521,6 +1526,18 @@ mod tests {
         let (got, out) = asked(Some(current.clone()), "\n\n\n\n\n");
         assert_eq!(got.agents, current.agents);
         assert!(out.contains("every role but teams,"), "{out}");
+        assert!(
+            out.contains("Each team is its own session of x, and uses whatever"),
+            "{out}"
+        );
+        assert!(!out.contains("your Claude plan.\nEach can"), "{out}");
+        // The other way round, the teams alone are on the Claude plan.
+        let text = r#"{"agent": "codex", "agents": {"teams": {"agent": "claude"}}}"#;
+        let (_, out) = asked(Some(serde_json::from_str(text).unwrap()), "\n\n\n\n\n");
+        assert!(
+            out.contains("Claude Code session, and all of them use your Claude plan"),
+            "{out}"
+        );
         assert!(!asked(None, "\n\n\n\n\n").1.contains("every role but"));
     }
 

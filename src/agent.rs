@@ -349,9 +349,10 @@ impl Agent {
         conversations.is_some_and(|conversations| conversations.names_its_own)
     }
 
-    /// Whether someone has run Rally with the real program.
-    pub fn tried(&self) -> bool {
-        self.file().is_none_or(|file| file.tried)
+    /// How setup marks one that Rally doesn't work with yet, and what it says when it's chosen.
+    pub fn not_ready(&self) -> Option<(&str, &str)> {
+        let file = self.file()?;
+        Some((file.not_ready.as_deref()?, file.not_ready_why.as_deref()?))
     }
 
     /// What the person has to do the first time.

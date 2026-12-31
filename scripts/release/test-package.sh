@@ -41,6 +41,9 @@ archive=$(ls /p/rally-*.tar.gz)
 tmux_outer() { "$HOME/.local/share/rally/app/lib/rally/tmux/bin/tmux" -f /dev/null -S "/tmp/outer-$USER.sock" "$@"; }
 # refused <words> <archive>: the installer stops, and says that
 refused() { local said; ! said=$(sh /p/install.sh "$2" 2>&1) && [[ $said == *"$1"* ]] || { echo "$said"; return 1; }; }
+# prints <grep's options> -- <command>: whether what it prints matches. It's read whole first: a grep that stops at its
+# first match can break the pipe, and with pipefail that hides the match.
+prints() { local how=(); while [ "$1" != -- ]; do how+=("$1"); shift; done; shift; local all; all=$("$@") || fail "$* ended badly: $all"; grep -q "${how[@]}" <<<"$all"; }
 # A new terminal: what the person's own shell finds.
 new_shell() { env -i HOME="$HOME" USER="$USER" SHELL=/bin/bash TERM=xterm-256color PATH=/usr/local/bin:/usr/bin:/bin bash -ic "$1" 2>/dev/null; }
 
@@ -167,7 +170,7 @@ kept_to_itself() {
   found=$(grep -rlaF -f <(printf '%s\n' "$1") "$HOME" /tmp 2>/dev/null || true)
   [ "$found" = "$2" ] || fail "the key should be in $2 alone, and is in: $found"
   ! tmux_outer capture-pane -p -S - | grep -qF -f <(printf '%s\n' "$1") || fail "the key shows on the screen"
-  ! rally records | grep -qF -f <(printf '%s\n' "$1") || fail "the key is in the ledger"
+  ! prints -F -e "$1" -- rally records || fail "the key is in the ledger"
   for pid in $(pgrep -u "$USER"); do
     ! tr '\0' '\n' 2>/dev/null <"/proc/$pid/cmdline" | grep -qF -f <(printf '%s\n' "$1") || fail "the key is on the command line of $pid"
     # Another agent's own session has it, as setup says.
@@ -186,10 +189,10 @@ answer 'How many teams' ''
 answer 'without asking' ''
 wait_for "the Lamplighter's start" grep -q '^lamplighter 1 ' "$HOME/started"
 rally status
-rally status | grep -q 'NOT OK' && fail "a part isn't well"
+prints 'NOT OK' -- rally status && fail "a part isn't well"
 # By name, so that one missing from both the list and the processes shows.
 for part in database messages service viewer digest checks backups; do
-  rally status | grep -qE "^  $part +ok: " || fail "$part isn't among the parts that are well"
+  prints -E "^  $part +ok: " -- rally status || fail "$part isn't among the parts that are well"
 done
 rally begin --name First --project APP --teams 2 >/dev/null
 wait_for "two teams" sh -c "[ \$(grep -c '^team-[12] 1 ' '$HOME/started') = 2 ]"
@@ -210,13 +213,13 @@ wait_for "the key's removal" shows 'The key is removed'
 in_a_terminal rally
 wait_for "the second start" sh -c "[ \$(grep -c -- --resume '$HOME/started') = 2 ]"
 [ "$(grep -c -- 'key=none .*--resume' "$HOME/started")" = 2 ] || fail "a removed key is still given"
-rally rallies | grep -q '"First"' || fail "the ledger forgot the rally"
+prints '"First"' -- rally rallies || fail "the ledger forgot the rally"
 refused "Rally is running" "$archive" || fail "it replaced a running Rally"
 
 # Looking in another folder than the one that's running, it removes nothing.
 mkdir "$HOME/another"
 ! said=$(RALLY_HOME=$HOME/another sh "$HOME/.local/share/rally/uninstall.sh" 2>&1) && [[ $said == *"RALLY_HOME='$HOME/.rally' sh "* ]] || fail "it would leave a Rally running: $said"
-rally status | grep -q 'NOT OK' && fail "a refused removal stopped something"
+prints 'NOT OK' -- rally status && fail "a refused removal stopped something"
 rmdir "$HOME/another"
 # Removed while it runs: it stops first, and keeps the data.
 sh "$HOME/.local/share/rally/uninstall.sh"

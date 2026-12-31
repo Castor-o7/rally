@@ -33,9 +33,10 @@ pub struct AgentFile {
     pub id: String,
     pub name: String,
     pub program: String,
-    /// Whether someone has run Rally with the real program. Setup says so when nobody has.
-    #[serde(default = "yes")]
-    pub tried: bool,
+    /// For one that Rally doesn't work with yet: how setup marks it in its list, and what it says
+    /// when it's chosen. Both or neither.
+    pub not_ready: Option<String>,
+    pub not_ready_why: Option<String>,
     /// What the person has to do the first time, said at setup.
     pub first_time: Option<String>,
     pub install_from: Option<String>,
@@ -63,10 +64,6 @@ pub struct AgentFile {
     pub file: Vec<Written>,
     #[serde(default)]
     pub setting: Vec<Setting>,
-}
-
-fn yes() -> bool {
-    true
 }
 
 /// What it can do, with a name nobody knows refused. A session's own record keeps one, so that an older Rally can read
@@ -301,6 +298,9 @@ impl AgentFile {
                     .strip_prefix("setting:")
                     .is_some_and(|slot| self.setting.iter().any(|one| one.slot == slot))
         };
+        if self.not_ready.is_some() != self.not_ready_why.is_some() {
+            return Err("not_ready and not_ready_why go together".to_owned());
+        }
         for word in self.arguments.iter().flatten() {
             only(word, &argument)?;
         }
@@ -618,6 +618,9 @@ mod tests {
             let got = AgentFile::parse("x", &format!("{LEAST}{more}\n")).unwrap_err();
             assert!(got.contains(why), "{more}: {got}");
         }
+        let half = format!("not_ready = \"not yet\"\n{LEAST}");
+        let got = AgentFile::parse("x", &half).unwrap_err();
+        assert!(got.contains("go together"), "{got}");
         let bad = LEAST.replace("{line}", "{file:mcp}");
         assert!(
             AgentFile::parse("x", &bad)

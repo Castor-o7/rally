@@ -1,5 +1,5 @@
-# What Rally knows about Codex, from its documentation as of 2026-12-31 and from Marshal's own Codex code. Nobody has run
-# Rally with it. A first real run has to show, at least:
+# What Rally knows about Codex, from its documentation as of 2026-12-31, from Marshal's own Codex code, and from runs of
+# Codex 0.180.0 without a model that answers. A run with one has to show, at least:
 #   - that hooks and an MCP server given with `-c` are taken beside the person's own, and that trusting the hooks once
 #     lasts;
 #   - that a hook has the session's variables, RALLY_HOME, RALLY_AGENT and MARSHAL_BASE_URL;
@@ -9,7 +9,10 @@
 
 name = "Codex"
 program = "codex"
-tried = false
+not_ready = "doesn't work yet"
+not_ready_why = """
+Codex starts, but it can't finish a story yet: its sandbox blocks `rally` commands
+and commits unless your own Codex settings allow both."""
 install_from = "https://developers.openai.com/codex/cli"
 plan = "the account or provider Codex is set up with"
 first_time = """
