@@ -368,11 +368,44 @@ fn conforms(agent: &Agent) {
     if can_refuse {
         std::fs::remove_file(&read_only).unwrap();
     }
+    // RAL-368: nobody has said it may have the network and git's folders. From here on, someone has.
+    let limited = agent.has_limits();
+    if limited {
+        for began in [&began, &team] {
+            assert_eq!(began["network"], false, "{name}: {began}");
+            assert!(!began["folders"].to_string().contains(".git"), "{began}");
+        }
+        let file = trial.path("h/settings.json");
+        let settings = std::fs::read_to_string(&file).unwrap();
+        let mut settings: Value = serde_json::from_str(&settings).unwrap();
+        settings["allow_network_and_git"] = json!(true);
+        std::fs::write(&file, settings.to_string()).unwrap();
+    }
     trial.type_rally("two");
     let again = trial.event("watchman", "began", 2);
     if can_refuse {
-        let given = [&began, &again].map(|start| start["other_folder"].as_bool());
-        assert_eq!(given, [Some(false), Some(true)], "{name}: once it's taken");
+        let other = |start: &Value| start["folders"].to_string().contains("/worktrees/app");
+        assert!(!other(&began) && other(&again), "{name}: once it's taken");
+    }
+    if limited {
+        trial.event("lamplighter", "began", 2);
+        let begun = trial.rally(&["begin", "--teams-only"]);
+        assert!(begun.status.success(), "{name}: {}", said(&begun));
+        for (who, own) in [("watchman", true), ("team-1", true), ("lamplighter", false)] {
+            let start = trial.event(who, "began", 2);
+            assert_eq!(start["network"], true, "{name}: {start}");
+            let git = trial.path("app/.git");
+            let folders = start["folders"].as_array().unwrap().iter();
+            let folders = folders.map(|one| PathBuf::from(one.as_str().unwrap()));
+            let folders: Vec<_> = folders.filter(|one| one.starts_with(&git)).collect();
+            let own_folder = format!("worktrees/{who}");
+            let wanted = ["objects", "refs", "logs", &own_folder].map(|one| git.join(one));
+            let wanted = if own { wanted.to_vec() } else { Vec::new() };
+            assert_eq!(
+                folders, wanted,
+                "{name}: {who}, and no settings, hooks or other copies"
+            );
+        }
     }
     assert_eq!(again["resumed"], can.resume, "{name}");
     assert_eq!(again["id"] == began["id"], can.resume, "{name}");

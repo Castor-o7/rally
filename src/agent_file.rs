@@ -50,6 +50,7 @@ pub struct AgentFile {
     pub trust: Option<Trust>,
     pub sign_in: Option<SignIn>,
     pub other_folder: Option<OtherFolder>,
+    pub limits: Option<Limits>,
     pub key: Option<Key>,
     pub conversations: Option<Conversations>,
     pub waiting: Option<Waiting>,
@@ -127,6 +128,17 @@ pub struct OtherFolder {
     pub check: Vec<String>,
     /// It would, if what it prints has one of these in it.
     pub taken: Vec<String>,
+}
+
+/// It keeps its sessions off the network and out of git's folders, both of which a session of Rally's needs. Setup asks
+/// whether Rally may give them, by `{network}` and `{git_folder}` in [`AgentFile::arguments`].
+#[derive(Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Limits {
+    /// Its settings file, where the person can allow both themselves.
+    pub file: String,
+    /// What they'd put there. `{folders}` is the folders, one to a line, each quoted and with a comma after it.
+    pub lines: String,
 }
 
 #[derive(Debug, PartialEq, Eq, Deserialize)]
@@ -240,6 +252,8 @@ const IN_ARGUMENTS: &[&str] = &[
     "resumed_line",
     "line",
     "other_folder",
+    "network",
+    "git_folder",
     "new_id",
     "resumed_id",
 ];
@@ -288,6 +302,16 @@ impl AgentFile {
         };
         for word in self.arguments.iter().flatten() {
             only(word, &argument)?;
+        }
+        let mut given = self.arguments.iter().flatten().flat_map(|word| slots(word));
+        if given.any(|name| ["network", "git_folder"].contains(&name)) != self.limits.is_some() {
+            return Err(
+                "{network} and {git_folder} go with [limits], which has the person asked"
+                    .to_owned(),
+            );
+        }
+        if let Some(limits) = &self.limits {
+            only(&limits.lines, &|name| name == "folders")?;
         }
         for word in self.other_folder.iter().flat_map(|one| &one.check) {
             only(word, &|name| name == "other_folder")?;
@@ -412,6 +436,11 @@ fn next_slot(text: &str) -> Option<(&str, &str, &str)> {
         from = open + 1;
     }
     None
+}
+
+/// Whether `text` has a slot called `name`.
+pub fn names(text: &str, name: &str) -> bool {
+    slots(text).any(|slot| slot == name)
 }
 
 fn slots(text: &str) -> impl Iterator<Item = &str> {

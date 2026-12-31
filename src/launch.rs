@@ -796,8 +796,21 @@ fn ensure(home: &Home, tmux: &Tmux, project: &Path, who: &str) -> Result<bool, S
     // Agents take a worktree of a trusted project without a word, and ask about any other folder. So it's named only once it is one: with no commit yet, from the next start on.
     let has_checkout = who == WATCHMAN
         && git(project, &["rev-parse", "--verify", "--quiet", "HEAD"]).is_ok()
-        && worktree(home, project, WATCHMAN)? == check
-        && setup::takes_folder(&agent, project, &check);
+        && worktree(home, project, WATCHMAN)? == check;
+    let mut other_folder = has_checkout.then_some(check.as_path());
+    let allowed = agent.has_limits() && settings.allow_network_and_git == Some(true);
+    // The Lamplighter changes nothing in the project, so it has none.
+    let copy = team_number(who).map(|_| folder.as_path()).or(other_folder);
+    let mut git_folders = match copy {
+        Some(copy) if allowed => git_folders(copy)?,
+        _ => Vec::new(),
+    };
+    if (other_folder.is_some() || !git_folders.is_empty())
+        && !setup::takes_folder(&agent, &folder, &check)
+    {
+        other_folder = None;
+        git_folders.clear();
+    }
     let wiring = parts::wiring(home, who)?;
 
     let id_file = ours.join(format!("{who}.id"));
@@ -888,7 +901,9 @@ fn ensure(home: &Home, tmux: &Tmux, project: &Path, who: &str) -> Result<bool, S
         who,
         files: &wiring.files,
         role: &role,
-        other_folder: has_checkout.then_some(check.as_path()),
+        other_folder,
+        network: allowed,
+        git_folders: &git_folders,
         conversation: &id,
         resume,
         line: &line,
@@ -1198,6 +1213,24 @@ fn worktree(home: &Home, project: &Path, who: &str) -> Result<PathBuf, String> {
     )
     .map(|_| path)
     .map_err(|why| format!("couldn't make {who}'s copy of the project: {why}"))
+}
+
+/// What a commit in `copy`, a worktree, writes to: not git's settings and hooks, nor another worktree's folder.
+fn git_folders(copy: &Path) -> Result<Vec<PathBuf>, String> {
+    let ask = |what| git(copy, &["rev-parse", what]).map(|said| copy.join(said));
+    let (shared, own) = (ask("--git-common-dir")?, ask("--git-dir")?);
+    let mut folders = shared_git_folders(&shared);
+    // The same for a copy that isn't a worktree, and then its settings and hooks are in it.
+    if own != shared {
+        folders.push(own);
+    }
+    Ok(folders)
+}
+
+pub fn shared_git_folders(git: &Path) -> Vec<PathBuf> {
+    ["objects", "refs", "logs"]
+        .map(|name| git.join(name))
+        .into()
 }
 
 fn git(dir: &Path, args: &[&str]) -> Result<String, String> {

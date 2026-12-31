@@ -49,6 +49,10 @@ Say these plainly wherever a reader might assume otherwise:
   that machine, so "someone other than the author" catches mistakes rather than a determined forgery,
   and a record's author is a machine's credential, not a proven person or team. Show authors that way,
   for example "a1 credential, declaring gleaming-tench". Revisit this with MUS-39.
+- **A Codex session given the network and git's folders has a way round Codex's sandbox (RAL-368).** Setup asks first. It can
+  reach any address, not only Rally's, and move any branch. It can also write to its own worktree's git folder, which names where git's
+  settings are, so it could make a program run the next time anyone uses git in that worktree. The project's own git settings
+  and hooks, and other teams' worktrees, stay closed to it.
 - **"Merged" can record the commit, not who merged it,** because every session shares one GitHub account.
 - **Someone with full access to the host, or the ledger's Postgres role, can rewrite the entire ledger** and
   its tamper check, because they can lift the table's append-only protections. Only a head saved elsewhere

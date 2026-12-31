@@ -135,6 +135,10 @@ pub struct Settings {
     pub terminal: String,
     /// The person's own yes to agents running the commands in [`allowed_commands`] without asking.
     pub allow_rally_commands: bool,
+    /// The person's own answer on whether sessions of an agent with [`Agent::has_limits`] get the network and git's folders.
+    /// `None`: never asked, and they get neither (RAL-368).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allow_network_and_git: Option<bool>,
     /// What a newer Rally wrote and this one doesn't know, kept as it was.
     #[serde(flatten)]
     pub other: serde_json::Map<String, serde_json::Value>,
@@ -153,6 +157,7 @@ impl Default for Settings {
             teams_in: None,
             terminal: "auto".to_owned(),
             allow_rally_commands: false,
+            allow_network_and_git: None,
             other: serde_json::Map::new(),
         }
     }
