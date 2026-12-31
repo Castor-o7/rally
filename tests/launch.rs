@@ -24,6 +24,11 @@ done
 exec sleep 300
 "#;
 
+/// A browser that only writes down what it was given.
+const BROWSER: &str = r#"#!/bin/sh
+echo "$*" >> "$STAND_IN_LOG.opened"
+"#;
+
 /// Listens where Marshal would. tests/parts.rs tries the real one.
 const MARSHAL: &str = include_str!("stand_in_marshal.py");
 
@@ -42,6 +47,8 @@ impl Trial {
             ("claude", CLAUDE),
             ("marshal-daemon", MARSHAL),
             ("marshal-shim", MARSHAL),
+            ("xdg-open", BROWSER),
+            ("xterm", "#!/bin/sh\nexec sleep 300\n"),
         ] {
             let program = trial.path("bin").join(name);
             std::fs::write(&program, text).unwrap();
@@ -1202,6 +1209,82 @@ fn begin_says_what_is_missing() {
         "{}",
         said(&out)
     );
+}
+
+/// The code to sign in with is shown in the terminal, and never on the browser's command line.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_start_shows_the_dashboards_code_until_a_browser_is_signed_in() {
+    use std::io::{Read as _, Write as _};
+    let trial = Trial::new();
+    let settings = r#"{"teams": 2, "terminal": "xterm"}"#;
+    std::fs::write(trial.path("h/settings.json"), settings).unwrap();
+    let start = |terminal: &str| {
+        let folder = trial.path("app").display().to_string();
+        let begun = trial.outer(&[
+            "new-session",
+            "-d",
+            "-s",
+            terminal,
+            "-x",
+            "120",
+            "-y",
+            "40",
+            "-c",
+            &folder,
+            "env",
+            "DISPLAY=:9",
+            env!("CARGO_BIN_EXE_rally"),
+        ]);
+        assert!(begun.status.success(), "{}", said(&begun));
+    };
+    let screen = |name: &str| said(&trial.outer(&["capture-pane", "-p", "-J", "-t", name]));
+    let opened = || std::fs::read_to_string(trial.path("log.opened")).unwrap_or_default();
+
+    start("one");
+    let until = Instant::now() + Duration::from_secs(60);
+    while !screen("one").contains("Press Enter") {
+        assert!(Instant::now() < until, "{}", screen("one"));
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let shown = screen("one");
+    let code = shown
+        .lines()
+        .map(str::trim)
+        .find(|line| line.len() == 64 && line.chars().all(|c| c.is_ascii_hexdigit()))
+        .unwrap_or_else(|| panic!("no code: {shown}"))
+        .to_owned();
+    // The Lamplighter is there already, or the dashboard would say that it isn't running.
+    trial.wait_for(&["lamplighter 0", "watchman 0"]);
+    let given = opened();
+    let address = given.trim().strip_prefix("http://").unwrap();
+    let address = address
+        .strip_suffix('/')
+        .expect("the bare address")
+        .to_owned();
+    assert!(!given.contains("code"), "{given}");
+
+    let body = format!("code={code}");
+    let mut viewer = std::net::TcpStream::connect(&address).unwrap();
+    write!(
+        viewer,
+        "POST / HTTP/1.1\r\nHost: {address}\r\nOrigin: http://{address}\r\nContent-Length: {}\r\n\
+         Connection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    let mut reply = String::new();
+    viewer.read_to_string(&mut reply).unwrap();
+    assert!(reply.starts_with("HTTP/1.1 303"), "{reply}");
+    trial.outer(&["send-keys", "-t", "one", "Enter"]);
+    trial.wait_for(&["lamplighter 0", "watchman 1"]);
+
+    // The next start opens the dashboard and asks for nothing.
+    assert!(trial.rally(&["stop"]).status.success());
+    trial.wait_for(&[]);
+    start("two");
+    trial.wait_for(&["lamplighter 0", "watchman 1"]);
+    assert_eq!(opened().lines().count(), 2, "{}", opened());
 }
 
 /// RAL-306: `rally view` opens Rally's own viewer or none, and `rally stop` leaves none.

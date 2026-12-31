@@ -581,7 +581,16 @@ fn a_viewer_that_isnt_signed_in_is_refused() {
         assert_eq!(status, 401, "{path}");
         assert!(!text.contains("untrusted_text"), "{path}");
         let lower = text.to_lowercase();
-        assert!(lower.contains("referrer-policy: no-referrer"), "{path}");
+        // The page with the box posts it, so it names its origin (RAL-83).
+        let policy = if path == "/" {
+            "same-origin"
+        } else {
+            "no-referrer"
+        };
+        assert!(
+            lower.contains(&format!("referrer-policy: {policy}")),
+            "{path}"
+        );
         assert!(lower.contains("cache-control: no-store"), "{path}");
         // Neither a made-up session nor the long-lived key itself is a session.
         for cookie in ["0".repeat(64), viewer.key.clone()] {
@@ -611,7 +620,10 @@ fn a_one_time_code_becomes_a_strict_session_cookie_once() {
         .unwrap()
         .to_owned();
     assert!(
-        cookie.contains("httponly") && cookie.contains("samesite=strict"),
+        cookie.contains("httponly")
+            && cookie.contains("samesite=strict")
+            // 14 days, so that closing the browser doesn't end it.
+            && cookie.contains("max-age=1209600"),
         "{cookie}"
     );
     // The cookie is a session, not the long-lived key, and no response carries the key.
@@ -624,6 +636,55 @@ fn a_one_time_code_becomes_a_strict_session_cookie_once() {
     assert!(!page.contains(&viewer.key));
     // A code works once.
     assert_eq!(press_sign_in(&viewer, &path, "").0, 401);
+}
+
+/// A code to paste is never in an address, which other accounts can read on the browser's command line, so it may last
+/// longer than one that is.
+#[test]
+fn a_code_is_pasted_into_the_page() {
+    let viewer = start_with_codes("[]", None, 1);
+    let host = viewer.address.clone();
+    let ask = |more: &str| {
+        let extra = format!(
+            "Authorization: Bearer {}\r\nContent-Length: 0\r\n{more}",
+            viewer.key
+        );
+        let (status, text) = bare(&viewer, "POST", "/api/code", &host, &extra);
+        assert_eq!(status, 200, "{text}");
+        let body = text.split_once("\r\n\r\n").unwrap().1;
+        serde_json::from_str::<Value>(&body[body.find('{').unwrap()..=body.rfind('}').unwrap()])
+            .unwrap()
+    };
+    let in_address = ask("");
+    assert_eq!(in_address["to_paste"], false);
+    assert_eq!(in_address["expires_in_seconds"], 1);
+    let code = ask("X-Rally-To-Paste: 1\r\n");
+    assert_eq!(code["to_paste"], true);
+    assert_eq!(code["expires_in_seconds"], 10);
+    // The test signed in when it started.
+    assert_eq!(code["signed_in"], true);
+
+    for path in ["/", "/board", "/details"] {
+        let (status, text) = bare(&viewer, "GET", path, &host, "");
+        assert_eq!(status, 401, "{path}");
+        assert!(text.contains("Paste the code from your terminal"), "{text}");
+        assert!(!text.contains("REFUSED") && !text.contains("didn't work"));
+        assert!(text.to_lowercase().contains("form-action 'self'"), "{text}");
+    }
+    std::thread::sleep(std::time::Duration::from_millis(1_200));
+    let press = |code: &str| press_sign_in(&viewer, &format!("/?code={code}"), "");
+    let old = press(in_address["code"].as_str().unwrap());
+    assert_eq!(old.0, 401);
+    assert!(
+        old.1.contains("didn't work") && old.1.contains("Paste the code"),
+        "{}",
+        old.1
+    );
+    assert_eq!(press("nonsense").0, 401);
+    // Copied with the spaces around it.
+    let code = code["code"].as_str().unwrap();
+    assert_eq!(press(&format!("++{code}%20")).0, 303);
+    assert_eq!(press(code).0, 401, "it works once");
 }
 
 #[test]
@@ -693,14 +754,8 @@ fn the_sign_in_page_shows_nothing_but_a_code() {
         let path = format!("/?code={offered}");
         let (status, text) = bare(&viewer, "GET", &path, &viewer.address, "");
         assert_eq!(status, 401, "{offered}: {text}");
-        assert!(
-            text.contains("This link no longer works"),
-            "{offered}: {text}"
-        );
-        assert!(
-            !text.contains("<form") && !text.contains(&offered),
-            "{text}"
-        );
+        assert!(text.contains("That code didn't work"), "{offered}: {text}");
+        assert!(!text.contains(&offered), "{text}");
     }
 }
 
@@ -892,7 +947,7 @@ fn old_sessions_end_and_only_the_newest_are_kept() {
     let second = sign_in(&viewer);
     let kept = viewer.key_file.with_file_name("web-key.sessions");
     let mut file: Value = serde_json::from_str(&std::fs::read_to_string(&kept).unwrap()).unwrap();
-    let rows = file["sessions"].as_array_mut().unwrap();
+    let rows = file["signed_in"].as_array_mut().unwrap();
     assert_eq!(rows.len(), 2);
     assert!(rows.iter().all(|row| row["made_at_ms"].as_u64().is_some()));
     // The first sign-in, 15 days ago.
@@ -921,7 +976,15 @@ fn old_sessions_end_and_only_the_newest_are_kept() {
         );
     }
     let file: Value = serde_json::from_str(&std::fs::read_to_string(&kept).unwrap()).unwrap();
-    assert_eq!(file["sessions"].as_array().unwrap().len(), 32);
+    assert_eq!(file["signed_in"].as_array().unwrap().len(), 32);
+
+    // As 0.1.0 kept them: those sign-ins end once.
+    let older = json!({"sessions": file["signed_in"]});
+    std::fs::write(&kept, older.to_string()).unwrap();
+    restart(&mut viewer);
+    let newest = format!("Cookie: rally_view={}\r\n", later[31]);
+    let (status, _) = bare(&viewer, "GET", "/api/status", &viewer.address, &newest);
+    assert_eq!(status, 401);
 }
 
 #[test]

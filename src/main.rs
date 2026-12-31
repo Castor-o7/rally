@@ -5136,6 +5136,12 @@ fn view_words(done: &Value) -> String {
         ));
     } else if done["window"].is_null() {
         lines.push("The dashboard is open in your browser.".to_owned());
+        if let Some(code) = done["code"].as_str() {
+            let minutes = done["code_seconds"].as_u64().unwrap_or(0) / 60;
+            lines.push(format!(
+                "If it asks for a code, paste this one. It works once, for {minutes} minutes:\n\n  {code}\n"
+            ));
+        }
     } else {
         lines.push("The dashboard is open in its own window.".to_owned());
     }
@@ -5173,12 +5179,12 @@ fn open_viewer(
         .key_file
         .clone()
         .unwrap_or_else(|| config.with_file_name("web-key"));
-    let login: Value = serde_json::from_str(&web_login(&bind, &key_file)?)?;
-    let url = login["open"].as_str().ok_or("the viewer gave no address")?;
     let browser = match open {
         Open::Browser(browser) => browser,
         Open::Window(route) => {
             let files = window::Files::beside(config);
+            let login: Value = serde_json::from_str(&web_login(&bind, &key_file, false)?)?;
+            let url = login["open"].as_str().ok_or("the viewer gave no address")?;
             let global = vec!["--config".to_owned(), config.display().to_string()];
             let pid = window::start(&exe, &global, url, route.as_deref(), &files)?;
             notes.push(format!("opened the viewer's window (process {pid})"));
@@ -5187,19 +5193,39 @@ fn open_viewer(
             .to_string());
         }
     };
-    let opened = !no_open && view::open(url, browser.as_deref()).is_ok();
-    let mut out = json!({"viewer": format!("http://{bind}/"), "opened": opened, "notes": notes,
+    let mut out = json!({"viewer": format!("http://{bind}/"), "opened": false, "notes": notes,
                          "log": log});
-    if !opened {
-        out["open"] = json!(url);
-        out["note"] = login["note"].clone();
+    // Opened without the code, which any account on this computer could read on the browser's command line.
+    if !no_open {
+        let login: Value = serde_json::from_str(&web_login(&bind, &key_file, true)?)?;
+        // An older viewer, started by hand, has no box for it.
+        if login["to_paste"] == json!(true)
+            && view::open(&format!("http://{bind}/"), browser.as_deref()).is_ok()
+        {
+            out["opened"] = json!(true);
+            for (to, from) in [
+                ("code", "code"),
+                ("code_seconds", "expires_in_seconds"),
+                ("signed_in", "signed_in"),
+            ] {
+                out[to] = login[from].clone();
+            }
+            return Ok(out.to_string());
+        }
     }
+    let login: Value = serde_json::from_str(&web_login(&bind, &key_file, false)?)?;
+    out["open"] = login["open"].clone();
+    out["note"] = login["note"].clone();
     Ok(out.to_string())
 }
 
 /// `rally web --login`: asks the running viewer for a one-time code, showing the key in a header
 /// over loopback, never in a URL or an argument, and prints the address to open (RAL-29).
-fn web_login(bind: &str, key_file: &Path) -> Result<String, Box<dyn std::error::Error>> {
+fn web_login(
+    bind: &str,
+    key_file: &Path,
+    to_paste: bool,
+) -> Result<String, Box<dyn std::error::Error>> {
     use std::io::{Read, Write};
     let address: std::net::SocketAddr = bind.parse()?;
     if !address.ip().is_loopback() {
@@ -5215,8 +5241,13 @@ fn web_login(bind: &str, key_file: &Path) -> Result<String, Box<dyn std::error::
     write!(
         stream,
         "POST {} HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {key}\r\n\
-         Content-Length: 0\r\nConnection: close\r\n\r\n",
-        web::CODE_PATH
+         {}Content-Length: 0\r\nConnection: close\r\n\r\n",
+        web::CODE_PATH,
+        if to_paste {
+            format!("{}: 1\r\n", web::TO_PASTE)
+        } else {
+            String::new()
+        }
     )?;
     let mut reply = String::new();
     stream.read_to_string(&mut reply)?;
@@ -5228,6 +5259,9 @@ fn web_login(bind: &str, key_file: &Path) -> Result<String, Box<dyn std::error::
     let value: Value =
         serde_json::from_str(body.trim()).map_err(|_| "the viewer sent an unreadable code")?;
     let code = value["code"].as_str().ok_or("the viewer sent no code")?;
+    if to_paste {
+        return Ok(value.to_string());
+    }
     Ok(json!({
         "open": format!("http://{address}/?code={code}"),
         "expires_in_seconds": value["expires_in_seconds"],
@@ -5506,7 +5540,7 @@ fn run(cli: Cli, command: Command) -> Result<String, Box<dyn std::error::Error>>
                 .to_string());
             }
             if login {
-                return web_login(&bind, &key_file);
+                return web_login(&bind, &key_file, false);
             }
             let backup = backup_dir.map(|dir| BackupWatch {
                 dir,

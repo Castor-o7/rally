@@ -195,18 +195,7 @@ pub fn start(home: &Home) -> Result<(), String> {
             project.display()
         );
     }
-    // Before the Watchman's screen covers it.
-    if project != here || !notes.is_empty() {
-        print!("Press Enter to go on. ");
-        let _ = std::io::stdout().flush();
-        let _ = std::io::stdin().read_line(&mut String::new());
-    }
     let app = window_app(&settings)?;
-    // Once for each start, and through `rally view`, which signs the browser in: the address alone
-    // would ask for a key.
-    if !(new && app.is_some() && open_dashboard(home)) {
-        println!("`rally view` opens the dashboard.");
-    }
     if settings.lamplighter == Place::Background || app.is_none() {
         println!("The Lamplighter runs out of sight: `rally attach lamplighter` shows it.");
     }
@@ -232,6 +221,27 @@ pub fn start(home: &Home) -> Result<(), String> {
                 }
             }
         });
+    }
+    // Once for each start, and after the Lamplighter's, so that the dashboard doesn't call it stopped meanwhile.
+    let dashboard = if new && app.is_some() {
+        open_dashboard(home)
+    } else {
+        None
+    };
+    if dashboard.is_none() {
+        println!("`rally view` opens the dashboard.");
+    }
+    // Before the Watchman's screen covers it.
+    let code = dashboard.flatten();
+    if let Some(code) = &code {
+        println!(
+            "\nYour dashboard is open in your browser. If it asks for a code, paste this one:\n\n  {code}\n"
+        );
+    }
+    if code.is_some() || project != here || !notes.is_empty() {
+        print!("Press Enter to go on to the Watchman. ");
+        let _ = std::io::stdout().flush();
+        let _ = std::io::stdin().read_line(&mut String::new());
     }
     let shown = attach(home, WATCHMAN);
     if first && ended_before_it_began(home)? {
@@ -1230,12 +1240,21 @@ pub fn dashboard(
     }
 }
 
-fn open_dashboard(home: &Home) -> bool {
-    let view = rally(home).map(|mut run| {
-        run.arg("view").stdin(Stdio::null());
-        run.output().is_ok_and(|out| out.status.success())
-    });
-    view.unwrap_or(false)
+/// Opens the dashboard in the browser. `None`: it couldn't. Inside, the code to paste, unless a browser is signed in
+/// already.
+fn open_dashboard(home: &Home) -> Option<Option<String>> {
+    let out = rally(home)
+        .ok()?
+        .arg("view")
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    let done: Value = serde_json::from_slice(&out.stdout).ok()?;
+    if done["opened"] != json!(true) {
+        return None;
+    }
+    let code = done["code"].as_str().map(str::to_owned);
+    Some(code.filter(|_| done["signed_in"] != json!(true)))
 }
 
 /// This same program, on this Rally: as the agent whose session this is, or as the person,

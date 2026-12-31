@@ -49,10 +49,11 @@ line again. Your data stays.
 Open a new terminal, go to your project's folder and type `rally`.
 
 1. **Answer five short questions.** Enter takes the answer shown.
-2. **The Watchman opens in your terminal,** and your browser shows a button, "Open the dashboard". Press it within a
-   minute; after that, `rally view` gives a new one. The first time in a folder, Claude Code asks whether you trust it.
-   Its first choice is No, which closes it, so choose Yes if you do. If it closed, type `rally` again.
-3. **Tell the Watchman what you'd like done.** It shows you a plan and starts the teams once you agree. It merges nothing
+2. **Your browser opens the dashboard and asks for a code.** It's in your terminal: paste it within 10 minutes, or type
+   `rally view` for a new one. That browser then stays signed in for 14 days.
+3. **Press Enter in the terminal, and the Watchman opens there.** The first time in a folder, Claude Code asks whether
+   you trust it. Its first choice is No, which closes it, so choose Yes if you do. If it closed, type `rally` again.
+4. **Tell the Watchman what you'd like done.** It shows you a plan and starts the teams once you agree. It merges nothing
    until you've said how finished work should be merged.
 
 Each team works in its own copy of the project, so nothing reaches your own folder until it's merged. Your agent still
