@@ -1734,8 +1734,75 @@ class StopRunningTests(unittest.TestCase):
         self.assertEqual(self.run_it("trap 'exit 0' TERM; while :; do sleep 0.05; done", drop), 0)
 
 
+    def test_a_drop_that_spares_what_runs_lets_it_finish(self):
+        drop = ci_local.Drop(spares_running=True)
+        drop.drop("superseded by ffffffffffff")
+        self.assertEqual(self.run_it("sleep 0.3; exit 3", drop), 3)
+        self.assertEqual(self.stopped, [])
+
+
 class FivePushesTests(unittest.TestCase):
-    """RAL-247's done-when: five rapid pushes to one pull request run one check, main's first."""
+    """RAL-247's done-when: five rapid pushes to one pull request run one check, main's first; and
+    RAL-361's: merges in a row leave main's running check and its newest head's, none between."""
+
+    def test_merges_in_a_row_check_the_running_head_and_the_newest(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        for attr in ("log", "TARGETS", "run_commit"):
+            self.addCleanup(setattr, ci_local, attr, getattr(ci_local, attr))
+        logged = []
+        ci_local.log = lambda *parts: logged.append(" ".join(map(str, parts)))
+        ci_local.TARGETS = ci_local.TargetQueue()
+        ran, dropped = [], []
+        first_runs, first_ends = threading.Event(), threading.Event()
+        heads = ["a" * 40, "b" * 40, "c" * 40, "d" * 40]
+
+        def run_commit(name, full, sha, gh, stop=None, only=None, ref="main", drop=None, order=None,
+                       track=None):
+            try:
+                with ci_local.TARGETS.turn(name, "check", ref, drop, stop, order):
+                    if sha == heads[0]:
+                        first_runs.set()
+                        first_ends.wait(10)
+                    # What the real one does while a job runs: a drop stops it unless it's spared.
+                    if drop.is_set() and not drop.spares_running:
+                        raise ci_local.Stopped(drop.reason)
+                    ran.append(sha)
+            except ci_local.Superseded:
+                dropped.append(sha)
+                return False
+            return True
+        ci_local.run_commit = run_commit
+
+        class Gh:
+            polls = 0
+
+            def backoff_seconds(self):
+                return 0.0
+
+            def heads(self, full):
+                at = [{"sha": heads[min(Gh.polls, len(heads) - 1)], "ref": "main", "fork": False}]
+                # A pull request waits as well, found once main's first check is running.
+                return at + [{"sha": "e" * 40, "ref": "pull/7", "fork": False}] * (Gh.polls > 0)
+
+        def sleep(_):
+            first_runs.wait(10)         # the first merge's check is running before the next lands
+            Gh.polls += 1
+            if Gh.polls == len(heads):
+                first_ends.set()
+                deadline = time.time() + 10
+                while len(ran) + len(dropped) < len(heads) + 1 and time.time() < deadline:
+                    time.sleep(0.05)
+        state = ci_local.State(Path(tmp.name) / "s.json")
+        alarm = ci_local.TokenAlarm(Path(tmp.name) / "alarm.json", inbox=lambda *a: {"recorded": 1})
+        ci_local.serve({"marshal": "Castor-o7/marshal"}, Gh(), state, alarm=alarm, sleep=sleep,
+                       polls=len(heads) + 1)
+        # The one running finishes, those between never start, and the pull request's isn't touched.
+        self.assertEqual(ran, [heads[0], heads[3], "e" * 40], logged)
+        self.assertEqual(sorted(dropped), heads[1:3])
+        results = {k.split("@")[1]: v["result"] for k, v in state.data["done"].items()}
+        self.assertEqual(results[heads[0]], "passed")
+        self.assertEqual(results[heads[1]], f"dropped: superseded by {heads[2][:12]}")
 
     def test_five_rapid_pushes_run_one_check(self):
         tmp = tempfile.TemporaryDirectory()
