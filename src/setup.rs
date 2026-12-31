@@ -413,16 +413,22 @@ impl Asking<'_> {
             settings.teams,
             settings.teams_in.unwrap_or(Place::Background),
         );
+        // The place that isn't shown, so that both are seen.
+        let example = match now.1 {
+            Place::Window => "3 background",
+            Place::Background => "3 window",
+        };
         let Some((teams, place)) = self.answer(
             &format!(
                 "How many teams should work at once, and where?\n\
                  Each team is its own {each}.\n\
                  Each can have its own window, or they can all run in the background. The Watchman tells\n\
-                 you how they're doing, and `rally attach team-1` shows one."
+                 you how they're doing, and `rally attach team-1` shows one.\n\
+                 Or type a number, a place or both, for example: {example}"
             ),
             &format!("{} {}", now.0, now.1.word()),
             &format!(
-                "Please type a number from 1 to {MAX_TEAMS}, window or background, or both, such as: 3 window"
+                "Please type a number from 1 to {MAX_TEAMS}, window or background, or both, such as: {example}"
             ),
             |typed| teams(typed, now),
         )?
@@ -887,6 +893,7 @@ mod tests {
         for wrong in ["0 window", "3 4", "window background", "3 attic", "13 b"] {
             let (_, out) = asked(None, &format!("\n\n\n{wrong}\n\n\n"));
             assert!(out.contains("both, such as: 3 window"), "{wrong}: {out}");
+            assert!(out.contains("or both, for example: 3 window\n"), "{out}");
         }
         // Someone who set Rally up with 0.1.0 has said nothing yet.
         let old: Settings = serde_json::from_str(r#"{"version": 1, "teams": 4}"#).unwrap();
