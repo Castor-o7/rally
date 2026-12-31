@@ -22,7 +22,8 @@ doesn't count; a build from uncommitted changes is told apart by its bytes, RAL-
 other settings. The viewer keeps running after the command ends. Its output is in `view.log`, and what's
 running is in `view-run.json`, both in the same folder. The viewer reads with the read-only pairing,
 `viewer.json` there, when it exists, and none of these files ever takes that name. A viewer started by hand is opened as it is until
-`--restart` replaces it. With `--no-open`, it prints the one-time address instead of opening a browser, and `--browser "flatpak run
+`--restart` replaces it. `--stop` and `--restart` touch only a viewer whose pairing is in this same folder: another
+Rally's viewer at the same address is left alone, and named (RAL-374). With `--no-open`, it prints the one-time address instead of opening a browser, and `--browser "flatpak run
 com.google.Chrome"` opens it in a browser other than the desktop's default.
 
 **With the Rally that `rally` starts** (RAL-306), there's one viewer, Rally's own, and `rally view` opens that one:
