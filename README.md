@@ -298,8 +298,8 @@ shows that Rally and the file fit together, not that the real program works.
 local model, as a command of the user's own.
 
 - **Codex** did not finish a story. Its default sandbox blocks the network, which `rally` commands need, and blocks a
-  commit in a team's worktree. Rally doesn't change those settings or ask about them. Its agent file has not been run
-  with a model that answers.
+  commit in a team's worktree. Rally doesn't change those settings or ask about them. Its agent file has been run
+  with the real Codex, but not with a model that answers.
 - **Qwen Code** has no agent file. As a team it finished one small story. As the Watchman it recorded a merge that it
   hadn't made.
 
