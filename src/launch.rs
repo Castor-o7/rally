@@ -329,13 +329,7 @@ pub fn begin(
     if !(1..=MAX_TEAMS).contains(&count) {
         return Err(format!("the number of teams must be 1 to {MAX_TEAMS}"));
     }
-    git(&project, &["rev-parse", "--verify", "HEAD^{commit}"]).map_err(|_| {
-        format!(
-            "teams each work in their own copy of a git repository, and {} isn't one with a \
-             commit in it yet. Ask the person whether to make one.",
-            project.display()
-        )
-    })?;
+    git(&project, &["rev-parse", "--verify", "HEAD^{commit}"]).map_err(|_| no_copies(&project))?;
     let names: Vec<String> = (1..=count).map(team).collect();
     let opened = match open {
         Some((name, projects)) => open_rally(home, name, projects, &names)?,
@@ -771,6 +765,44 @@ fn project_here() -> Result<PathBuf, String> {
     let here =
         std::env::current_dir().map_err(|why| format!("can't tell which folder this is: {why}"))?;
     Ok(git(&here, &["rev-parse", "--show-toplevel"]).map_or(here, PathBuf::from))
+}
+
+/// Why teams can't have copies of `project`, which has no commit, and what to do about it.
+fn no_copies(project: &Path) -> String {
+    let shown = project.display();
+    let inside = repositories_in(project);
+    if inside.is_empty() {
+        return format!(
+            "teams each work in their own copy of a git repository, and {shown} isn't one with a commit in it \
+             yet. Ask the person whether to make one."
+        );
+    }
+    // A repository made around others has only links to them, so a team's copy would hold empty folders.
+    let some = inside
+        .iter()
+        .take(8)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(", ");
+    let more = if inside.len() > 8 { " and more" } else { "" };
+    format!(
+        "Rally works in one project at a time, and {shown} holds these git repositories: \
+         {some}{more}. Don't run `git init` here. Ask the person which one to work on, and have them type \
+         `rally stop`, then `rally` in its folder."
+    )
+}
+
+/// The folders directly in `dir` that are git repositories, by name.
+fn repositories_in(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.path().join(".git").exists())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
 }
 
 /// A folder name for a project: its own, and enough of its path's hash to be the only one.
@@ -1273,6 +1305,32 @@ mod tests {
         }
         assert!(role_text("team-0", Path::new("/"), 4, Path::new("/w"), "").is_err());
         assert!(role_text("cook", Path::new("/"), 4, Path::new("/w"), "").is_err());
+    }
+
+    /// RAL-332: a yes to `git init` around other repositories gives every team empty folders.
+    #[test]
+    fn a_folder_of_repositories_is_never_offered_git_init() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("notes")).unwrap();
+        let said = no_copies(dir.path());
+        assert!(
+            said.ends_with("Ask the person whether to make one."),
+            "{said}"
+        );
+        for name in ["web", "app"] {
+            let inside = dir.path().join(name);
+            std::fs::create_dir(&inside).unwrap();
+            git(&inside, &["init", "-q"]).unwrap();
+        }
+        let said = no_copies(dir.path());
+        assert!(
+            said.contains("repositories: app, web. Don't run `git init` here."),
+            "{said}"
+        );
+        assert!(
+            !said.contains("notes") && !said.contains("whether to make one"),
+            "{said}"
+        );
     }
 
     #[test]
