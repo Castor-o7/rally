@@ -475,12 +475,21 @@ impl Asking<'_> {
         let Some(key) = taken else {
             return Ok(None);
         };
-        let each = if matches!(agent, Agent::Own(_)) {
+        // The teams' agent, which isn't always the one these questions are about (RAL-360).
+        let theirs = settings.agent_of("team-1")?;
+        let apart = settings.agents.contains_key(&Role::Teams);
+        let (name, way_in, new_key) = match apart {
+            true => (theirs.name(), (here.way_in)(&theirs), false),
+            false => (name, way_in, key.is_some()),
+        };
+        let each = if apart && matches!(theirs, Agent::Own(_)) {
+            format!("session of {name}, and uses whatever account or key it uses")
+        } else if !apart && matches!(agent, Agent::Own(_)) {
             "session of your agent, and uses whatever account or key it uses".to_owned()
-        } else if way_in.in_shell || way_in.kept || key.is_some() {
+        } else if way_in.in_shell || way_in.kept || new_key {
             format!("{name} session, and all of them are billed to your API key")
         } else if way_in.signed_in == Some(true) {
-            format!("{name} session, and all of them use {}", agent.plan())
+            format!("{name} session, and all of them use {}", theirs.plan())
         } else {
             format!("{name} session, and all of them use the same account")
         };
@@ -1233,6 +1242,18 @@ mod tests {
         let (got, out) = asked(Some(current.clone()), "\n\n\n\n\n");
         assert_eq!(got.agents, current.agents);
         assert!(out.contains("every role but teams,"), "{out}");
+        assert!(
+            out.contains("Each team is its own session of x, and uses whatever"),
+            "{out}"
+        );
+        assert!(!out.contains("your Claude plan.\nEach can"), "{out}");
+        // The other way round, the teams alone are on the Claude plan.
+        let text = r#"{"agent": "codex", "agents": {"teams": {"agent": "claude"}}}"#;
+        let (_, out) = asked(Some(serde_json::from_str(text).unwrap()), "\n\n\n\n\n");
+        assert!(
+            out.contains("Claude Code session, and all of them use your Claude plan"),
+            "{out}"
+        );
         assert!(!asked(None, "\n\n\n\n\n").1.contains("every role but"));
     }
 
