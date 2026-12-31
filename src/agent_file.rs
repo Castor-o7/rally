@@ -49,6 +49,7 @@ pub struct AgentFile {
     pub can: Can,
     pub trust: Option<Trust>,
     pub sign_in: Option<SignIn>,
+    pub other_folder: Option<OtherFolder>,
     pub key: Option<Key>,
     pub conversations: Option<Conversations>,
     pub waiting: Option<Waiting>,
@@ -100,6 +101,32 @@ pub struct SignIn {
     pub check: Vec<String>,
     /// The field that says so, when it prints JSON. Without one, it exits with 0 when it is.
     pub field: Option<String>,
+    pub not_needed: Option<NotNeeded>,
+}
+
+/// How one that's signed out says whether what it's set up to use needs a sign-in at all. The last three are JSON pointers
+/// into what it prints.
+#[derive(Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NotNeeded {
+    /// The arguments that make it say so, in JSON.
+    pub check: Vec<String>,
+    /// `false`, or that word, when no sign-in is needed.
+    pub field: String,
+    /// `ok` when nothing else is missing.
+    pub status: String,
+    /// What to do about it otherwise, as a sentence for the person.
+    pub missing: String,
+}
+
+/// How it says whether it would open with `{other_folder}`, for one that closes instead when it wouldn't.
+#[derive(Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OtherFolder {
+    /// The arguments that make it say so, run in the project's folder.
+    pub check: Vec<String>,
+    /// It would, if what it prints has one of these in it.
+    pub taken: Vec<String>,
 }
 
 #[derive(Debug, PartialEq, Eq, Deserialize)]
@@ -262,6 +289,9 @@ impl AgentFile {
         for word in self.arguments.iter().flatten() {
             only(word, &argument)?;
         }
+        for word in self.other_folder.iter().flat_map(|one| &one.check) {
+            only(word, &|name| name == "other_folder")?;
+        }
         for (name, words) in &self.words {
             if slots(&format!("{{{name}}}")).next().is_none() || plain(name) {
                 return Err(format!("{name:?} can't be the name of its own words"));
@@ -281,6 +311,19 @@ impl AgentFile {
                 }
                 only(text, &|name| plain(name) || self.words.contains_key(name))
             })?;
+        }
+        let not_needed = self
+            .sign_in
+            .as_ref()
+            .and_then(|one| one.not_needed.as_ref());
+        if let Some(no) = not_needed {
+            for at in [&no.field, &no.status, &no.missing] {
+                if !at.starts_with('/') {
+                    return Err(format!(
+                        "{at:?} doesn't start with /, so it finds nothing in JSON"
+                    ));
+                }
+            }
         }
         if let Some(commands) = &self.commands {
             for rule in [&commands.alone, &commands.with_more] {
