@@ -30,7 +30,7 @@ pub fn instructions_for(harness: crate::session::Harness) -> String {
         "{BEGIN}
 ## Progress ledger (Rally)
 
-Where a team uses Rally, the muster's ledger of progress, it records this repository's work there:
+Where a team uses Rally, the ledger of progress for a swarm/flock/fleet etc of agents, it records this repository's work there:
 who's on which story, what was submitted, who verified it at which commit, and what each team is
 waiting on. Using it is optional. The way of working is the same with or without it: stories with
 \"done when\" lines in `docs/roadmap.md` (a new story's entry is a file of its own,
@@ -112,7 +112,7 @@ Where you use Rally:
   `rally view --window [--at inbox/<record>|team/<name>|story/<ID>]` opens it in a window of its own instead.
 - **Open and close a rally**: `rally open-rally --name \"...\" --project <PREFIX>... --team <team>...` starts a
   clean board for the viewer, and `rally close-rally --note \"...\"` keeps it as a past rally. `rally rallies` lists them.
-- **Record a major event** of the open rally, such as an incident that cost the muster time:
+- **Record a major event** of the open rally, such as an incident that cost the agents time:
   `rally event --headline \"...\" --severity notice|incident [--backing <record, PR, commit or file>]...`.
   The viewer's report box lists them, newest first.
   Only the operator or the watchman opens or closes a rally; the service enforces it with `--rally-openers`,

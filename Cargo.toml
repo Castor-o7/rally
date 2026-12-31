@@ -3,7 +3,7 @@ name = "rally"
 version = "0.1.1"
 edition = "2024"
 license = "AGPL-3.0-or-later"
-description = "A ledger of progress for a muster of agents."
+description = "A ledger of progress for a swarm/flock/fleet etc of agents."
 repository = "https://github.com/Castor-o7/rally"
 publish = false
 

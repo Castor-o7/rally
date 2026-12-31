@@ -968,8 +968,8 @@ running after this command ends.")]
         queue_wait_after: u64,
         /// Print nothing when there's nothing to ask and everything needed was read, for a cron
         /// line (RAL-164). When something couldn't be read (the roster, a roadmap or other read, a
-        /// lock file), it says what on a line each and fails, so a broken run can't read as a
-        /// quiet muster (RAL-174).
+        /// lock file), it says what on a line each and fails, so a broken run can't read as
+        /// all the agents being quiet (RAL-174).
         #[arg(long)]
         prompts_only: bool,
         #[command(flatten)]
@@ -3485,7 +3485,8 @@ fn stalls_pass(
     }
     let text = serde_json::to_string_pretty(&report)?;
     // Under --prompts-only, a blind run fails, each blind spot on a line of its own ahead of the
-    // report, so a broken cron run can't read as a quiet muster (RAL-174).
+    // report, so a broken cron run can't read as all the
+    // agents being quiet (RAL-174).
     if prompts_only && !blind.is_empty() {
         let lines: Vec<String> = blind.iter().map(|b| format!("can't see: {b}")).collect();
         return Err(format!(

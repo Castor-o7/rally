@@ -254,6 +254,16 @@ fn a_part_that_died_is_startedagain_and_a_restart_keeps_the_rest() {
     let root = scratch.root("one");
     let set = Stop(scratch.set("one"));
     set.0.start().unwrap();
+    // `checks` asks the service whether a rally is open as it starts. Killed during that, the service would rightly
+    // leave `checks` unwell too, for another minute.
+    while set
+        .0
+        .health()
+        .iter()
+        .any(|part| part.detail == "is starting")
+    {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
     let before = pids(&root);
     let service = before["service"]["pid"].to_string();
     assert!(
