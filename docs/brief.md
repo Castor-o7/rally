@@ -1,7 +1,7 @@
 # The brief (RAL-22a, RAL-157)
 
-`rally brief` is what a watchman reads when it starts with no memory: the muster's state, from the ledger, in
-one read. It confers no authority: holds, conditions and grants are listed as their writers declared them.
+`rally brief` is what a watchman reads when it starts with no memory: the state of the agents, from the ledger, in one
+read. It confers no authority: holds, conditions and grants are listed as their writers declared them.
 
 ## `rally brief --watchman`: read this first (RAL-157)
 
