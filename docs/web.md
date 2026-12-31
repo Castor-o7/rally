@@ -140,8 +140,7 @@ moving along the ring with the arrow keys, shows its story in the middle; Enter 
 title, state, team, evidence, send-back note and history, whether or not its project is listed or has a roadmap
 (RAL-312). **Ring | Table** at the right of the pane's header swaps the ring for a table of the same stories under their
 legs, each with its ID, title, team and state (RAL-349). The count and the Watchman's line stay in both. The ring is
-the default, and each browser remembers its own choice for as long as the viewer keeps its port; a Rally started by
-`rally` changes it at each start. **Teams** lists each team with its story and state. Everything below in this document is the **Details**
+the default, and each browser remembers its own choice. **Teams** lists each team with its story and state. Everything below in this document is the **Details**
 page, `/details`. Addresses such as `/#/story/RAL-1` go there.
 
 The **Board**, `/board`, lists every story by name (RAL-283) in four columns: ready, claimed or sent back, in review, and
