@@ -494,6 +494,16 @@ impl Asking<'_> {
                  \x20 3  Another one, started by a command you give",
             Agent::default().name()
         ))?;
+        let apart: Vec<&str> = settings.agents.keys().map(|role| role.word()).collect();
+        if !apart.is_empty() {
+            say(
+                self.out,
+                &format!(
+                    "This is for every role but {}, whose own agent is in settings.json and stays as it is.\n",
+                    apart.join(" and ")
+                ),
+            )?;
+        }
         let shown = if settings.agent == OWN_COMMAND {
             "3"
         } else {
@@ -1082,6 +1092,16 @@ mod tests {
         let with_start = "3\nmy-agent {start}\n\n\n\n";
         let (_, out) = asked_with(None, WayIn::default(), with_start);
         assert!(!out.contains("has no {start}"), "{out}");
+    }
+
+    #[test]
+    fn a_role_s_own_agent_is_said_and_kept() {
+        let text = r#"{"agents": {"teams": {"agent": "other", "command": ["x"]}}}"#;
+        let current: Settings = serde_json::from_str(text).unwrap();
+        let (got, out) = asked(Some(current.clone()), "\n\n\n\n\n");
+        assert_eq!(got.agents, current.agents);
+        assert!(out.contains("every role but teams,"), "{out}");
+        assert!(!asked(None, "\n\n\n\n\n").1.contains("every role but"));
     }
 
     #[test]
