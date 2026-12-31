@@ -40,7 +40,7 @@ This describes 0.2.0. [CHANGELOG.md](CHANGELOG.md) lists what changed since 0.1.
 | Platform | Linux x86_64 with glibc 2.31 or later. The code has macOS paths, but there is no macOS download |
 | Users | One person, one machine. The packaged service listens on loopback only |
 | Projects | One at a time, with one open rally, for each Rally home. While any session is open, `rally` typed in another folder opens the project already running |
-| Agents | Any that runs in a terminal can be started by its command, without messages, resuming or prompt detection. Two have an [agent file](#agents) that adds those. Claude Code is the agent Rally is used with. **Codex and Qwen Code have been tried and aren't supported**: see [Agents](#agents) |
+| Agents | Any that runs in a terminal can be started by its command, without messages, resuming or prompt detection. Two have an [agent file](#agents) that adds those. Claude Code is the agent Rally is used with. **Codex doesn't work yet. Qwen Code has been tried, and isn't supported**: see [Agents](#agents) |
 | Shared machines | **0.1.0 is unsafe on one:** another account can read Rally's messages, send messages to the agents, and answer in the user's name. 0.1.1 closes this on Linux: see [Security](#security) |
 
 ## Install, run, remove
@@ -282,8 +282,8 @@ shows that Rally and the file fit together, not that the real program works.
 
 | | Claude Code | Codex | Any other, by its command |
 |---|---|---|---|
-| File | [`claude.toml`](agents/claude.toml) | [`codex.toml`](agents/codex.toml), written from its documentation. It lists what a first run has to check | None |
-| Run with Rally | Yes | Tried, not supported (below). This column is what the file says | Qwen Code was tried (below). Otherwise only a stand-in program |
+| File | [`claude.toml`](agents/claude.toml) | [`codex.toml`](agents/codex.toml), written from its documentation. It lists what a run with a model has to check | None |
+| Run with Rally | Yes | Tried, and doesn't work yet (below). This column is what the file says | Qwen Code was tried (below). Otherwise only a stand-in program |
 | Is given its role | As a system prompt file | As its first message, a line naming the role file | The same line, in place of `{start}` in the command. Without `{start}`, the user pastes it |
 | Receives messages | Yes | When it next works, once the user trusts Rally's hooks | No |
 | Is woken by them | Yes | No | No |
@@ -294,8 +294,8 @@ shows that Rally and the file fit together, not that the real program works.
 | API key | Through its `apiKeyHelper`, not in the environment | Not taken. It uses the user's own sign-in | In the variable named at setup, so its child processes inherit it |
 | First time in a folder | It asks whether to trust it. A No closes the session, and `rally` starts it again | It asks the same, then to review hooks, where Rally's can be trusted. If they weren't: `/hooks`, then `rally stop` and `rally`. Codex 0.180.0 was seen to ask both when run without Rally | Up to the agent. Rally can't see it |
 
-**Tried, not supported.** Codex 0.180.0 and Qwen Code 0.35.1 have each been run with Rally on one computer, with a small
-local model, as a command of the user's own.
+**Tried.** Codex 0.180.0 and Qwen Code 0.35.1 have each been run with Rally on one computer, with a small local model, as
+a command of the user's own. Neither is supported yet.
 
 - **Codex** did not finish a story. Its default sandbox blocks the network, which `rally` commands need, and blocks a
   commit in a team's worktree. Rally doesn't change those settings or ask about them. Its agent file has been run

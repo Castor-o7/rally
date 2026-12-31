@@ -12,12 +12,12 @@ To update from 0.1.1: `rally stop`, run the install line again, then `rally`. Th
 - The Watchman, the Lamplighter and the teams can each run a different agent, set under `agents` in `settings.json`.
   `rally key` asks whose key it is when they use more than one agent that takes a key.
 - `rally setup --yes` keeps the agents chosen before.
-- Setup offers Codex, marked as not tried yet. Rally starts it with a provider that needs no OpenAI sign-in, such as a
+- Setup offers Codex, marked "doesn't work yet", and says why. Rally starts it with a provider that needs no OpenAI sign-in, such as a
   local model, and in a folder that Codex doesn't trust yet.
 - For each agent, setup lists what Rally can't do with it. `rally status` says `NOT SENT` for messages that don't reach an
   agent, or don't wake it, where it used to say `ok`. The dashboard says so too.
 
-Codex and Qwen Code have been tried and aren't supported. Each was run on one computer, with a small local model, as a
+Codex doesn't work yet, and Qwen Code isn't supported. Each was run on one computer, with a small local model, as a
 command of the user's own.
 
 - Codex 0.180.0 did not finish a story. Its default sandbox blocks the network, which `rally` commands need, and blocks a
