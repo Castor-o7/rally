@@ -238,6 +238,9 @@ later ones (RAL-247). Now:
   20 s to end before it's killed (RAL-288). Each such job's status is closed as `error`, "not run:" or
   "stopped: superseded by <head>" (or "... is no longer open"), never left pending, and so is an aggregate
   that needed it. A commit that is still some head (main's, or another pull request's) is kept.
+- **A merge drops main's older heads that are still queued** (RAL-361), with the same status. One already running finishes, so
+  main isn't left without a finished check on a day of many merges. A merge commit passed over this way has no result of its
+  own: the newest head's check covers its change, and `run` (below) checks one by hand if that head fails.
 - **Two of a repository's checks can run side by side** (RAL-333). A line `rally/check 2` in `~/.config/ci-local.lanes` gives
   that job two lanes, up to 4. Each has a target directory of its own, `check` and `check+2`, so two commits never build in
   one. A second run starts only when its whole memory cap fits with a fifth of the computer's memory left, and never while

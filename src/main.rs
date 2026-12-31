@@ -1333,8 +1333,8 @@ folder into that one and checks it. It refuses a ledger that already exists.")]
     },
     /// Wait until every check on a pull request's head, or on a commit, has finished, and say
     /// whether each passed (RAL-185). Observed, recording nothing. It waits for every check that ran
-    /// on the base branch's tip (GitHub's check runs and commit statuses, such as ci-local's), unless
-    /// --check names them. A pull request's head is pinned when the wait starts. Exits 0 when every
+    /// on the base branch's tip or is on the head (GitHub's check runs and commit statuses, such as
+    /// ci-local's), unless --check names them. A pull request's head is pinned when the wait starts. Exits 0 when every
     /// check passed, 1 on a check that didn't, 3 when the pull request's head moved, 4 at the
     /// timeout. See docs/wait-green.md.
     WaitGreen {
@@ -1352,8 +1352,8 @@ folder into that one and checks it. It refuses a ledger that already exists.")]
         /// A check to wait for, by name (repeat for each), instead of those on the base's tip.
         #[arg(long = "check")]
         checks: Vec<String>,
-        /// How long to wait in all.
-        #[arg(long, default_value = "1h", value_parser = parse_window)]
+        /// How long to wait in all. The local checks run one pull request at a time, so a queue can be long.
+        #[arg(long, default_value = "3h", value_parser = parse_window)]
         timeout: u64,
         /// How often to read the checks again.
         #[arg(long, default_value = "30s", value_parser = parse_window)]
@@ -1966,8 +1966,9 @@ fn wait_green(
     } else {
         (named.to_vec(), "--check".to_owned())
     };
-    // RAL-246: the hosted checks gate where the base has them; local/* is then reported only.
-    let (expected, local_reported) = rally::wait_green::gate(expected, !named.is_empty());
+    // RAL-351: without --check, every check gates, hosted and local/*. With it, a local/* it doesn't
+    // name is reported only.
+    let only = (!named.is_empty()).then_some(named);
     // RAL-238: say up front what it waits for and when it gives up, so a watcher left running
     // says how long it will hold.
     eprintln!(
@@ -1977,8 +1978,8 @@ fn wait_green(
         } else {
             expected.join(", ")
         },
-        if local_reported {
-            "; local/* reported, not waited for (the hosted checks gate; name one with --check to wait for it)"
+        if only.is_some() {
+            "; any other local/* is reported, not waited for"
         } else {
             ""
         },
@@ -1986,14 +1987,14 @@ fn wait_green(
     );
     let head_now = |number: u64| move || web::pr_now(repo, number);
     let pr_head = pr.map(head_now);
-    // The wait sees only what gates; the reported-only local/* statuses are kept aside, as of the
+    // The wait sees only what gates; a local/* that --check didn't name is kept aside, as of the
     // latest read, for the report.
     let reported = std::cell::RefCell::new(Vec::<rally::wait_green::Check>::new());
     let checks = || {
         web::commit_checks(repo, &pinned).map(|all| {
-            let (aside, gating): (Vec<_>, Vec<_>) = all.into_iter().partition(|check| {
-                rally::wait_green::reported_only(check, &expected, local_reported)
-            });
+            let (aside, gating): (Vec<_>, Vec<_>) = all
+                .into_iter()
+                .partition(|check| rally::wait_green::reported_only(check, only));
             *reported.borrow_mut() = aside;
             gating
         })
@@ -2020,19 +2021,19 @@ fn wait_green(
     out["expected"] = json!(expected);
     out["expected_from"] = json!(expected_from);
     let reported = reported.into_inner();
-    if local_reported {
+    if only.is_some() {
         out["reported_only"] = json!(
             reported
                 .iter()
                 .map(|check| json!({"name": check.name, "state": check.state, "url": check.url}))
                 .collect::<Vec<_>>()
         );
-        // A finished local red must be impossible to miss, though it isn't the gate.
+        // A finished local red must be impossible to miss, though it wasn't named.
         let reds = rally::wait_green::finished_red(&reported);
         out["local_red"] = json!(reds.iter().map(|check| &check.name).collect::<Vec<_>>());
         for red in &reds {
             eprintln!(
-                "rally wait-green: {} {}; it's a local check, not the gate, but look: {}",
+                "rally wait-green: {} {}; a local check --check didn't name, but look: {}",
                 red.name,
                 if red.state == "failure" {
                     "failed".to_owned()

@@ -426,5 +426,22 @@ if (process.env.RALLY_BROWSER_RELOAD_PROBE) {
   await reload;
   reloaded = await evaluate(expression);
 }
+// RAL-352: what a browser keeps when the viewer comes back on another port, as it does at each start:
+// RALLY_BROWSER_MOVED_URL is a code's address on that port, which this same browser signs in at, and
+// RALLY_BROWSER_MOVED_PROBE a file holding an expression evaluated there on RALLY_BROWSER_PAGE, printed as `moved`.
+let moved;
+if (process.env.RALLY_BROWSER_MOVED_URL) {
+  const there = process.env.RALLY_BROWSER_MOVED_URL;
+  for (const step of [
+    () => send("Page.navigate", { url: there }),
+    () => evaluate(`document.querySelector('form[method="post"] button[type="submit"]').click(); true`),
+    () => send("Page.navigate", { url: new URL(process.env.RALLY_BROWSER_PAGE || "/details", there).href }),
+  ]) {
+    const next = loaded();
+    await step();
+    await next;
+  }
+  moved = await evaluate(readFileSync(process.env.RALLY_BROWSER_MOVED_PROBE, "utf8"));
+}
 clearTimeout(timer);
-finish(0, { codePage, after, firstDraw, probe, probes, reloaded });
+finish(0, { codePage, after, firstDraw, probe, probes, reloaded, moved });

@@ -3,7 +3,7 @@
 ```sh
 rally wait-green <PR> --repo <owner/repo>            # a pull request: its head is pinned at the start
 rally wait-green <full sha> --repo <owner/repo>      # a commit
-    [--head <full sha>] [--base main] [--check <name>]... [--timeout 1h] [--every 30s]
+    [--head <full sha>] [--base main] [--check <name>]... [--timeout 3h] [--every 30s]
 ```
 
 It waits until every check on the head has finished, then prints what each ended as and exits:
@@ -21,18 +21,13 @@ It waits until every check on the head has finished, then prints what each ended
 its first parent: GitHub's check runs and the commit statuses, such as ci-local's `local/check`. A hosted
 check there that isn't expected still counts: a red is red.
 
-**Which checks gate** (RAL-246). The hosted checks gate wherever the base has them: that's the merge gate,
-by the operator's ruling of 2026-12-17, and Actions' `check` stays the required check on the public
-repositories ([ci-local.md](ci-local.md)). There, ci-local's `local/*` statuses are reported but not waited
-for: the local runner queues every pull request behind one target directory, and a `local/check` has sat
-pending 40 minutes after the hosted checks passed (marshal#162). Where the base has nothing but `local/*`
-statuses (a private repository such as RootyRoopsDAW, whose workflows only run by hand), they are the gate and
-are waited for. `--check` names what gates, `local/*` included; a `local/*` it doesn't name is reported. The
-start line says when `local/*` is only reported. A reported `local/*` that finished red is never hidden:
-it's listed in `local_red`, with every reported one and its state in `reported_only`, and a line on
-standard error says "local/check failed on Murph; not the gate, but look: <address>", since a local red
-with the hosted checks green usually means something real the hosted runners don't exercise. If the
-operator makes the local checks the gate, the rule is `wait_green::gate`, in one place.
+**Which checks gate** (RAL-351). All of them: the hosted checks and ci-local's `local/*` statuses, those the base had
+and any on the head, so one still pending on the head is never passed over. Since 2026-12-21 the `local/*` statuses gate
+merges, by the operator's ruling, and GitHub still requires the hosted `check` on Rally. A wait can so last as long as
+the local queue. `--check` names what gates instead: a `local/*` it doesn't name is reported, not waited for. Those are
+listed in `reported_only`, and one that finished red also in `local_red`, with a line on standard error. From 12-18 to
+12-31 only the hosted checks gated (RAL-246), as the ruling of 12-17 had it, and on 12-31 a wait said green for Rally's
+pull request 442 while `local/check` was still running.
 
 A check that was `skipped` or `neutral` on the tip (and on its parent, if it's there too) isn't expected
 (RAL-238). A workflow that runs only on a push to the base, such as Marshal's release jobs, leaves a skipped
@@ -41,7 +36,9 @@ to its timeout, and left watchers polling for an hour (issue 1.39, 12-17). If su
 the head, it's still waited for.
 
 **Says when it gives up.** At the start it writes on standard error what it waits for and when it will
-give up ("gives up at HH:MM UTC, in N min"), so a watcher left running says how long it will hold.
+give up ("gives up at HH:MM UTC, in N min"), so a watcher left running says how long it will hold. That's 3 hours
+unless `--timeout` says otherwise (RAL-357): it was one, and on 2026-12-31 a wait on Rally's pull request 445 ran out behind
+six others in the local queue.
 
 **Observed, recording nothing.** It reads GitHub through `gh` and writes nothing to the ledger. A read that
 fails is tried again until the timeout, and the last failure is said as `last_read_failed`.
