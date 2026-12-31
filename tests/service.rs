@@ -2711,6 +2711,35 @@ fn a_submission_with_no_work_in_it_is_recorded_and_flagged() {
     let shown = read(&project, "watchman", &["show", "ABC-1"]);
     assert!(shown["detail"].get("no_work").is_none(), "{shown}");
     assert!(!digest("watchman").contains("NO WORK?"));
+
+    // Another team's way to it: it commits in a worktree of its own making, then submits the head of
+    // its first one, where nothing is left uncommitted.
+    let (first, second) = (
+        home.join("worktrees/app/team-2"),
+        project.with_file_name("second"),
+    );
+    for dir in [&first, &second] {
+        let at = dir.to_str().unwrap();
+        done(&project, &["worktree", "add", "-q", "--detach", at, "main"]);
+    }
+    run(
+        &project,
+        "watchman",
+        &["new-story", "ABC", "--title", title],
+    );
+    run(&first, "team-2", &["claim", "ABC-2", "--team", "team-2"]);
+    std::fs::write(second.join("hello.txt"), "hello from team-2\n").unwrap();
+    done(&second, &["add", "hello.txt"]);
+    done(&second, &["commit", "-q", "-m", "ABC-2: hello"]);
+    let head = run(&first, "team-2", &["head", "--local"]);
+    assert_eq!(head, format!("local:app@{start}"));
+    let args = ["submit", "ABC-2", "--team", "team-2", "--evidence", &head];
+    let said = read(&first, "team-2", &args);
+    let warning = said["diff"]["warning"].as_str().unwrap_or_default();
+    assert!(warning.contains(&flag["this commit ".len()..]), "{said}");
+    assert!(!warning.contains("in this folder"), "{said}");
+    let shown = read(&project, "watchman", &["show", "ABC-2"]);
+    assert_eq!(shown["detail"]["no_work"], flag, "{shown}");
 }
 
 /// RAL-277: in a project with no roadmap file, `rally next` picks from the ledger's own stories,

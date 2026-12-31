@@ -6299,7 +6299,8 @@ fn run(cli: Cli, command: Command) -> Result<String, Box<dyn std::error::Error>>
                 )?;
             }
             submit_diff = read_submit_diff(&evidence);
-            submit_local = rally::evidence::parse_local(&evidence).is_some();
+            submit_local = rally::evidence::parse_local(&evidence).is_some()
+                || !rally::merge_check::on_github(&std::env::current_dir()?);
             submission(&story, &team, &evidence, untested, false, part, of)
         }
         Command::Amend {
@@ -6321,7 +6322,8 @@ fn run(cli: Cli, command: Command) -> Result<String, Box<dyn std::error::Error>>
                 )?;
             }
             submit_diff = read_submit_diff(&evidence);
-            submit_local = rally::evidence::parse_local(&evidence).is_some();
+            submit_local = rally::evidence::parse_local(&evidence).is_some()
+                || !rally::merge_check::on_github(&std::env::current_dir()?);
             submission(&story, &team, &evidence, untested, true, part, of)
         }
         Command::Verify {

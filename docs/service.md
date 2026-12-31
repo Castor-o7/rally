@@ -128,7 +128,7 @@ lines were added by the default branch's own commits (first parent) in the last 
 squashed onto a newer main by a soft reset looks: it quietly reverts what landed meanwhile (0xF W11, issue 1.26).
 The CLI prints it, with a warning naming the files and the commits, whatever the service does.
 
-For `local:` evidence (RAL-365) the same diff is read against the repository's own default branch, with no fetch: the
+For `local:` evidence, and in a repository with no GitHub remote (RAL-365), the same diff is read against the repository's own default branch, with no fetch: the
 one its `init.defaultBranch` names, else `main`, else `master`, else the one checked out in the project's folder.
 
 **A commit with no work in it** (RAL-365). An agent whose commit fails can submit the commit it started from and say the

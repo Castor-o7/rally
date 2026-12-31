@@ -252,6 +252,8 @@ pub fn submission_diff(
     worktrees: Option<&Path>,
 ) -> Option<Result<SubmitDiff, String>> {
     let (read, commit) = match crate::evidence::parse(evidence) {
+        // An agent can make up an owner for a project that isn't on GitHub.
+        Ok((_, commit)) if !on_github(dir) => (local_submit_diff(dir, &commit), commit),
         Ok((repo, commit)) => (submit_diff(dir, &repo, &commit), commit),
         Err(_) => {
             let (_, commit) = crate::evidence::parse_local(evidence)?;
@@ -271,6 +273,14 @@ pub fn submission_diff(
         }));
     }
     Some(read)
+}
+
+/// Whether any remote of the checkout at `dir` is a GitHub repository.
+pub fn on_github(dir: &Path) -> bool {
+    let remotes = git_text(dir, &["remote"]).unwrap_or_default();
+    remotes
+        .lines()
+        .any(|remote| remote_repo(dir, remote).is_some())
 }
 
 /// The commit the team's worktree at `dir` was made at, from the first line of its own log of HEAD.
@@ -769,6 +779,10 @@ mod tests {
         let theirs = top.path().join("theirs");
         add(&theirs, &["team-1/APP-1"]);
         assert_eq!(said(&theirs, &local(&done)), None);
+
+        // With no GitHub remote, an owner that was made up.
+        assert_eq!(said(&work, &format!("owner/app@{on_main}")), main);
+        assert_eq!(said(&work, &format!("owner/app@{done}")), None);
 
         // On GitHub, a commit already on main.
         let bare = top.path().join("hub.git");
