@@ -72,7 +72,8 @@ Where you use Rally:
   alongside it.
   To fix a typo in the evidence while it's in review, `rally amend <STORY> --team <team> --evidence \"...\"`.
   Run it in a checkout of the repository: it prints the commit's diff against main, and warns when it mostly
-  deletes what main added lately, which is a branch reverting someone's merge. Fix that before anyone reads it.
+  deletes what main added lately, which is a branch reverting someone's merge, or changes no file, which is a
+  commit without your work. Fix that before anyone reads it.
 - **Verify someone else's work**, never your own: read it at a commit, then
   `rally verify <STORY> --commit <full commit> --note \"what you checked\"`, or
   `rally send-back <STORY> --note \"what's missing\" [--commit <full commit>]`.
