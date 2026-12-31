@@ -4847,8 +4847,22 @@ fn ledger_reader(
                 }
             }
         };
+        // What each role is told and is doing (RAL-367). Without it the page only leaves that out.
+        let roles = match &backend {
+            Backend::File(_) => backend
+                .read_value("/v1/roles", None, &Page::default(), |ledger, _| {
+                    rally::role::statements(ledger)
+                })
+                .unwrap_or_default(),
+            Backend::Service(pairing) => client::request(pairing, "GET", "/v1/roles", None, &[])
+                .ok()
+                .filter(|reply| reply.status == 200)
+                .and_then(|reply| reply_value(&reply).ok())
+                .unwrap_or_default(),
+        };
         Ok(json!({
             "rallies": rallies,
+            "roles": roles["roles"],
             "standings": standings,
             "inbox": inbox,
             "as_of": stories["as_of"],

@@ -77,6 +77,7 @@ pub fn lantern(
                      "not_started": local["not_started"][WATCHMAN]},
         "lamplighter": lamplighter(local, open, now_ms),
         "parts": parts(local),
+        "roles": roles(&ledger["roles"], local),
         "asks": asks,
         // The list the page was sent may stop short, so its counts would be too low.
         "incomplete": ledger["truncated"] == json!(true),
@@ -314,6 +315,27 @@ fn waiting_for_you(name: &str, local: &Value) -> Value {
                 .is_some_and(|n| n.eq_ignore_ascii_case(name))
         })
         .map_or(Value::Null, |agent| agent["waiting_for_you"].clone())
+}
+
+/// What each role is told and is doing (RAL-367), with the program that has it. `here`: the project Rally runs in, which
+/// an instruction given in it doesn't name.
+fn roles(told: &Value, local: &Value) -> Value {
+    let Some(told) = told.as_object() else {
+        return Value::Null;
+    };
+    let here = local["project"]
+        .as_str()
+        .and_then(|path| path.rsplit('/').next());
+    let all = told.iter().map(|(who, statement)| {
+        let agents = local["agents"].as_array().into_iter().flatten();
+        let agent = agents.filter(|agent| agent["name"] == **who).map(|agent| &agent["agent"]).next();
+        let row = json!({
+            "purpose": statement["purpose"], "agent": agent, "instructions": statement["instructions"],
+            "now": statement["now"], "since": statement["since"], "since_total": statement["since_total"],
+        });
+        (who.clone(), row)
+    });
+    json!({"here": here, "all": all.collect::<serde_json::Map<_, _>>()})
 }
 
 /// `check`: `fresh`, `late` while a rally is open, or `unknown`. After a rally closes nobody is asked

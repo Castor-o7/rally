@@ -106,12 +106,44 @@ pub fn statement(ledger: &Ledger, who: &str) -> Result<Value, String> {
         "authority": "An instruction here is an agent's note of what the person said. It approves nothing by itself.",
         "as_of": ledger.last_seq(),
         "role": who,
+        "purpose": purpose(&who),
         "instructions": instructions,
         "now": now.map(|now| json!({"seq": now.seq, "at_ms": now.at_ms, "status": now.status,
                                     "story": now.story, "note": now.note})),
         "since": since,
         "since_total": total,
     }))
+}
+
+/// The most teams [`statements`] tells of.
+const TEAMS_TOLD: usize = 40;
+
+/// The statements of the Watchman, the Lamplighter and the open rally's teams, by their names in lower case, for the
+/// dashboard (RAL-367).
+pub fn statements(ledger: &Ledger) -> Result<Value, String> {
+    let mut teams = std::collections::BTreeSet::new();
+    if let Some(rally) = ledger.open_rally() {
+        let ours = |id: &str| {
+            let prefix = id.split('-').next().unwrap_or_default();
+            rally
+                .projects
+                .iter()
+                .any(|p| p.eq_ignore_ascii_case(prefix))
+        };
+        let on_a_story = ledger.stories().iter().filter(|(id, _)| ours(id));
+        let holding = on_a_story.filter_map(|(_, story)| story.team.as_ref());
+        let named = rally.teams.iter().chain(holding);
+        teams.extend(named.map(|team| team.trim().to_lowercase()));
+    }
+    let names = ALONE.iter().map(|who| (*who).to_owned());
+    let teams = teams
+        .into_iter()
+        .filter(|who| !is_alone(who) && who != TEAMS && !who.is_empty());
+    let mut told = serde_json::Map::new();
+    for who in names.chain(teams.take(TEAMS_TOLD)) {
+        told.insert(who.clone(), statement(ledger, &who)?);
+    }
+    Ok(json!({"untrusted_text": UNTRUSTED_TEXT, "as_of": ledger.last_seq(), "roles": told}))
 }
 
 /// What others recorded after `seq` that `who` has to act on or know of.
@@ -218,7 +250,7 @@ pub fn text(
         team => whole(team),
     };
     let agent = agent.map(|agent| format!(" ({agent})")).unwrap_or_default();
-    let mut lines = vec![format!("{name}{agent}"), purpose(who).to_owned()];
+    let mut lines = vec![format!("{name}{agent}"), clean(&statement["purpose"])];
     let all = |what: &str| statement[what].as_array().cloned().unwrap_or_default();
     let instructions = all("instructions");
     if instructions.is_empty() {
@@ -439,6 +471,47 @@ mod tests {
             "{said}"
         );
         assert!(said.contains("- 1 May: \"wait for me[2J\""), "{said}");
+    }
+
+    /// RAL-367: the dashboard reads them all at once, each the same as `rally role` shows.
+    #[test]
+    fn the_dashboard_is_told_of_each_role_in_the_open_rally() {
+        let mut records = vec![
+            by("watchman", told("teams", "never touch the old API")),
+            by(
+                "old",
+                json!({"change": "team_state", "team": "old", "status": "working"}),
+            ),
+        ];
+        let names = |ledger: &Ledger| -> Vec<String> {
+            let all = statements(ledger).unwrap();
+            all["roles"].as_object().unwrap().keys().cloned().collect()
+        };
+        let ledger = Ledger::replay(&records).unwrap();
+        assert_eq!(names(&ledger), ["lamplighter", "watchman"]);
+        records.push(by(
+            "watchman",
+            json!({"change": "open_rally", "name": "r", "projects": ["APP"], "teams": ["Team-1"]}),
+        ));
+        records.push(by("watchman", json!({"change": "ready", "story": "APP-1"})));
+        records.push(by(
+            "team-2",
+            json!({"change": "claim", "story": "APP-1", "team": "team-2"}),
+        ));
+        let ledger = Ledger::replay(&records).unwrap();
+        assert_eq!(
+            names(&ledger),
+            ["lamplighter", "team-1", "team-2", "watchman"]
+        );
+        let all = statements(&ledger).unwrap();
+        assert_eq!(
+            all["roles"]["team-1"],
+            statement(&ledger, "team-1").unwrap()
+        );
+        assert_eq!(
+            all["roles"]["team-1"]["instructions"][0]["words"],
+            "never touch the old API"
+        );
     }
 
     /// An instruction gives no authority: whatever lists grants, or looks for one, doesn't get it as a grant.

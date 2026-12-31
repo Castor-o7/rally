@@ -420,6 +420,7 @@ fn router(
         .route("/v1/rallies", get(list_rallies))
         .route("/v1/rally/broadcast", post(rally_broadcast))
         .route("/v1/standings", get(list_standings))
+        .route("/v1/roles", get(role_statements))
         .route("/v1/roles/{name}", get(role_statement))
         .route("/v1/blockers", get(open_blockers))
         .route("/v1/track-records", get(list_track_records))
@@ -1607,6 +1608,18 @@ async fn list_standings(
     Query(query): Query<ReadQuery>,
 ) -> Response {
     view(service, identity, query, views::standings).await
+}
+
+/// What each role is told and is doing, for the dashboard (RAL-367).
+async fn role_statements(
+    State(service): State<Arc<Service>>,
+    Extension(identity): Extension<Identity>,
+    Query(query): Query<ReadQuery>,
+) -> Response {
+    view(service, identity, query, |ledger, _| {
+        crate::role::statements(ledger)
+    })
+    .await
 }
 
 /// What a role is told and is doing (RAL-353).

@@ -282,10 +282,68 @@ function pane(name, count, ...kids) {
   return h("section", "pane", h("h2", "", name, count === null ? null : h("span", "", String(count))), ...kids);
 }
 
+// What a role is told and is doing (RAL-367), as `rally role` says it. Read only.
+const clock = (ms) => new Date(ms).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
+const day = (ms) => new Date(ms).toLocaleDateString("en-GB", { day: "numeric", month: "long" });
+const at = (ms) => day(ms) === day(Date.now()) ? clock(ms) : day(ms) + ", " + clock(ms);
+const roleOf = (who) => { const roles = status.lantern && status.lantern.roles; return roles && roles.all[who.trim().toLowerCase()]; };
+const doing = (now) => now.note || (now.story ? now.status + " on " + now.story : now.status);
+let roleOpen = null;
+
+// A role's name, which opens what's on record for it; only a name when nothing could be read.
+function roleName(who, words) {
+  if (!roleOf(who)) return words;
+  const button = h("button", "role", words);
+  button.type = "button";
+  button.dataset.role = who.trim().toLowerCase();
+  button.setAttribute("aria-haspopup", "dialog");
+  button.addEventListener("click", () => { roleOpen = button.dataset.role; drawRole(); byId("role").showModal(); });
+  return button;
+}
+
+function drawRole() {
+  const role = roleOpen && roleOf(roleOpen), box = byId("role");
+  if (!role) { if (box.open) box.close(); return; }
+  const here = status.lantern.roles.here;
+  const name = { watchman: "The Watchman", lamplighter: "The Lamplighter" }[roleOpen] || roleOpen;
+  const title = h("h2", "", name + (role.agent ? " (" + role.agent + ")" : ""));
+  title.id = "role-name";
+  const close = h("button", "", "Close");
+  close.type = "button";
+  close.addEventListener("click", () => box.close());
+  const told = role.instructions.map((one) => h("li", "",
+    h("small", "", day(one.at_ms) + (one.project && one.project !== here ? ", in " + one.project : "")),
+    h("q", "", String(one.words)), one.relayed_by ? h("small", "", "(passed on by " + one.relayed_by + ")") : null));
+  const more = role.since_total - role.since.length;
+  const since = role.since.map((row) => h("li", "", String(row.what), " ", h("small", "", "(" + at(row.at_ms) + ")")));
+  const focused = box.contains(document.activeElement);
+  box.replaceChildren(h("header", "", title, close), h("p", "", String(role.purpose)),
+    h("h3", "", "Your instructions"), told.length ? h("ul", "told", ...told) : h("p", "", "None on record."),
+    ...(role.now ? [h("h3", "", "Now, as of " + at(role.now.at_ms)), h("p", "", String(doing(role.now)))]
+      : [h("h3", "", "In hand"), h("p", "", "Nothing noted yet.")]),
+    ...(since.length ? [h("h3", "", "Since then"),
+      h("ul", "", more > 0 ? h("li", "", more + " earlier things") : null, ...since)] : []));
+  if (focused) close.focus();
+}
+
+// The two roles that aren't teams, each with what it's doing.
+function drawRoles() {
+  const line = (who, name) => {
+    const role = roleOf(who);
+    return role && h("p", "", roleName(who, name), role.now ? h("span", "", String(doing(role.now))) : null,
+      role.now ? h("small", "", "as of " + at(role.now.at_ms)) : h("small", "", "Nothing noted yet"));
+  };
+  const lines = [line("watchman", "Watchman"), line("lamplighter", "Lamplighter")].filter(Boolean);
+  if (!lines.length) return null;
+  const box = h("div", "", ...lines);
+  box.id = "roles";
+  return box;
+}
+
 function drawTeams(data) {
   const list = h("ul", "", ...data.teams.map((team) => {
     const off = team.running === false;
-    const item = h("li", "team" + (off ? " off" : ""), h("b", "", String(team.name)),
+    const item = h("li", "team" + (off ? " off" : ""), h("b", "", roleName(String(team.name), String(team.name))),
       team.story ? h("p", "", h("span", "id", String(team.story)), String(nameOf(team.title) || "")) : h("p", "", "—"),
       h("div", "state", dot(off ? "var(--error)" : colourOf(team.state)), teamWords(team)));
     if (team.stopped && team.stopped.note) item.title = String(team.stopped.note);
@@ -626,12 +684,23 @@ function draw(force) {
     pane("Progress", null, data.total ? viewSwitch() : null, holder,
       table ? drawStories(data.goals) : data.total && named(data.goals) ? drawLegs(data.goals) : null), teams);
   page.id = "lantern";
-  byId("sky").replaceChildren(page);
+  const held = document.activeElement && document.activeElement.dataset ? document.activeElement.dataset.role : null;
+  const roles = drawRoles();
+  byId("sky").replaceChildren(...[roles, page].filter(Boolean));
+  if (held) focusRole(held);
+  if (byId("role").open) drawRole();
   middle(data, null);
   if (ring) wireRing(data, ring.segments);
   const again = focused && [...page.querySelectorAll("[data-id]")].find((item) => item.dataset.id === focused);
   if (again) again.focus();
 }
+
+// The names are drawn again while the statement is open, so the browser can't give the focus back by itself.
+function focusRole(who) {
+  const button = [...document.querySelectorAll("[data-role]")].find((one) => one.dataset.role === who);
+  if (button) button.focus();
+}
+byId("role").addEventListener("close", () => { focusRole(roleOpen); roleOpen = null; });
 
 // How many stories are in each state, and what each fill in the ring means.
 function drawKey(data) {

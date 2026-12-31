@@ -621,11 +621,12 @@ fn no_older_sessions(home: &Home, tmux: &Tmux) -> Result<(), String> {
 pub fn status(home: &Home) -> Result<Value, String> {
     let sessions = Tmux::new(home)?.sessions()?;
     let settings = Settings::load(home).ok().map(Option::unwrap_or_default);
+    let program = |who: &str| Some(settings.as_ref()?.agent_of(who).ok()?.name().to_owned());
     let to_begin_again = |who: &str| settings.as_ref()?.agent_of(who).ok()?.to_begin_again();
     let agents: Vec<Value> = sessions
         .iter()
         .map(|s| {
-            json!({"name": s.name, "ok": !s.dead,
+            json!({"name": s.name, "agent": program(&s.name), "ok": !s.dead,
                    "never_began": s.dead && s.name == WATCHMAN && yet_to_begin(home),
                    "to_begin_again": to_begin_again(&s.name),
                    "waiting_for_you": stopped_at(home, s, now_ms()),

@@ -5229,3 +5229,160 @@ fn the_page_answers_a_question_through_the_dashboards_own_pairing() {
         "{all}"
     );
 }
+
+/// RAL-367: the page shows what `rally role` does, for a role with instructions, one with nothing, and one whose
+/// priorities are older than what came since. The words are the agents', so none of them is markup.
+#[test]
+fn each_role_s_name_opens_what_it_is_told_and_is_doing() {
+    let Some(chrome) = browser() else { return };
+    let viewer = start_after("[]", None, 60, |db, dir| {
+        let write = |who: &str, args: &[&str]| {
+            let out = on(db, dir)
+                .args(["--credential", "a1", "--as", who])
+                .args(args)
+                .output()
+                .unwrap();
+            let why = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "{args:?}: {why}");
+        };
+        let told = |scope: &str, words: &str| {
+            let what = [
+                "grant", "--team", "watchman", "--scope", scope, "--direct", "--note", words,
+            ];
+            write("watchman", &what);
+        };
+        write(
+            "watchman",
+            &[
+                "open-rally",
+                "--name",
+                "Launch",
+                "--project",
+                "APP",
+                "--team",
+                "team-1",
+                "--team",
+                "team-2",
+            ],
+        );
+        for (story, team) in [("APP-1", "team-1"), ("APP-2", "team-2")] {
+            write("watchman", &["ready", story]);
+            write(team, &["claim", story, "--team", team]);
+        }
+        told(
+            "instruction",
+            "merge everything once it's <b>checked</b>, but ask me before a release",
+        );
+        told("instruction in shop", "never on a Friday");
+        write(
+            "watchman",
+            &[
+                "team-state",
+                "watchman",
+                "working",
+                "--note",
+                "checking APP-7 from team-1; then the release notes",
+            ],
+        );
+        write(
+            "team-1",
+            &[
+                "block",
+                "--team",
+                "team-1",
+                "--on-team",
+                "watchman",
+                "--story",
+                "APP-1",
+                "--note",
+                "which port?",
+            ],
+        );
+    });
+    let probe = r##"(async () => {
+        const wait = async (test, what) => {
+            const until = Date.now() + 20000;
+            while (!test()) {
+                if (Date.now() > until) throw new Error("never: " + what);
+                await new Promise((r) => setTimeout(r, 20));
+            }
+        };
+        await wait(() => document.querySelector("#roles") && document.querySelector("#teams"), "the roles");
+        const box = document.querySelector("#role");
+        const names = [...document.querySelectorAll("[data-role]")];
+        const seen = { names: names.map((one) => one.textContent), line: document.querySelector("#roles span").textContent };
+        const open = (who) => {
+            document.querySelector(`[data-role="${who}"]`).click();
+            const lines = [...box.querySelectorAll("h2, h3, p, li")].map((one) => one.textContent);
+            return lines.map((line) => line.replace(/\d\d:\d\d/g, "TIME").replace(day(Date.now()), "DAY"));
+        };
+        seen.watchman = open("watchman");
+        seen.markup = box.querySelector("b") !== null;
+        seen.modal = box.matches(":modal");
+        // Drawn again while it's open, and closed: the focus goes back to the name.
+        draw(true);
+        seen.still = box.open;
+        box.querySelector("button").click();
+        await wait(() => document.activeElement.dataset.role, "the focus");
+        seen.back = [box.open, document.activeElement.dataset.role];
+        seen.team = open("team-2");
+        box.close();
+        // A service too old to say: the names are only names.
+        status.lantern = { ...status.lantern, roles: null };
+        draw(true);
+        seen.old = [document.querySelectorAll("[data-role]").length, document.querySelector("#roles"), document.querySelector("#teams b").textContent];
+        return seen;
+    })()"##;
+    let (ok, seen, stderr) = run_browser_env(
+        &viewer,
+        &chrome,
+        Some(probe),
+        None,
+        None,
+        &[("RALLY_BROWSER_PAGE", "/")],
+    );
+    assert!(ok, "{seen}\n{stderr}");
+    let seen = &seen["probe"];
+    assert_eq!(
+        seen["names"],
+        json!(["Watchman", "Lamplighter", "team-1", "team-2"]),
+        "{seen}"
+    );
+    assert_eq!(
+        seen["line"],
+        "checking APP-7 from team-1; then the release notes"
+    );
+    assert_eq!(
+        seen["watchman"],
+        json!([
+            "The Watchman",
+            "Talks with you, splits the work, starts the teams, checks what they finish and reports.",
+            "Your instructions",
+            "DAYmerge everything once it's <b>checked</b>, but ask me before a release",
+            "DAY, in shopnever on a Friday",
+            "Now, as of TIME",
+            "checking APP-7 from team-1; then the release notes",
+            "Since then",
+            "team-1 waits for the watchman on APP-1 (TIME)"
+        ]),
+        "{seen}"
+    );
+    assert_eq!(
+        (&seen["markup"], &seen["modal"], &seen["still"]),
+        (&json!(false), &json!(true), &json!(true))
+    );
+    assert_eq!(seen["back"], json!([false, "watchman"]));
+    assert_eq!(
+        seen["team"],
+        json!([
+            "team-2",
+            "Does the stories the Watchman gives it, in its own copy of the project.",
+            "Your instructions",
+            "None on record.",
+            "In hand",
+            "Nothing noted yet."
+        ]),
+        "{seen}"
+    );
+    assert_eq!(seen["old"], json!([0, null, "team-1"]));
+}

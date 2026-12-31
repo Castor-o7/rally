@@ -78,6 +78,26 @@ ul { list-style: none; padding: 0; }
 .legs .name { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .legs .n, .legs .of { font-variant-numeric: tabular-nums; }
 
+/* The Watchman's and the Lamplighter's lines, and what each role is told and is doing (RAL-367). */
+#roles { margin-bottom: 12px; background: var(--base-200); border: 1px solid var(--border); border-radius: var(--radius-lg); }
+#roles p { display: flex; align-items: baseline; gap: 12px; padding: 8px 12px; border-bottom: 1px solid var(--border); }
+#roles p:last-child { border-bottom: 0; }
+#roles span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#roles small { flex: none; font-size: 12px; color: var(--text-2); }
+button.role { flex: none; min-height: 0; padding: 0; border: 0; background: none; color: var(--text); font: 500 12px/1.55 var(--mono); text-align: left; text-decoration: underline; text-decoration-color: var(--border-strong); text-underline-offset: 3px; overflow-wrap: anywhere; }
+button.role:hover { color: var(--primary); }
+#roles button.role { width: 90px; }
+#role { width: min(560px, calc(100vw - 24px)); max-height: 80vh; margin: 10vh auto auto; padding: 16px; overflow: auto; color: var(--text); background: var(--base-200); border: 1px solid var(--border-strong); border-radius: var(--radius-lg); }
+#role::backdrop { background: rgb(0 0 0 / 0.5); }
+#role header { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin-bottom: 8px; padding: 0; border: 0; background: none; }
+#role h2 { font-size: 14px; }
+#role h3 { margin: 16px 0 4px; font-size: 12px; color: var(--text-2); }
+#role p, #role li { overflow-wrap: anywhere; }
+#role li { padding: 4px 0; }
+#role .told small { margin-right: 8px; }
+#role q { white-space: pre-line; }
+#role small { font-size: 12px; color: var(--text-2); }
+
 .columns-head, .team { display: grid; grid-template-columns: minmax(90px, 1fr) minmax(0, 2.4fr) minmax(110px, 1.2fr); gap: 12px; padding: 8px 12px; border-bottom: 1px solid var(--border); }
 .columns-head { padding: 6px 12px; font-size: 10px; font-weight: 600; letter-spacing: 0.06em; text-transform: uppercase; color: var(--text-2); }
 .team:last-child { border-bottom: 0; }
