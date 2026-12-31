@@ -63,7 +63,9 @@ done
 # A rally.fish of the person's own stays as it is, through both.
 mkdir -p "$HOME/for-own/.config/fish/conf.d"
 echo "# mine" >"$HOME/for-own/.config/fish/conf.d/rally.fish"
-env HOME="$HOME/for-own" SHELL="$(command -v fish)" sh /p/install.sh "$archive" | grep -q "a file of your own" || fail "it didn't say that a rally.fish was left alone"
+# Read whole: grep -q would stop at its line, and the installer would fail at the next one it prints.
+said=$(env HOME="$HOME/for-own" SHELL="$(command -v fish)" sh /p/install.sh "$archive")
+[[ $said == *"a file of your own"* ]] || fail "it didn't say that a rally.fish was left alone"
 env HOME="$HOME/for-own" sh "$HOME/for-own/.local/share/rally/uninstall.sh" >/dev/null
 [ "$(cat "$HOME/for-own/.config/fish/conf.d/rally.fish")" = "# mine" ] || fail "a rally.fish that isn't ours was changed"
 new_shell 'command -v rally' | grep -q "$HOME/.local/bin/rally" || fail "a new terminal doesn't find rally"
