@@ -678,6 +678,17 @@ impl Asking<'_> {
             return Ok(None);
         };
         settings.allow_network_and_git = Some(allow);
+        if allow && agent.asks_to_trust() {
+            // Until then its sandbox is read-only, and it refuses the folders: see `launch::ensure`.
+            say(
+                self.out,
+                &format!(
+                    "The first time in a new folder, {name} asks whether you trust it. After you say yes, type\n\
+                     `rally stop` and then `rally`, once: only then can the Watchman use git there. A session whose\n\
+                     access changes starts a new conversation.\n\n"
+                ),
+            )?;
+        }
         if !allow {
             let git = here.git.clone();
             let git = git.unwrap_or_else(|| "/path/to/your/project/.git".into());
@@ -1381,6 +1392,10 @@ mod tests {
         let (yes, out) = ask(None, "2\n\n\n\n");
         assert_eq!(allowed(&yes.settings), Some(true));
         assert!(!out.contains("limits stay as they are"), "{out}");
+        let once = "The first time in a new folder, Codex asks whether you trust it. After you say yes, type\n\
+             `rally stop` and then `rally`, once: only then can the Watchman use git there. A session whose\n\
+             access changes starts a new conversation.\n";
+        assert!(out.contains(once), "{out}");
         for typed in ["2\n\n\nq\n", "2\n\n\n"] {
             let (stopped, _) = ask(None, typed);
             assert!(!stopped.finished);
@@ -1395,6 +1410,7 @@ mod tests {
              \"/p/app/.git/worktrees/team-1\",\n      \"/p/app/.git/worktrees/team-2\",\n      \
              \"/p/app/.git/worktrees/watchman\",\n    ]\n";
         assert!(out.contains(shown), "{out}");
+        assert!(!out.contains(once), "{out}");
         let (still, out) = ask(Some(no.settings), "\n\n\n\n");
         assert_eq!(allowed(&still.settings), Some(false), "Enter keeps a no");
         assert!(out.contains("Enter = no > "), "{out}");
