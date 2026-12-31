@@ -1,0 +1,86 @@
+/* What every page shares (RAL-340): the palette, type, page header and controls. src/web.rs puts this file
+   before each page's own stylesheet. The sign-in page serves it to anyone who can reach the viewer, so
+   nothing private goes in it.
+
+   The values are those of pulse-leptos-ui 0.16.5 (src/tokens.rs; MIT, "Copyright (c) 2019 aler9" in its LICENSE), its oklch
+   colours written as sRGB hex. Pulse is dark only, so the light values are Rally's own: the same hues,
+   darkened until text meets WCAG AA. A change of palette is a change to these two blocks. */
+:root {
+  color-scheme: dark;
+  --base-100: #06070a; --base-150: #0b0c0f; --base-200: #101114; --base-250: #17181b; --base-300: #1e1f22;
+  --text: #e6e8ec; --text-2: #9d9ea2; --text-3: #85868a;
+  --border: rgba(255, 255, 255, 0.07); --border-strong: rgba(255, 255, 255, 0.14); --hover: rgba(255, 255, 255, 0.06);
+  --primary: #00c5c6; --success: #00c734; --warning: #e68d00; --error: #ff5b59; --info: #27a8ff;
+  /* A story's state, the same on every page (RAL-91). A roadmap tick isn't a state, so it has its own. */
+  --s-verified: #00c734; --s-in_review: #e68d00; --s-sent_back: #ff5b59; --s-claimed: #27a8ff; --s-ready: #67696c;
+  --ticked: #9d9ea2;
+  --sans: system-ui, -apple-system, "Segoe UI", sans-serif;
+  --mono: ui-monospace, "SF Mono", "Fira Code", "Cascadia Code", monospace;
+  --radius-sm: 4px; --radius-md: 6px; --radius-lg: 8px;
+}
+@media (prefers-color-scheme: light) {
+  :root {
+    color-scheme: light;
+    --base-100: #f4f5f7; --base-150: #f9fafb; --base-200: #ffffff; --base-250: #f6f7f9; --base-300: #e5e6e9;
+    --text: #191a1d; --text-2: #515256; --text-3: #65666a;
+    --border: rgba(0, 0, 0, 0.1); --border-strong: rgba(0, 0, 0, 0.2); --hover: rgba(0, 0, 0, 0.04);
+    --primary: #007070; --success: #167b26; --warning: #9a5a00; --error: #c21725; --info: #0067bd;
+    --s-verified: #167b26; --s-in_review: #9a5a00; --s-sent_back: #c21725; --s-claimed: #0067bd; --s-ready: #85868a;
+    --ticked: #515256;
+  }
+}
+*, *::before, *::after { box-sizing: border-box; }
+html { background: var(--base-100); }
+body { margin: 0; color: var(--text); font: 13px/1.45 var(--sans); -webkit-font-smoothing: antialiased; }
+h1, h2, h3, h4, p, ul { margin: 0; }
+h1, h2, h3, h4 { font-weight: 600; }
+a { color: var(--primary); text-decoration: none; }
+a:hover { text-decoration: underline; }
+code { font-family: var(--mono); font-size: 12px; }
+:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; border-radius: var(--radius-sm); }
+[hidden] { display: none !important; }
+
+/* The page header: the product, the views, the rally, and on the right what's running. */
+body > header {
+  display: flex; align-items: center; gap: 4px 16px; min-height: 48px; padding: 0 16px;
+  background: var(--base-200); border-bottom: 1px solid var(--border);
+}
+.brand { font-size: 13px; font-weight: 600; }
+nav { display: flex; gap: 2px; }
+nav a {
+  position: relative; display: inline-flex; align-items: center; min-height: 32px; padding: 4px 8px;
+  border-radius: var(--radius-md); color: var(--text-2); font-weight: 500;
+}
+nav a:hover { color: var(--text); background: var(--hover); text-decoration: none; }
+nav a[aria-current] { color: var(--primary); }
+nav a[aria-current]::after { content: ""; position: absolute; inset: auto 8px 0; height: 2px; background: var(--primary); }
+
+button {
+  min-height: 28px; padding: 0 12px; border: 1px solid var(--border-strong); border-radius: var(--radius-md);
+  background: transparent; color: var(--text); font: 500 12px/1 var(--sans); cursor: pointer;
+}
+button:hover:not(:disabled) { background: var(--hover); }
+button.primary { color: var(--primary); border-color: var(--primary); }
+button:disabled { opacity: 0.5; cursor: default; }
+textarea, input[type="number"] {
+  padding: 8px 12px; background: var(--base-150); color: var(--text); border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md); font: 13px/1.5 var(--sans);
+}
+
+/* A state as a dot; the word is always beside it. */
+.dot { display: inline-block; flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--text-3); }
+.badge {
+  display: inline-block; padding: 0 4px; border-radius: var(--radius-sm); background: var(--base-300);
+  color: var(--text-2); font: 600 10px/1.6 var(--sans); letter-spacing: 0.06em; text-transform: uppercase;
+}
+.badge.urgent { color: var(--error); }
+@media (max-width: 700px) {
+  body > header { flex-wrap: wrap; padding: 8px 12px; }
+}
+@media (pointer: coarse) {
+  button, nav a { min-height: 44px; }
+  textarea, input[type="number"] { font-size: 16px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation: none !important; transition: none !important; }
+}

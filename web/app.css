@@ -1,537 +1,194 @@
-/* RAL-115: the viewer's "modern sci-fi magitech" look (docs/ideals.md, P6 to P10).
-   Styling is free to be expressive, but meaning colours are not: every state colour and --ticked keep
-   the exact values RAL-91's browser test reads, in both schemes, and provenance labels stay legible.
-   Everything here is same-origin, as the page's CSP requires: no web fonts, no images from elsewhere. */
-:root {
-  color-scheme: light;
-  /* The page itself is solid black in both schemes. Panels keep each scheme's own
-     colours. --text and --text-2 are the colours of whatever a piece of text sits on: the page's
-     (--on-page) by default, and a surface's (--surface-text) inside anything with a surface background
-     (see "Surfaces" below). So text straight on the black page stays legible in the light scheme too,
-     wherever app.js draws it. */
-  --page: #000;
-  --on-page: #e9ebff;
-  --on-page-2: #a3a8c9;
-  --surface: rgba(255, 255, 255, 0.86);
-  --surface-solid: #fbfcff;
-  --surface-text: #0c0f1d;
-  --surface-text-2: #4a5068;
-  --text: var(--on-page);
-  --text-2: var(--on-page-2);
-  /* The accents as text: readable on the black page, and on a surface (RAL-313). */
-  --link: #9d86ff;
-  --accent: #00a6c8;
-  --surface-link: #5a3cf0;
-  --surface-accent: #006074;
-  --line: #d6dbea;
-  --track: #e2e6f1;
-  /* A ticked box in a roadmap (RAL-91). A tick isn't a ledger state, so it has a neutral colour of its
-     own: never Verified's green, nor Ready's blue. */
-  --ticked: #5f5e59;
-  --s-ready: #2a78d6;
-  --s-claimed: #eb6834;
-  --s-in_review: #eda100;
-  --s-verified: #1baf7a;
-  --s-sent_back: #e87ba4;
-  --good: #006a00;
-  --bad: #c92f2e;
-  /* The arcane accents: decoration only, never a meaning. */
-  --arc-1: #6a4cff;
-  --arc-2: #00a6c8;
-  --arc-glow: rgba(106, 76, 255, 0.16);
-  --edge: rgba(106, 76, 255, 0.28);
-  --shadow: 0 1px 2px rgba(20, 24, 60, 0.06), 0 8px 28px rgba(40, 40, 120, 0.08);
-  --sans: "Inter", "Segoe UI Variable", "Segoe UI", system-ui, -apple-system, sans-serif;
-  --mono: "JetBrains Mono", "Fira Code", "SF Mono", ui-monospace, "Cascadia Mono", monospace;
-}
-@media (prefers-color-scheme: dark) {
-  :root {
-    color-scheme: dark;
-    --page: #000;
-    --surface: rgba(17, 19, 38, 0.86);
-    --surface-solid: #10122a;
-    --surface-text: #e9ebff;
-    --surface-text-2: #a3a8c9;
-    --line: #262a4d;
-    --track: #1a1d38;
-    --ticked: #a6a59c;
-    --s-ready: #3987e5;
-    --s-claimed: #d95926;
-    --s-in_review: #c98500;
-    --s-verified: #199e70;
-    --s-sent_back: #d55181;
-    --good: #4cb04c;
-    --bad: #e66767;
-    --arc-1: #9d86ff;
-    --arc-2: #3fe0ff;
-    --accent: #3fe0ff;
-    --surface-link: #9d86ff;
-    --surface-accent: #3fe0ff;
-    --arc-glow: rgba(140, 110, 255, 0.28);
-    --edge: rgba(150, 125, 255, 0.34);
-    --shadow: 0 1px 0 rgba(255, 255, 255, 0.03) inset, 0 10px 40px rgba(0, 0, 0, 0.45);
-  }
-}
-* { box-sizing: border-box; }
-html { background: var(--page); }
-body {
-  position: relative;
-  margin: 0 auto;
-  max-width: 1200px;
-  padding: 28px 16px 64px;
-  /* The page colour is on html, so the field behind (body::before) shows through the column too. */
-  background: transparent;
-  color: var(--text);
-  font: 15px/1.5 var(--sans);
-  -webkit-font-smoothing: antialiased;
-}
-/* The field behind everything: solid black, fixed to the window. */
-body::before {
-  content: "";
-  position: fixed;
-  inset: 0;
-  z-index: -1;
-  pointer-events: none;
-  /* Its own layer, painted once: scrolling moves the page over it rather than repainting it (RAL-118). */
-  will-change: transform;
-  background: var(--page);
-}
-/* Surfaces: text on anything with its own background takes the scheme's surface colours, not the
-   page's (RAL-137). A new kind of surface belongs in this list. */
-.panel, .roadmap, .freshness, .label, .summary, .past-form input {
-  --text: var(--surface-text);
-  --text-2: var(--surface-text-2);
-  --link: var(--surface-link);
-  --accent: var(--surface-accent);
-  color: var(--text);
-}
-::selection { background: var(--arc-glow); }
-a { color: var(--link); text-decoration-color: var(--edge); text-underline-offset: 3px; }
-a:hover { text-decoration-color: currentColor; }
-:focus-visible { outline: 2px solid var(--arc-2); outline-offset: 2px; border-radius: 4px; }
-
-header {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: space-between;
-  align-items: center;
-  gap: 12px 24px;
-  margin-bottom: 8px;
-  padding-bottom: 18px;
-  border-bottom: 1px solid var(--line);
-  border-image: linear-gradient(90deg, var(--arc-1), var(--arc-2) 40%, transparent) 1;
-}
-.brand { display: flex; align-items: center; gap: 14px; min-width: 0; }
-.sigil { position: relative; flex: none; width: 46px; height: 46px; color: var(--arc-1); }
-/* Each ring is its own <svg> box, so turning it is a compositor transform: no repaint, no style work per
-   frame, and no filter on anything that moves (RAL-118). The rings are still while nothing changes, and
-   turn once when a new record arrives (RAL-138's cue-arrive), so the sigil moves when the ledger does. */
-.sigil svg { position: absolute; inset: 0; width: 100%; height: 100%; }
-.sigil .ring-inner { color: var(--arc-2); }
-.sigil.cue-arrive .ring-outer { animation: cue-turn 2.4s cubic-bezier(0.2, 0.7, 0.2, 1) 1; }
-.sigil.cue-arrive .ring-inner { animation: cue-turn 2.4s cubic-bezier(0.2, 0.7, 0.2, 1) 1 reverse; }
-.eyebrow {
-  margin: 0 0 2px;
-  font: 600 10.5px/1 var(--mono);
-  letter-spacing: 0.22em;
-  text-transform: uppercase;
-  color: var(--accent);
-}
-nav { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
-nav a { padding: 3px 12px; border: 1px solid var(--edge); border-radius: 20px; font-size: 14px; text-decoration: none; }
-nav a:hover, nav a[aria-current] { border-color: var(--link); }
-nav a[aria-current] { color: var(--text); }
-h1 {
-  margin: 0;
-  font: 700 30px/1.25 var(--sans); /* Room for the y: the text is clipped to its box. */
-  letter-spacing: 0.04em;
-  background: linear-gradient(100deg, var(--text) 30%, var(--arc-1) 70%, var(--arc-2));
-  -webkit-background-clip: text;
-  background-clip: text;
-  color: transparent;
-}
-h2 {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  margin: 36px 0 4px;
-  font: 600 13px/1.3 var(--mono);
-  letter-spacing: 0.18em;
-  text-transform: uppercase;
-  color: var(--text);
-}
-/* A rune before each section's name, and a fading rule after it. */
-h2::before {
-  content: "";
-  flex: none;
-  width: 8px;
-  height: 8px;
-  transform: rotate(45deg);
-  border: 1px solid var(--arc-2);
-  background: var(--arc-glow);
-  box-shadow: 0 0 8px var(--arc-2);
-}
-/* The rule is a measure: a fading line with ticks under it, like an instrument's scale (RAL-142). */
-h2::after {
-  content: "";
-  flex: 1;
-  height: 5px;
-  background:
-    linear-gradient(90deg, var(--edge), transparent) 0 0 / 100% 1px no-repeat,
-    repeating-linear-gradient(90deg, var(--edge) 0 1px, transparent 1px 14px) 0 0 / 100% 100% no-repeat;
-  mask: linear-gradient(90deg, #000, transparent 70%);
-}
-h3 { margin: 0; font-size: 14px; font-weight: 650; letter-spacing: 0.01em; }
-p { margin: 0; }
-.muted { color: var(--text-2); font-size: 13px; }
-
-/* Panels are smoked glass, edged in light, with corner brackets like a heads-up display. No
-   backdrop-filter: a blur under every panel was recomputed on every scrolled frame (RAL-118). */
+/* The Details page and the pages under it: a story, a project, a past record (RAL-340). base.css comes before this.
+   Everything is same-origin, as the page's CSP requires: no web fonts, no images from elsewhere.
+   Nothing moves at rest. A change tints what changed for a moment (RAL-138), and that's all. */
+h1 { font-size: 13px; font-weight: 500; color: var(--text-2); }
+main, #focus-note, #provenance { max-width: 1280px; margin: 0 auto; padding: 0 16px; }
+main > section { margin-top: 20px; }
+h2 { font-size: 14px; line-height: 1.4; }
+h3 { font-size: 13px; }
+.muted { color: var(--text-2); font-size: 12px; }
 .panel, .roadmap {
-  position: relative;
-  margin-top: 12px;
-  padding: 18px;
-  background: var(--surface);
-  border: 1px solid var(--line);
-  border-radius: 12px;
-  box-shadow: var(--shadow);
-  transition: border-color 0.25s ease, box-shadow 0.25s ease;
+  margin-top: 8px; padding: 12px 16px; background: var(--base-200); border: 1px solid var(--border); border-radius: var(--radius-lg);
 }
-.panel::before, .roadmap::before, .panel::after, .roadmap::after {
-  content: "";
-  position: absolute;
-  width: 14px;
-  height: 14px;
-  pointer-events: none;
-  border-color: var(--arc-2);
-  border-style: solid;
-  opacity: 0.7;
-}
-.panel::before, .roadmap::before { top: -1px; left: -1px; border-width: 1px 0 0 1px; border-top-left-radius: 12px; }
-.panel::after, .roadmap::after { right: -1px; bottom: -1px; border-width: 0 1px 1px 0; border-bottom-right-radius: 12px; }
-.roadmap:hover, .panel:hover { border-color: var(--edge); box-shadow: var(--shadow), 0 0 0 1px var(--arc-glow), 0 0 32px var(--arc-glow); }
-
-/* RAL-142: the ambient outlines. Each panel's edge (app.js `framed`) is a clipped box over the panel's
-   border, and two thin lights run along it: one along the top edge, one back along the bottom, out of
-   phase. Each light is a small box of its own that only translates and fades, so the compositor moves
-   it without the page repainting (RAL-118); the whole page's motion while nothing changes is these.
-   It's the one exception to RAL-138's "nothing animates while nothing changes", agreed with the
-   watchman for this story, and it stops under prefers-reduced-motion. When something in the panel
-   changes (a story's state, a new record on the board), both lights make one fast, bright pass in the
-   colour of the change (--cue, set with setProperty as the CSP needs), then the ambient run resumes. */
-.edge {
-  position: absolute;
-  inset: -1px;
-  overflow: hidden;
-  border-radius: 12px;
-  pointer-events: none;
-}
-.edge::before, .edge::after {
-  content: "";
-  position: absolute;
-  left: 0;
-  width: 28%;
-  height: 1px;
-  background: linear-gradient(90deg, transparent, var(--arc-2) 50%, transparent);
-  box-shadow: 0 0 6px var(--arc-2);
-  opacity: 0.85;
-  will-change: transform;
-  /* In steps, not continuously: the compositor draws a frame only when a light moves, so this runs
-     at 20 frames a second rather than 60, a third of the cost, and the 6-pixel steps of a soft light
-     read as a shimmer. Measured in the PR for RAL-142. */
-  animation: edge-run 9s steps(180) infinite;
-}
-.edge::before { top: 0; }
-.edge::after { bottom: 0; background: linear-gradient(90deg, transparent, var(--arc-1) 50%, transparent); box-shadow: 0 0 6px var(--arc-1); animation-direction: reverse; animation-delay: -4.5s; }
-/* 357.14% of a light's own width (28%) is the panel's width, so the light leaves at the far edge. */
-@keyframes edge-run {
-  from { transform: translateX(-100%); }
-  to { transform: translateX(357.14%); }
-}
-.cue-sweep > .edge::before, .cue-sweep > .edge::after {
-  background: linear-gradient(90deg, transparent, var(--cue, var(--arc-2)) 50%, transparent);
-  box-shadow: 0 0 8px var(--cue, var(--arc-2));
-  animation: edge-run 1.2s cubic-bezier(0.2, 0.7, 0.2, 1) 1;
-}
-.cue-sweep > .edge::after { animation-direction: reverse; animation-delay: 0s; }
-
-/* A faint sheen along each panel's top, like light on glass: still, so it costs nothing. */
-.panel, .roadmap { background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.05), transparent 36px); }
 .roadmap-head { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; }
-.roadmap-head h3 a, .roadmap-head a { font-size: 15px; text-decoration: none; }
-.roadmap-head > :last-child { font: 600 11px var(--mono); letter-spacing: 0.14em; color: var(--text-2); }
-.figure { margin-top: 14px; }
-.figure-label { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 2px 12px; font-size: 13px; }
-.figure-label strong { font: 600 12.5px var(--mono); font-variant-numeric: tabular-nums; }
-.bar {
-  display: flex;
-  gap: 2px;
-  height: 8px;
-  margin-top: 6px;
-  background: var(--track);
-  border-radius: 4px;
-  overflow: hidden;
-  box-shadow: inset 0 0 0 1px var(--line);
-}
-/* Every fill says what it is (RAL-91): a tick, or a story state from the classes below. The sheen is a
-   shadow, never a background, so a fill's colour is exactly its meaning's. */
-.bar > div { min-width: 2px; box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.28); transition: flex-grow 0.6s ease; }
+.roadmap-head > :last-child { font: 12px var(--mono); }
+.group { margin-top: 20px; }
+.group:first-child, .panel > .figure:first-child { margin-top: 0; }
+.standings { margin-top: 16px; }
+#story-page > p:last-child { margin-top: 12px; }
+
+/* A bar over counts. Every fill says what it is (RAL-91): a tick, or a story's state. */
+.figure { margin-top: 12px; }
+.figure-label { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 2px 12px; font-size: 12px; }
+.figure-label strong { font-weight: 600; font-variant-numeric: tabular-nums; }
+.bar { display: flex; gap: 2px; height: 6px; margin-top: 6px; background: var(--base-300); border-radius: 3px; overflow: hidden; }
+.bar.tall { height: 8px; }
+.bar > div { min-width: 2px; }
 .ticked { background: var(--ticked) !important; }
-.bar > div:last-child { border-radius: 0 4px 4px 0; }
-.bar.tall { height: 14px; }
-.sections { margin-top: 12px; font-size: 13px; }
-summary { cursor: pointer; color: var(--text-2); }
-summary:hover { color: var(--arc-1); }
-.section-row { display: grid; grid-template-columns: minmax(0, 1fr) 96px 64px; gap: 12px; align-items: center; padding: 4px 0; }
-.section-row .bar { margin: 0; }
-.section-row span:last-child { text-align: right; font: 12px var(--mono); font-variant-numeric: tabular-nums; }
-.section-name { overflow-wrap: anywhere; }
-.source { margin-top: 12px; overflow-wrap: anywhere; }
-.warning { color: var(--bad); font-weight: 600; }
-.good { color: var(--good); font-weight: 600; text-shadow: 0 0 12px color-mix(in srgb, var(--good) 40%, transparent); }
-.legend { display: flex; flex-wrap: wrap; gap: 4px 16px; margin-top: 8px; font-size: 13px; }
-.legend i { display: inline-block; width: 10px; height: 10px; margin-right: 6px; border-radius: 2px; vertical-align: -1px; }
 .s-ready { background: var(--s-ready) !important; }
 .s-claimed { background: var(--s-claimed) !important; }
 .s-in_review { background: var(--s-in_review) !important; }
 .s-verified { background: var(--s-verified) !important; }
 .s-sent_back { background: var(--s-sent_back) !important; }
-.table-wrap { overflow-x: auto; }
-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.legend { display: flex; flex-wrap: wrap; gap: 4px 16px; margin-top: 6px; font-size: 12px; color: var(--text-2); }
+.legend i { display: inline-block; width: 6px; height: 6px; margin-right: 6px; border-radius: 50%; vertical-align: 2px; }
+.sections { margin-top: 12px; font-size: 12px; }
+summary { cursor: pointer; color: var(--text-2); }
+summary:hover { color: var(--text); }
+.section-row { display: grid; grid-template-columns: minmax(0, 1fr) 96px 64px; gap: 12px; align-items: center; padding: 4px 0; }
+.section-row .bar { margin: 0; }
+.section-row span:last-child { text-align: right; font-variant-numeric: tabular-nums; }
+.section-name { overflow-wrap: anywhere; }
+.source { margin-top: 12px; overflow-wrap: anywhere; }
+.warning { color: var(--error); font-weight: 500; }
+.good { color: var(--success); font-weight: 500; }
+
+.table-wrap { overflow-x: auto; margin-top: 6px; }
+table { width: 100%; border-collapse: collapse; font-size: 12px; }
 th {
-  text-align: left;
-  color: var(--text-2);
-  font: 600 10.5px/1.4 var(--mono);
-  letter-spacing: 0.12em;
-  text-transform: uppercase;
+  text-align: left; color: var(--text-2); font: 600 10px/1.6 var(--sans); letter-spacing: 0.06em; text-transform: uppercase;
 }
-th, td { padding: 7px 12px 7px 0; border-bottom: 1px solid var(--line); vertical-align: top; }
-tbody tr { transition: background-color 0.2s ease; }
-tbody tr:hover { background: linear-gradient(90deg, var(--arc-glow), transparent 80%); }
+th, td { padding: 7px 12px 7px 0; border-bottom: 1px solid var(--border); vertical-align: top; }
+tbody tr:hover { background: var(--hover); }
 tr:last-child td { border-bottom: 0; }
 td.text { min-width: 180px; overflow-wrap: anywhere; }
 /* IDs, states and times stay on one line (RAL-90): the first column is always a story, team or record. */
 td.nowrap, td:first-child { white-space: nowrap; }
-td:first-child { font-family: var(--mono); font-size: 12.5px; }
-code.commit { font: 12px var(--mono); color: var(--accent); }
-/* A session's directory (RAL-99). */
-code.path { font: 12px var(--mono); }
-/* A state as a dot in its bar colour and its name (RAL-96). */
+td:first-child, .story-id, code.commit, code.path { font-family: var(--mono); font-size: 12px; }
+code.commit { color: var(--text); }
 .state-pill { display: inline-flex; align-items: center; gap: 6px; }
-.state-pill .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; flex: none; box-shadow: 0 0 0 2px color-mix(in srgb, var(--surface-solid) 60%, transparent); }
 
-/* The live indicator (RAL-90): green while polls arrive, amber once one is late, red once stale.
-   The dot holds still while nothing changes, and pings when a new record arrives (RAL-138). */
-.freshness {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  padding: 5px 12px;
-  border: 1px solid var(--line);
-  border-radius: 999px;
-  background: var(--surface);
-  font: 12px var(--mono);
-}
-.freshness .dot { display: inline-block; color: var(--good); text-shadow: 0 0 8px var(--good); }
-.freshness.live { border-color: color-mix(in srgb, var(--good) 45%, var(--line)); }
-.freshness.late .dot { color: var(--s-in_review); text-shadow: 0 0 8px var(--s-in_review); }
-.freshness.late { border-color: color-mix(in srgb, var(--s-in_review) 50%, var(--line)); }
-.freshness.stale { color: var(--bad); border-color: var(--bad); }
+/* The live indicator (RAL-90): green while polls arrive, amber once one is late, red once stale. */
+#freshness { margin-left: auto; }
+.freshness { font-variant-numeric: tabular-nums; }
+.freshness .dot { margin-right: 6px; vertical-align: 2px; background: var(--success); }
+.freshness.late .dot { background: var(--warning); }
+.freshness.stale { color: var(--error); }
+.freshness.stale .dot { background: var(--error); }
 /* Recorded text can hold direction characters, so keep them from reordering what's around them. */
 td, .section-name, .source { unicode-bidi: isolate; }
+/* How a fact is known. It must stay legible (docs/ideals.md, P7), but it isn't the fact. */
 .label {
-  display: inline-block;
-  padding: 0 6px;
-  border: 1px solid var(--line);
-  border-radius: 4px;
-  color: var(--text-2);
-  background: color-mix(in srgb, var(--surface-solid) 70%, transparent);
-  font: 10.5px/1.6 var(--mono);
-  letter-spacing: 0.04em;
+  display: inline-block; padding: 0 4px; border-radius: var(--radius-sm); background: var(--base-300);
+  color: var(--text-2); font: 500 10px/1.6 var(--sans);
 }
-/* A rally's events (RAL-104): an incident's label in the warning colour, so it stands out from a notice. */
-ul.events { list-style: none; padding: 0; margin: 0; }
-ul.events li { padding: 8px 0 8px 12px; border-top: 1px solid var(--line); border-left: 2px solid var(--edge); }
-ul.events li.incident { border-left-color: var(--bad); }
+th .label { margin-left: 4px; letter-spacing: 0; text-transform: none; }
+/* A rally's events (RAL-104): an incident's label in the error colour, so it stands out from a notice. */
+ul.events { list-style: none; padding: 0; margin: 8px 0 0; }
+ul.events li { padding: 8px 0; border-top: 1px solid var(--border); }
 ul.events li p { margin: 2px 0 0; }
-ul.events li.incident > .label:first-child { color: var(--bad); border-color: var(--bad); }
-.group { margin-top: 18px; }
-.group:first-child { margin-top: 0; }
+ul.events li.incident > .label:first-child { color: var(--error); }
 
-/* A project's page (RAL-43). */
-.back { display: inline-block; margin-bottom: 12px; font: 12px var(--mono); letter-spacing: 0.06em; color: var(--text-2); }
-.back:hover { color: var(--arc-1); }
-.stories { list-style: none; margin: 8px 0 0; padding: 0; font-size: 13px; }
-.stories li { padding: 5px 0; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; unicode-bidi: isolate; }
+.back { display: inline-block; margin: 16px 0 8px; font-size: 12px; color: var(--text-2); }
+.stories, .story-list { list-style: none; margin: 8px 0 0; padding: 0; }
+.stories li { padding: 6px 0; border-bottom: 1px solid var(--border); overflow-wrap: anywhere; unicode-bidi: isolate; }
 .stories li:last-child { border-bottom: 0; }
-.story-id { display: inline-block; min-width: 72px; color: var(--accent); font: 12px var(--mono); font-variant-numeric: tabular-nums; }
-.summary { margin: 8px 0 0; padding: 14px; max-height: 480px; overflow: auto; overflow-wrap: anywhere;
-  unicode-bidi: isolate; background: var(--track); border: 1px solid var(--line); border-radius: 8px; font-size: 14px; }
+.story-id { display: inline-block; min-width: 72px; color: var(--text-2); font-variant-numeric: tabular-nums; }
+.summary {
+  margin: 8px 0 0; padding: 12px; max-height: 480px; overflow: auto; overflow-wrap: anywhere; unicode-bidi: isolate;
+  background: var(--base-150); border: 1px solid var(--border); border-radius: var(--radius-md);
+}
 /* A writeup's markdown, drawn as text nodes (RAL-94). */
 .writeup > :first-child { margin-top: 0; }
 .writeup p, .writeup ul, .writeup ol, .writeup blockquote, .writeup pre, .writeup .table-wrap { margin: 8px 0 0; }
 .writeup ul, .writeup ol { padding-left: 1.4em; }
 .writeup li > ul, .writeup li > ol { margin: 2px 0 0; }
-.writeup .md-heading { margin: 16px 0 0; font-size: 15px; }
-.writeup h4.md-heading { font-size: 16px; }
-.writeup blockquote { padding-left: 10px; border-left: 3px solid var(--edge); color: var(--text-2); }
-.writeup hr { border: 0; border-top: 1px solid var(--line); margin: 12px 0 0; }
-.writeup code { font: 12.5px var(--mono); padding: 0 3px; background: var(--surface-solid); border-radius: 3px; }
-.writeup pre.md-code { padding: 8px; overflow-x: auto; background: var(--surface-solid); border-radius: 4px; }
+.writeup .md-heading { margin: 16px 0 0; font-size: 13px; }
+.writeup h4.md-heading { font-size: 14px; }
+.writeup blockquote { padding-left: 12px; border-left: 2px solid var(--border-strong); color: var(--text-2); }
+.writeup hr { border: 0; border-top: 1px solid var(--border); margin: 12px 0 0; }
+.writeup code { padding: 0 3px; background: var(--base-300); border-radius: 3px; }
+.writeup pre.md-code { padding: 8px; overflow-x: auto; background: var(--base-300); border-radius: var(--radius-sm); }
 .writeup pre.md-code code { padding: 0; white-space: pre; }
-.writeup a { color: var(--s-ready); }
-.writeup table { font-size: 13px; }
 
-/* Fields and buttons: the one form, for a past moment. */
-.past-form { margin-top: 1rem; }
-input, button { font: 13px var(--mono); color: var(--text); }
-.past-form input {
-  width: 7em;
-  margin: 0 0.25rem;
-  padding: 4px 8px;
-  background: var(--surface-solid);
-  border: 1px solid var(--line);
-  border-radius: 6px;
-}
-.past-form button, button {
-  padding: 4px 12px;
-  border: 1px solid var(--edge);
-  border-radius: 6px;
-  background: linear-gradient(180deg, var(--arc-glow), transparent);
-  cursor: pointer;
-  letter-spacing: 0.06em;
-}
-button:hover { border-color: var(--arc-2); box-shadow: 0 0 14px var(--arc-glow); }
+.past-form { margin-top: 16px; color: var(--text-2); }
+.past-form input { width: 7em; min-height: 28px; margin: 0 4px; padding: 2px 8px; }
 
 /* How each fact is known, said once for the page (RAL-93), so a column's label can sit in its header. */
-#provenance { margin-top: 40px; padding-top: 16px; font-size: 13px; border-top: 1px solid var(--line); }
-#provenance h2 { font-size: 11px; margin: 0 0 8px; }
+#provenance { margin: 32px auto 0; padding: 16px 16px 48px; }
+#provenance h2 { margin: 0 0 8px; font-size: 12px; color: var(--text); }
 .provenance-legend { display: flex; flex-wrap: wrap; gap: 4px 20px; margin: 0 0 6px; }
 .provenance-legend div { display: flex; gap: 6px; align-items: baseline; }
 .provenance-legend dd { margin: 0; }
-th .label { font-weight: normal; margin-left: 2px; letter-spacing: 0.02em; text-transform: none; }
 
-/* A section fades up when it's first drawn; later polls patch it in place (RAL-89), so it never replays. */
-main > section { animation: rise 0.5s ease both; }
-main > section:nth-child(2) { animation-delay: 0.06s; }
-main > section:nth-child(3) { animation-delay: 0.12s; }
-main > section:nth-child(4) { animation-delay: 0.18s; }
-
-@keyframes cue-turn { from { transform: rotate(0deg); } to { transform: rotate(120deg); } }
-@keyframes rise { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
-
-/* RAL-140: the Activity strip, at the top of the rally's status. Two columns, stacked when narrow. */
+/* Busy sessions and the latest changes, at the top of the rally's status (RAL-140). */
 .activity {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
-  gap: 12px 24px;
-  margin: 0 0 16px;
-  padding: 0 0 14px;
-  border-bottom: 1px solid var(--line);
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 12px 24px;
+  margin: 12px 0 16px; padding: 12px 0 16px; border: solid var(--border); border-width: 1px 0;
 }
-.activity h3 { font: 600 11px/1.3 var(--mono); letter-spacing: 0.18em; text-transform: uppercase; color: var(--accent); }
-.activity .muted { font-size: 12.5px; }
-.activity-list { list-style: none; margin: 6px 0 0; padding: 0; font-size: 13px; }
-.activity-list li { padding: 4px 0 4px 8px; border-left: 2px solid var(--line); overflow-wrap: anywhere; unicode-bidi: isolate; }
-.activity-list li + li { margin-top: 2px; }
-.activity-who { font: 600 12.5px var(--mono); }
-.activity-task { display: inline-block; margin-top: 1px; }
+.activity-list { list-style: none; margin: 4px 0 0; padding: 0; font-size: 12px; }
+.activity-list li { padding: 5px 0; border-bottom: 1px solid var(--border); overflow-wrap: anywhere; unicode-bidi: isolate; }
+.activity-list li:last-child { border-bottom: 0; }
+.activity-who { font: 12px var(--mono); }
 
-/* RAL-138: reactive cues. app.js adds a cue class for one real change and takes it off after
-   2.4 s, so these play once per change and nothing runs between changes. --cue is the colour of what
-   changed: a story's new state, or a session's activity. */
-.cue-arrive .dot { animation: cue-ping 1.2s ease-out 1; }
-.cue-arrive { animation: cue-edge 2.4s ease-out 1; }
-tbody tr.cue-changed, .stories li.cue-changed, .activity li.cue-changed { animation: cue-trace 2.4s ease-out 1; }
-tbody tr.cue-activity, .activity li.cue-activity { animation: cue-trace 2.4s ease-out 1; }
-.legend .cue-count { animation: cue-count 2.4s ease-out 1; }
-@keyframes cue-ping {
-  0% { text-shadow: 0 0 0 var(--good), 0 0 8px var(--good); }
-  30% { text-shadow: 0 0 14px var(--good), 0 0 26px var(--good); }
-  100% { text-shadow: 0 0 8px var(--good); }
-}
-@keyframes cue-edge {
-  0% { box-shadow: 0 0 0 1px var(--good), 0 0 18px color-mix(in srgb, var(--good) 45%, transparent); }
-  100% { box-shadow: 0 0 0 0 transparent; }
-}
-/* A row lights from its left edge in the colour of what it became, then fades back. */
-@keyframes cue-trace {
-  0% { box-shadow: inset 3px 0 0 var(--cue, var(--arc-2)); background-color: color-mix(in srgb, var(--cue, var(--arc-2)) 22%, transparent); }
-  60% { box-shadow: inset 3px 0 0 var(--cue, var(--arc-2)); }
-  100% { box-shadow: inset 0 0 0 transparent; background-color: transparent; }
-}
-@keyframes cue-count {
-  0% { color: var(--arc-2); text-shadow: 0 0 10px var(--arc-glow); }
-  100% { color: inherit; text-shadow: none; }
+/* A change's cue (RAL-138): app.js adds the class for one real change and takes it off after 2.4 s.
+   --cue is the colour of what changed. */
+.freshness.cue-arrive .dot, .legend .cue-count { animation: cue-fade 2.4s ease-out 1; }
+tbody tr.cue-changed, .stories li.cue-changed, .activity li.cue-changed,
+tbody tr.cue-activity, .activity li.cue-activity { animation: cue-row 2.4s ease-out 1; }
+@keyframes cue-fade { 0% { outline: 2px solid var(--border-strong); } 100% { outline: 2px solid transparent; } }
+@keyframes cue-row {
+  0% { background-color: color-mix(in srgb, var(--cue, var(--primary)) 18%, transparent); }
+  100% { background-color: transparent; }
 }
 @media (prefers-reduced-motion: reduce) {
-  *, *::before, *::after { animation: none !important; transition: none !important; }
-  /* The ambient outlines are movement and nothing else, so they go entirely (RAL-142). */
-  .edge { display: none; }
-  /* No movement: the same cue is a still outline for the 2.4 s app.js keeps the class. */
-  .cue-arrive, .legend .cue-count { outline: 1px solid var(--arc-2); outline-offset: 2px; }
+  /* No movement: the same cue is a still mark for the 2.4 s app.js keeps the class. */
+  .freshness.cue-arrive .dot, .legend .cue-count { outline: 2px solid var(--border-strong); }
   tbody tr.cue-changed, .stories li.cue-changed, .activity li.cue-changed, tbody tr.cue-activity,
-  .activity li.cue-activity { box-shadow: inset 3px 0 0 var(--cue, var(--arc-2)); }
+  .activity li.cue-activity { box-shadow: inset 2px 0 0 var(--cue, var(--primary)); }
 }
 
-/* A phone: tighter panels, and the header's two lines stack. */
-@media (max-width: 600px) {
-  /* A table's row becomes a block, each cell under its column's name, rather than running off the edge. */
-  table.stacks, .stacks tbody, .stacks tr, .stacks td { display: block; }
-  .stacks thead { display: none; }
-  .stacks tr { padding: 8px 0; border-bottom: 1px solid var(--line); }
-  .stacks tr:last-child { border-bottom: 0; }
-  .stacks td, .stacks td.nowrap { padding: 2px 0; border: 0; white-space: normal; overflow-wrap: anywhere; }
-  .stacks td:not(:empty)::before { content: attr(data-head) " "; color: var(--text-2); font: 600 10.5px/1.4 var(--mono); letter-spacing: 0.08em; text-transform: uppercase; }
-  body { padding: 20px 12px 48px; }
-  .panel, .roadmap { padding: 14px; }
-  h1 { font-size: 26px; }
-  .sigil { width: 38px; height: 38px; }
-  .section-row { grid-template-columns: minmax(0, 1fr) 64px 56px; gap: 8px; }
+/* The operator's inbox (RAL-146): urgent items first and marked. */
+#inbox-title[data-urgent="yes"] { color: var(--error); }
+/* RAL-193: the arrow points down when open, right when folded. */
+.fold {
+  display: inline-flex; align-items: center; gap: 8px; min-height: 28px; padding: 0; border: 0; background: none;
+  font: inherit; color: inherit; text-align: left;
 }
-
-/* The operator's inbox (RAL-146): a quest log, urgent items first and marked. */
-#inbox-title[data-urgent="yes"] { color: var(--bad); }
-/* RAL-193: the fold arrow, as the "Past rallies" disclosure marker looks: a small triangle in the
-   secondary colour, pointing down when open, right when folded; the heading's own type and colour. */
-.fold { display: inline-flex; align-items: center; gap: 8px; padding: 0; border: 0; background: none;
-  font: inherit; letter-spacing: inherit; text-transform: inherit; color: inherit; cursor: pointer; text-align: left; }
-.fold-arrow { flex: none; width: 0; height: 0; border-style: solid; border-width: 5px 0 5px 8px;
-  border-color: transparent transparent transparent var(--text-2); transform: rotate(90deg); transition: transform 0.15s ease; }
+.fold:hover:not(:disabled) { background: none; }
+.fold-arrow {
+  flex: none; width: 0; height: 0; border-style: solid; border-width: 4px 0 4px 6px;
+  border-color: transparent transparent transparent var(--text-2); transform: rotate(90deg);
+}
 .fold[aria-expanded="false"] .fold-arrow { transform: none; }
-.fold:hover .fold-arrow { border-left-color: var(--arc-1); }
-.fold:focus-visible { outline: 2px solid var(--arc-1); outline-offset: 3px; border-radius: 2px; }
-.inbox { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; }
-.inbox-item { display: flex; gap: 12px; align-items: flex-start; padding: 10px 12px;
-  border: 1px solid color-mix(in srgb, var(--text-2) 30%, transparent); border-radius: 6px; }
-.inbox-item.urgent { border-color: var(--bad); }
-.inbox-tick { width: 20px; height: 20px; margin-top: 2px; flex: none; accent-color: var(--good); cursor: pointer; }
+#inbox { padding: 0; }
+#inbox > p { padding: 12px 16px; }
+.inbox { list-style: none; margin: 0; padding: 0; }
+.inbox-item { display: flex; gap: 12px; align-items: flex-start; padding: 12px 16px; border-bottom: 1px solid var(--border); }
+.inbox-item:last-child { border-bottom: 0; }
+.inbox-item.urgent { box-shadow: inset 2px 0 0 var(--error); }
+.inbox-tick { width: 16px; height: 16px; margin: 1px 0 0; flex: none; accent-color: var(--primary); cursor: pointer; }
 .inbox-body { min-width: 0; }
 .inbox-body p { margin: 2px 0; }
+.inbox-tags { color: var(--text-2); font-size: 12px; }
 .inbox-item.done { opacity: 0.55; }
 .inbox-item.done .inbox-tick { cursor: default; }
-.inbox-note { overflow-wrap: anywhere; }
-.inbox-ask code { overflow-wrap: anywhere; }
-.pill.urgent { color: var(--bad); border-color: var(--bad); }
-.pill { display: inline-block; padding: 0 6px; border: 1px solid var(--text-2); border-radius: 999px;
-  font-size: 12px; text-transform: uppercase; letter-spacing: 0.06em; }
+.inbox-note, .inbox-ask code { overflow-wrap: anywhere; }
 
 /* What `rally view --window --at` points at (RAL-208): an inbox item, a team's row or a story. */
-[data-focus="yes"] {
-  outline: 2px solid var(--arc-2);
-  outline-offset: 3px;
-  border-radius: 6px;
-}
+[data-focus="yes"] { outline: 2px solid var(--primary); outline-offset: -2px; }
 /* A table's wrapper clips an outline at its sides, so a marked row is tinted instead. */
-tr[data-focus="yes"] {
-  outline: none;
-}
-tr[data-focus="yes"] > td {
-  background: rgba(0, 166, 200, 0.16);
-}
+tr[data-focus="yes"] { outline: none; }
+tr[data-focus="yes"] > td { background: color-mix(in srgb, var(--primary) 16%, transparent); }
 
 /* A story's own page (RAL-312). Notes keep their line breaks, and a long word can't widen the page. */
 .story-note { margin: 4px 0; white-space: pre-wrap; overflow-wrap: anywhere; }
-.story-history p { margin: 2px 0; overflow-wrap: anywhere; }
-/* Its title is a sentence, not a heading of the page's own. */
-#story-page h2 { overflow-wrap: anywhere; font-size: 20px; line-height: 1.35; text-transform: none; letter-spacing: normal; }
+.story-test { color: var(--text-2); }
+.story-history p { overflow-wrap: anywhere; }
+.story-history b { font-weight: 600; }
+#story-page > h2 { overflow-wrap: anywhere; font-size: 16px; }
+
+@media (max-width: 700px) {
+  /* A table's row becomes a block, each cell under its column's name, rather than running off the edge. */
+  table.stacks, .stacks tbody, .stacks tr, .stacks td { display: block; }
+  .stacks thead { display: none; }
+  .stacks tr { padding: 8px 0; border-bottom: 1px solid var(--border); }
+  .stacks tr:last-child { border-bottom: 0; }
+  .stacks td, .stacks td.nowrap { padding: 2px 0; border: 0; white-space: normal; overflow-wrap: anywhere; }
+  .stacks td:not(:empty)::before {
+    content: attr(data-head) " "; color: var(--text-2); font: 600 10px/1.6 var(--sans); letter-spacing: 0.06em; text-transform: uppercase;
+  }
+  main, #focus-note { padding: 0 12px; }
+  .panel, .roadmap { padding: 12px; }
+  .section-row { grid-template-columns: minmax(0, 1fr) 64px 56px; gap: 8px; }
+}
