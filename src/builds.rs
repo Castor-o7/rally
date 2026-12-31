@@ -144,6 +144,7 @@ pub const CLIENT_MODULES: &[&str] = &[
     "resume",
     "retry",
     "roadmaps",
+    "prompts",
     "room",
     "scratch_pg",
     "script",

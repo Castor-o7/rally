@@ -37,6 +37,22 @@ It tells again when only half as much is left, or when it happens again after th
 part doesn't start this over. It only says what it measured: Rally stops and deletes nothing by itself. On a Mac it measures disk
 alone.
 
+## When an agent needs you
+
+Agents can run where you don't see them. When one stops at its agent's question, such as a permission, `rally status` and the
+dashboard say "team-2 is waiting for you" and to type `rally attach team-2`. The `checks` part, which looks every minute,
+tells the Watchman once for each. Rally never answers such a question, and keeps only its kind and the time, not its words.
+
+It knows from Claude Code's own `Notification` hook, about ten seconds after the question appears. It won't see:
+
+- a team that asks something in plain text and ends its turn. Its role tells it to use the inbox instead
+- anything, if your or your company's settings turn hooks off. Rally's messages don't reach the agents then either
+- a question while something else on that agent's screen goes on changing
+
+After you answer No, a team that has stopped may go on saying it's waiting for you, until you tell it what to do.
+
+For another agent, Rally can't see any of this. For one with no window, `rally status` says so, with when it was last active.
+
 ## When the computer restarts
 
 They keep running when you close the terminal, but not when the computer restarts. Type `rally` again.

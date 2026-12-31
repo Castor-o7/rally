@@ -60,6 +60,7 @@ Each team works in its own copy of the project, so nothing reaches your own fold
 asks before it does anything its own settings don't allow.
 
 **The teams** each open a window, or all run in the background, as you chose. `rally attach team-1` shows one either way.
+If a team stops to ask for a permission, the dashboard and `rally status` say it's waiting for you.
 
 **In a terminal app Rally doesn't know,** no window opens for the teams. `rally attach team-1` shows one, and `rally view`
 opens the dashboard.

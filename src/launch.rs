@@ -19,7 +19,7 @@ use crate::digest_loop::now_ms;
 use crate::home::{HOME_ENV, Home};
 use crate::settings::{MAX_TEAMS, Place, Settings};
 use crate::terminal::{self, Desktop};
-use crate::{parts, setup, view};
+use crate::{parts, prompts, setup, view};
 
 pub const WATCHMAN: &str = "watchman";
 pub const LAMPLIGHTER: &str = "lamplighter";
@@ -402,6 +402,32 @@ pub fn begin(
     }))
 }
 
+/// Notes that the agent this runs in is stopped at a prompt (RAL-330).
+pub fn saw_prompt(home: &Home) -> Result<(), String> {
+    let who = std::env::var(AGENT_ENV).unwrap_or_default();
+    if !is_ours(&who) {
+        return Err("only one of Rally's own agents runs this".to_owned());
+    }
+    prompts::saw(home, &who, std::io::stdin(), now_ms())
+}
+
+/// The prompt the agent in `session` is stopped at, if it can be seen.
+fn stopped_at(home: &Home, session: &Session, now_ms: i64) -> Option<prompts::Mark> {
+    let mark = prompts::read(home, &session.name).filter(|_| !session.dead)?;
+    let started = started_as(home, &session.name).at_ms;
+    mark.holds(started, session.active, now_ms).then_some(mark)
+}
+
+/// Every agent stopped at a prompt now, and which.
+pub fn all_stopped_at(home: &Home) -> Result<Vec<(String, prompts::Mark)>, String> {
+    let sessions = Tmux::new(home)?.sessions()?;
+    let now = now_ms();
+    Ok(sessions
+        .iter()
+        .filter_map(|session| Some((session.name.clone(), stopped_at(home, session, now)?)))
+        .collect())
+}
+
 /// What is running, for `rally status`.
 pub fn status(home: &Home) -> Result<Value, String> {
     let sessions = Tmux::new(home)?.sessions()?;
@@ -410,6 +436,8 @@ pub fn status(home: &Home) -> Result<Value, String> {
         .map(|s| {
             json!({"name": s.name, "ok": !s.dead,
                    "never_began": s.dead && s.name == WATCHMAN && yet_to_begin(home),
+                   "waiting_for_you": stopped_at(home, s, now_ms()),
+                   "prompts_seen": started_as(home, &s.name).hears,
                    "on_a_screen": s.shown,
                    "last_active_ms": s.active,
                    "to_paste": started_as(home, &s.name).to_paste,
@@ -456,6 +484,12 @@ pub fn status_words(status: &Value) -> String {
     } else {
         "Rally isn't running. Type `rally` to start it.\n".to_owned()
     };
+    for agent in rows("agents") {
+        if agent["waiting_for_you"].is_object() {
+            let who = text(&agent["name"]);
+            out += &format!("{who} is waiting for you: `rally attach {who}`\n");
+        }
+    }
     // Up to the highest there is, so that starting one again opens no team there wasn't.
     let teams = rows("agents")
         .iter()
@@ -483,6 +517,20 @@ pub fn status_words(status: &Value) -> String {
                 format!("{how}, last active {}", ago(now_ms() - at))
             }
             _ => how,
+        };
+        let who = text(&agent["name"]);
+        let how = if let Some(at) = agent["waiting_for_you"]["at_ms"].as_i64() {
+            format!(
+                "{how}, stopped at a question for you {}",
+                ago(now_ms() - at)
+            )
+        } else if agent["ok"] == json!(true)
+            && agent["on_a_screen"] == json!(false)
+            && agent["prompts_seen"] == json!(false)
+        {
+            format!("{how}. Rally can't see whether it's waiting for you: `rally attach {who}`")
+        } else {
+            how
         };
         out += &format!("  {:<14}{how}\n", text(&agent["name"]));
         if let Some(line) = agent["to_paste"].as_str() {
@@ -603,6 +651,7 @@ fn ensure(home: &Home, tmux: &Tmux, project: &Path, who: &str) -> Result<bool, S
     if agent.hears() {
         write(&id_file, &id)?;
     }
+    prompts::forget(home, who);
     let watchman = address(home, WATCHMAN).unwrap_or_default();
     let mut text = role_text(who, project, settings.teams, &check, &watchman)?;
     if !agent.hears() {

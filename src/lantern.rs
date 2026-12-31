@@ -266,6 +266,7 @@ fn teams(
                 })),
                 "running": running(&folded, local, roster),
                 "not_started": local["not_started"][&folded],
+                "waiting_for_you": waiting_for_you(&folded, local),
             })
         })
         .collect()
@@ -300,6 +301,22 @@ fn running(name: &str, local: &Value, roster: &Value) -> Value {
     if there { json!(true) } else { Value::Null }
 }
 
+/// Since when `name` is stopped at a prompt for the person, or `null` when it isn't or nobody can say (RAL-330).
+fn waiting_for_you(name: &str, local: &Value) -> Value {
+    local["agents"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|agent| {
+            agent["name"]
+                .as_str()
+                .is_some_and(|n| n.eq_ignore_ascii_case(name))
+        })
+        .map_or(Value::Null, |agent| {
+            agent["waiting_for_you"]["at_ms"].clone()
+        })
+}
+
 /// `check`: `fresh`, `late` while a rally is open, or `unknown`. After a rally closes nobody is asked
 /// to look, so an old check is only old.
 fn lamplighter(local: &Value, open: bool, now_ms: i64) -> Value {
@@ -311,7 +328,8 @@ fn lamplighter(local: &Value, open: bool, now_ms: i64) -> Value {
         Some(_) => "fresh",
     };
     json!({"running": running(LAMPLIGHTER, local, &Value::Null), "check": check, "at_ms": at_ms,
-           "not_started": local["not_started"][LAMPLIGHTER]})
+           "not_started": local["not_started"][LAMPLIGHTER],
+           "waiting_for_you": waiting_for_you(LAMPLIGHTER, local)})
 }
 
 /// Rally's background parts by their own health now: `ok` is `null` when nobody can say, or when
@@ -555,6 +573,17 @@ mod tests {
             (&two["running"], &two["not_started"]),
             (&json!(false), &Value::Null)
         );
+    }
+
+    #[test]
+    fn a_team_at_a_prompt_waits_for_you() {
+        let mark = json!({"kind": "permission_prompt", "at_ms": 5});
+        let local = json!({"agents": [{"name": "team-1", "ok": true, "waiting_for_you": mark},
+                                      {"name": "team-2", "ok": true, "waiting_for_you": null}]});
+        let got = drawn(&ledger(), &local, 0);
+        assert_eq!(team(&got, "team-1")["waiting_for_you"], 5);
+        assert_eq!(team(&got, "team-2")["waiting_for_you"], Value::Null);
+        assert_eq!(got["lamplighter"]["waiting_for_you"], Value::Null);
     }
 
     #[test]
