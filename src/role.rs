@@ -213,7 +213,7 @@ pub fn text(
     }
     let now = &statement["now"];
     if now.is_null() {
-        lines.push("Now: nothing on record.".to_owned());
+        lines.push("In hand: nothing noted yet.".to_owned());
         return lines.join("\n");
     }
     let status = now["status"].as_str().unwrap_or_default();
@@ -334,7 +334,7 @@ mod tests {
         assert_eq!(team["instructions"][0]["words"], "never touch the old API");
         assert_eq!(team["instructions"].as_array().unwrap().len(), 1);
         let said = text(&team, None, |_| String::new(), |_| String::new());
-        assert!(said.ends_with("Now: nothing on record."), "{said}");
+        assert!(said.ends_with("In hand: nothing noted yet."), "{said}");
         assert!(
             statement(&ledger, "lamplighter").unwrap()["instructions"]
                 .as_array()

@@ -298,6 +298,20 @@ role and what the ledger holds. Rally keeps one conversation for each role, so c
 starts a new one each time. Setup doesn't ask about roles, and `rally setup --yes` keeps `agents`. Setup asks for a key
 only for the agent in `agent`. `rally key` asks whose key it is when the roles use more than one agent that takes a key.
 
+**What each role keeps on record.** An agent can't read another agent's conversation, so what matters is written down as the
+work goes. `rally role watchman`, `rally role lamplighter` and `rally role team-1` show it to the user and to the agent alike:
+the user's standing instructions in their own words, with dates; what the role is doing, with when that was written; and what
+came in since. The role files tell each agent to keep it up, and whether it does is up to the agent. These are ordinary
+records:
+
+- An instruction is a `rally grant` with the scope `instruction`, ended with `rally end-standing`. It is an agent's note of what
+  the user said. It approves nothing, and no list calls it a grant.
+- What a role is doing is the note of its `rally team-state`.
+- An instruction belongs to the role, not to a project, so it also shows when Rally is started in another project.
+
+0.1.1 can read and write the same ledger. It lists an instruction as a grant with the scope `instruction`, and shows the
+Watchman and the Lamplighter among the teams with that note.
+
 **Where one agent is still assumed.** These are in the code today:
 
 - `agent` in `settings.json` is `claude` when it's absent, and `rally setup --yes` writes that without asking when no
@@ -383,7 +397,7 @@ Ledger commands print JSON. `rally <command> --help` gives the arguments.
 | Plan | `new-story`, `ready`, `assign`, `withdraw`, `leg`, `roadmap`, `levi` |
 | Run a rally | `open-rally`, `close-rally`, `rallies`, `rally-session`, `rally-project`, `rally-leg`, `event`, `batch`, `broadcast` |
 | Say what is blocked | `block`, `unblock`, `blockers`, `inbox`, `team-state`, `hold`, `condition`, `grant`, `end-standing` |
-| Query | `show`, `brief`, `teams`, `track-record`, `record`, `records`, `past`, `verifications`, `handover`, `stalls`, `roster` |
+| Query | `show`, `brief`, `role`, `teams`, `track-record`, `record`, `records`, `past`, `verifications`, `handover`, `stalls`, `roster` |
 | Correct | `correct`, `annotate` |
 | Check Git and CI | `gate`, `rebased`, `wait-green` |
 | Look after the ledger | `check`, `backup`, `restore`, `replay-check`, `adopt-head` |

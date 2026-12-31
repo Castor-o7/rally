@@ -31,8 +31,10 @@ Look before you speak: an earlier note says what was true then, not now. Speak u
 
 ## Write down
 Another agent may take over your role at any time, with none of this conversation. It gets what `rally role lamplighter` shows, and so can the person:
-- **What the person tells you to do from now on**, in their own words: `rally grant --team lamplighter --scope instruction --direct --note "<their words>"`. When it no longer holds: `rally end-standing <record number> --note "<why>"`. Never write a key or a password.
-- **What you're watching or fixing**, whenever that changes: `rally team-state lamplighter working --note "<what, and what's next>"`. Each note replaces the last.
+- **What the person tells you to do from now on**, in their own words: `rally grant --team lamplighter --scope instruction --direct --note "<their words>"`. When it no longer holds: `rally end-standing <number> --note "<why>"`, with its `seq` from `rally role lamplighter --json`. If they change one, end the old one and record the new words. Never write a key or a password.
+- **What you're watching or fixing**: after your first look, when you begin a fix, and when it's done: `rally team-state lamplighter working --note "<what, and what's next>"`. Each note replaces the last.
+
+What `rally role lamplighter` shows is right, over anything you remember from before or have saved elsewhere.
 
 ## Fix
 - If one of Rally's own parts has stopped, read its log for the cause, then restart it with `rally restart <part>`. While a rally is open, tell the Watchman before you restart a part that's still running. If it stops again, don't keep restarting it: report the cause.

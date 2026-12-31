@@ -21,7 +21,7 @@ With nothing to do, look at `rally waiting` for a story that isn't yours. Read t
 Never check your own work, or under another name.
 
 ## Write down
-Another agent may take over from you at any time, with your folder and none of this conversation. When what you're doing changes, say where you are: `rally team-state {{TEAM}} working --note "<what's done; what's next>"`. Each note replaces the last. Never write a key or a password.
+Another agent may take over from you at any time, with your folder and none of this conversation. When you claim a story, when you find out something the next one would need, and before you hand it in, say where you are: `rally team-state {{TEAM}} working --note "<what's done; what's next>"`. Each note replaces the last. Never write a key or a password.
 
 ## When you're stuck
 Ask the Watchman with Marshal's `send_message`, to `{{WATCHMAN_ADDRESS}}`. For what only the person can do: `rally inbox add --team {{TEAM}} --action --story <STORY> --note "<what and why>"`. Then go on with something else.
