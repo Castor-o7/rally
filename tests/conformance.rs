@@ -240,12 +240,6 @@ fn conforms(agent: &Agent) {
         std::fs::remove_file(trial.path("stand-in/signed-out")).unwrap();
     }
 
-    // RAL-364: in a folder it has yet to be told to trust, one may refuse the Watchman's other folder, and close.
-    let read_only = trial.path("stand-in/read-only");
-    let can_refuse = agent.folder_check(&read_only).is_some();
-    if can_refuse {
-        std::fs::write(&read_only, "").unwrap();
-    }
     trial.type_rally("one");
     let began = trial.event("watchman", "began", 1);
     trial.event("lamplighter", "began", 1);
@@ -396,15 +390,8 @@ fn conforms(agent: &Agent) {
     if needs_none {
         std::fs::write(trial.path("stand-in/provider"), "ollama").unwrap();
     }
-    if can_refuse {
-        std::fs::remove_file(&read_only).unwrap();
-    }
     trial.type_rally("two");
     let again = trial.event("watchman", "began", 2);
-    if can_refuse {
-        let given = [&began, &again].map(|start| start["other_folder"].as_bool());
-        assert_eq!(given, [Some(false), Some(true)], "{name}: once it's taken");
-    }
     assert_eq!(again["resumed"], can.resume, "{name}");
     assert_eq!(again["id"] == began["id"], can.resume, "{name}");
     assert_eq!(
@@ -412,4 +399,31 @@ fn conforms(agent: &Agent) {
         !can.resume,
         "{name}: {again}"
     );
+}
+
+/// RAL-364 and RAL-370: one that refuses the Watchman's other folder, in a folder it has yet to be told to trust or
+/// when it goes on with a conversation, isn't given it then. One whose hooks nobody trusted never tells its
+/// conversation's id, so it starts afresh, and not with any conversation there is.
+#[test]
+fn a_session_opens_again_whatever_the_first_one_was_allowed() {
+    for agent in Agent::all().filter(Agent::names_its_own) {
+        let (trial, name) = (Trial::new(&agent), agent.name());
+        let [read_only, untrusted] =
+            ["stand-in/read-only", "stand-in/untrusted"].map(|file| trial.path(file));
+        for file in [&read_only, &untrusted] {
+            std::fs::write(file, "").unwrap();
+        }
+        let start = |times: usize| {
+            trial.type_rally(&format!("start-{times}"));
+            let began = trial.event("watchman", "began", times);
+            assert!(trial.rally(&["stop"]).status.success(), "{name}");
+            [&began["resumed"], &began["other_folder"]].map(|said| said.as_bool().unwrap())
+        };
+        assert_eq!(start(1), [false, false], "{name}: nothing trusted yet");
+        for file in [&read_only, &untrusted] {
+            std::fs::remove_file(file).unwrap();
+        }
+        assert_eq!(start(2), [false, true], "{name}: it had told no id");
+        assert_eq!(start(3), [true, false], "{name}: it goes on, as it began");
+    }
 }

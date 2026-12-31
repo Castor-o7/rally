@@ -26,7 +26,8 @@ arguments = [
   ["--no-daemon"], # A server shared with the person's own sessions wouldn't have this one's variables.
   ["-c", "{setting:marshal}"],
   ["-c", "{setting:hooks}"],
-  ["--add-dir", "{other_folder}"],
+  # `resume` refuses it, whatever else is given, and goes on with the folders the conversation began with (0.180.0).
+  ["--add-dir", "{new_other_folder}"],
   ["{read_role}"],
   ["{resumed_line}"],
 ]

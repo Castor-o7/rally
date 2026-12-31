@@ -363,6 +363,10 @@ impl Agent {
     }
 
     fn conversation(&self, id: &str) -> Option<PathBuf> {
+        // One that hasn't told us its id has none, and in a file's name that would match every conversation.
+        if id.is_empty() {
+            return None;
+        }
         self.file()?.conversations.as_ref()?.find(id)
     }
 
@@ -379,6 +383,9 @@ impl Agent {
                         "resumed_line" => start.resume.then(|| start.line.into()),
                         "line" => Some(start.line.into()),
                         "other_folder" => start.other_folder.map(Into::into),
+                        "new_other_folder" => {
+                            start.other_folder.filter(|_| !start.resume).map(Into::into)
+                        }
                         "new_id" => id(!start.resume),
                         "resumed_id" => id(start.resume),
                         other => match other.split_once(':')? {

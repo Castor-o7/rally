@@ -237,6 +237,7 @@ const IN_ARGUMENTS: &[&str] = &[
     "resumed_line",
     "line",
     "other_folder",
+    "new_other_folder",
     "new_id",
     "resumed_id",
 ];

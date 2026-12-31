@@ -57,6 +57,8 @@ while words:
     elif word == "--add-dir":
         words.pop(0)
         other_folder = True
+        if resumed:
+            sys.exit("Error: Cannot confirm --add-dir in the current workspace before resuming.")
         if sandbox == "read-only":
             sys.exit("Error adding directories: Ignoring --add-dir because the effective permissions do not allow additional writable roots.")
     elif word == "--no-daemon":
@@ -72,7 +74,9 @@ folder = os.path.join(os.environ.get("CODEX_HOME") or os.path.expanduser("~/.cod
 os.makedirs(folder, exist_ok=True)
 saved = os.path.join(folder, f"rollout-2026-12-31T00-00-00-{session}.jsonl")
 if resumed and not os.path.exists(saved):
-    sys.exit(f"error: no session {session}")
+    sys.exit(f"ERROR: No saved session found with ID {session}.")
+if os.path.exists(os.path.join(HERE, "untrusted")):
+    settings["hooks"] = {}  # The person has yet to trust them, so none runs.
 
 
 def run(command, told):
