@@ -77,6 +77,8 @@ fn claude_code_gets_what_it_always_did() {
                 files,
                 role: Path::new("/s/the role.md"),
                 other_folder: other,
+                network: true,
+                git_folders: &[Path::new("/g").to_owned()],
                 conversation: "an-id",
                 resume,
                 line: "Start {who}.",

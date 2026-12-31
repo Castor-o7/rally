@@ -96,6 +96,7 @@ pub fn run(home: &Home, current: Option<Settings>) -> Result<Option<Settings>, S
         &Here {
             runs: &|agent| runs(agent, &run_tool),
             way_in: &|agent| WayIn::now(home, agent),
+            git: project_git(&run_tool),
         },
         &mut std::io::stdin().lock(),
         &mut out,
@@ -372,6 +373,15 @@ fn check_git(run: RunTool) -> Result<(), String> {
     Ok(())
 }
 
+fn project_git(run: RunTool) -> Option<PathBuf> {
+    match run("git", &["rev-parse", "--git-common-dir"]) {
+        Ok(Ran::Finished { ok: true, printed }) => {
+            Some(std::env::current_dir().ok()?.join(printed.trim()))
+        }
+        _ => None,
+    }
+}
+
 /// Whether the person is signed in to the agent. `None`: it couldn't be told.
 fn signed_in(agent: &Agent, run: RunTool) -> Option<bool> {
     let check: Vec<&str> = agent.sign_in_check()?.iter().map(String::as_str).collect();
@@ -442,6 +452,8 @@ const TAKEN: &str = "Key taken. It hasn't been tried yet.";
 struct Here<'a> {
     runs: &'a dyn Fn(&Agent) -> bool,
     way_in: &'a dyn Fn(&Agent) -> WayIn,
+    /// Git's folder of the project it's typed in, if it's typed in one.
+    git: Option<PathBuf>,
 }
 
 /// The person at the terminal, and how far through the questions they are.
@@ -450,9 +462,19 @@ struct Asking<'a> {
     out: &'a mut dyn Write,
     hide: &'a dyn Fn() -> Result<Hidden, String>,
     asked: usize,
+    of: usize,
 }
 
 const QUESTIONS: usize = 5;
+const YES_OR_NO: &str = "Please type yes or no.";
+
+fn yes_or_no(typed: &str) -> Option<bool> {
+    match typed {
+        "yes" | "y" => Some(true),
+        "no" | "n" => Some(false),
+        _ => None,
+    }
+}
 
 /// A number of teams, where they run, or both in either order. What isn't said stays as it is `now`.
 fn teams(typed: &str, now: (u8, Place)) -> Option<(u8, Place)> {
@@ -492,6 +514,7 @@ fn ask(
         out,
         hide,
         asked: 0,
+        of: QUESTIONS,
     };
     answers.finished = asking.all(&mut answers, here)?.is_some();
     Ok(answers)
@@ -504,6 +527,10 @@ impl Asking<'_> {
         let Some(agent) = self.agent(settings, here)? else {
             return Ok(None);
         };
+        let limited = settings.agents_used()?.into_iter().find(Agent::has_limits);
+        if agent.takes_rules() && limited.is_some() {
+            self.of += 1; // Only a role with an agent of its own brings both of the last ones.
+        }
         let name = agent.name();
         let way_in = (here.way_in)(&agent);
         let (keyed, signed_in) = (way_in.in_shell || way_in.kept, way_in.signed_in);
@@ -590,13 +617,27 @@ impl Asking<'_> {
         settings.teams = teams;
         settings.teams_in = Some(place);
 
+        let ruled = match agent.takes_rules() {
+            true => self.rules(settings, name)?,
+            false => Some(()),
+        };
+        if ruled.is_none() {
+            return Ok(None);
+        }
+        if let Some(limited) = limited {
+            return self.limits(settings, &limited, here);
+        }
         if !agent.takes_rules() {
             self.say_question(
                 "Agents record their work with `rally` commands. Whether yours asks you before each one is\n\
                  up to its own settings, so there's nothing to choose here.\n",
             )?;
-            return Ok(Some(()));
         }
+        Ok(Some(()))
+    }
+
+    /// Whether they may run the everyday `rally` commands without asking.
+    fn rules(&mut self, settings: &mut Settings, name: &str) -> Result<Option<()>, String> {
         let shown = if settings.allow_rally_commands {
             "yes"
         } else {
@@ -609,17 +650,79 @@ impl Asking<'_> {
                  Rally, changing its setup or answering for you."
             ),
             shown,
-            "Please type yes or no.",
-            |typed| match typed {
-                "yes" | "y" => Some(true),
-                "no" | "n" => Some(false),
-                _ => None,
-            },
+            YES_OR_NO,
+            yes_or_no,
         )?
         else {
             return Ok(None);
         };
         settings.allow_rally_commands = allow;
+        Ok(Some(()))
+    }
+
+    /// Whether Rally may give the sessions of `agent` the network and git's folders, which it keeps them from. Josh
+    /// chose on 2026-12-31 that Enter is yes here, with the effects said (RAL-368).
+    fn limits(
+        &mut self,
+        settings: &mut Settings,
+        agent: &Agent,
+        here: &Here,
+    ) -> Result<Option<()>, String> {
+        let name = agent.name();
+        let shown = match settings.allow_network_and_git {
+            Some(false) => "no",
+            _ => "yes",
+        };
+        let Some(allow) = self.answer(
+            &format!(
+                "{name} keeps its sessions off the network and stops them from committing. Rally's agents need both.\n\
+                 - Network: they record their work with `rally` commands, which use it. {name} can't open it for\n\
+                 \x20 `rally` alone, so they could reach the whole internet, not only this computer.\n\
+                 - Git: they commit their work. They could then change every branch of the project, `main` included.\n\
+                 \x20 An agent that set out to could also make a program run outside {name}'s limits, the next time\n\
+                 \x20 you use git in that agent's copy of the project.\n\
+                 Even then, {name} asks you each time the Watchman starts teams or merges into your project's folder.\n\n\
+                 May Rally give both to the {name} sessions it starts? Your own {name} settings aren't changed."
+            ),
+            shown,
+            YES_OR_NO,
+            yes_or_no,
+        )?
+        else {
+            return Ok(None);
+        };
+        settings.allow_network_and_git = Some(allow);
+        if allow && agent.asks_to_trust() {
+            // Until then its sandbox is read-only, and it refuses the folders: see `launch::ensure`.
+            say(
+                self.out,
+                &format!(
+                    "The first time in a new folder, {name} asks whether you trust it. After you say yes, type\n\
+                     `rally stop` and then `rally`, once: only then can the Watchman use git there. A session whose\n\
+                     access changes starts a new conversation.\n\n"
+                ),
+            )?;
+        }
+        if !allow {
+            let git = here.git.clone();
+            let git = git.unwrap_or_else(|| "/path/to/your/project/.git".into());
+            let mut folders = crate::launch::shared_git_folders(&git);
+            let teams = (1..=settings.teams).map(|number| format!("team-{number}"));
+            folders.extend(
+                teams
+                    .chain([crate::launch::WATCHMAN.to_owned()])
+                    .map(|who| git.join("worktrees").join(who)),
+            );
+            let (file, lines) = agent.to_allow(&folders).unwrap_or_default();
+            let lines = lines.replace('\n', "\n    ");
+            say(
+                self.out,
+                &format!(
+                    "{name}'s limits stay as they are. Until you change them, its sessions can't run `rally` or commit.\n\
+                     To allow both yourself, for all your {name} sessions, put this in {file}:\n\n    {lines}\n\n"
+                ),
+            )?;
+        }
         Ok(Some(()))
     }
 
@@ -878,7 +981,7 @@ impl Asking<'_> {
         self.asked += 1;
         say(
             self.out,
-            &format!("{} of {QUESTIONS}. {question}\n", self.asked),
+            &format!("{} of {}. {question}\n", self.asked, self.of),
         )
     }
 
@@ -1001,6 +1104,7 @@ mod tests {
             &Here {
                 runs: &|agent| agent.program() != "missing",
                 way_in: &|_| way_in.clone(),
+                git: Some("/p/app/.git".into()),
             },
             &mut typed.as_bytes(),
             &mut out,
@@ -1252,8 +1356,8 @@ mod tests {
     /// RAL-348: it can be chosen, and what isn't known or doesn't work is said before it is used.
     #[test]
     fn codex_is_offered_as_not_working_yet() {
-        // It has two questions fewer: no key, and no rules for commands.
-        let (got, out) = asked_with(None, SIGNED_IN, "2\n\n\n");
+        // It has no key to ask for, and its limits in place of rules for commands.
+        let (got, out) = asked_with(None, SIGNED_IN, "2\n\n\n\n");
         assert!(got.finished && got.key.is_none(), "{out}");
         assert_eq!(got.settings.agent, "codex");
         assert!(!got.settings.allow_rally_commands);
@@ -1264,11 +1368,15 @@ mod tests {
             "2 of 5. Rally can't give Codex an API key.",
             "Its sessions use the account or provider Codex is set up with,",
             "Codex session, and all of them use the account or provider Codex is set up with",
-            "5 of 5. Agents record their work",
+            "5 of 5. Codex keeps its sessions off the network",
+            "not only this computer.",
+            "An agent that set out to could also make a program run outside Codex's limits,",
+            "Even then, Codex asks you each time the Watchman starts teams or merges into your project's folder.",
+            "May Rally give both to the Codex sessions it starts?",
         ] {
             assert_eq!(out.matches(says).count(), 1, "{says}: {out}");
         }
-        let (again, _) = asked_with(Some(got.settings.clone()), SIGNED_IN, "\n\n\n");
+        let (again, _) = asked_with(Some(got.settings.clone()), SIGNED_IN, "\n\n\n\n");
         assert_eq!(again.settings, got.settings, "Enter keeps it");
         let codex = Agent::known("codex").unwrap();
         assert!(!no_way_in(&codex, &WayIn::default()).contains("rally key"));
@@ -1281,6 +1389,50 @@ mod tests {
             };
             assert_eq!(signed_in(&codex, &run), Some(there));
         }
+    }
+
+    /// RAL-368: Enter is yes, stopping there answers nothing, and a no stays one and says how to do it by hand.
+    #[test]
+    fn codex_s_limits_are_asked_about() {
+        let allowed = |settings: &Settings| settings.allow_network_and_git;
+        let ask = |now: Option<Settings>, typed: &str| asked_with(now, SIGNED_IN, typed);
+        let (yes, out) = ask(None, "2\n\n\n\n");
+        assert_eq!(allowed(&yes.settings), Some(true));
+        assert!(!out.contains("limits stay as they are"), "{out}");
+        let once = "The first time in a new folder, Codex asks whether you trust it. After you say yes, type\n\
+             `rally stop` and then `rally`, once: only then can the Watchman use git there. A session whose\n\
+             access changes starts a new conversation.\n";
+        assert!(out.contains(once), "{out}");
+        for typed in ["2\n\n\nq\n", "2\n\n\n"] {
+            let (stopped, _) = ask(None, typed);
+            assert!(!stopped.finished);
+            assert_eq!(allowed(&stopped.settings), None);
+        }
+        let (no, out) = ask(None, "2\n\n2\nperhaps\nno\n");
+        assert_eq!(allowed(&no.settings), Some(false));
+        let shown = "its sessions can't run `rally` or commit.\n\
+             To allow both yourself, for all your Codex sessions, put this in ~/.codex/config.toml:\n\n    \
+             [sandbox_workspace_write]\n    network_access = true\n    writable_roots = [\n      \
+             \"/p/app/.git/objects\",\n      \"/p/app/.git/refs\",\n      \"/p/app/.git/logs\",\n      \
+             \"/p/app/.git/worktrees/team-1\",\n      \"/p/app/.git/worktrees/team-2\",\n      \
+             \"/p/app/.git/worktrees/watchman\",\n    ]\n";
+        assert!(out.contains(shown), "{out}");
+        assert!(!out.contains(once), "{out}");
+        let (still, out) = ask(Some(no.settings), "\n\n\n\n");
+        assert_eq!(allowed(&still.settings), Some(false), "Enter keeps a no");
+        assert!(out.contains("Enter = no > "), "{out}");
+
+        // Claude Code has none, unless a role has an agent of its own that does.
+        let (claude, out) = ask(None, "\n\n\n\n\n");
+        assert_eq!(allowed(&claude.settings), None);
+        assert!(!out.contains("keeps its sessions off"), "{out}");
+        let text = r#"{"agent": "claude", "agents": {"teams": {"agent": "codex"}}}"#;
+        let (both, out) = ask(Some(serde_json::from_str(text).unwrap()), "\n\n\n\n\n\n");
+        assert_eq!(allowed(&both.settings), Some(true));
+        assert!(
+            out.contains("5 of 6. Agents record") && out.contains("6 of 6. Codex keeps"),
+            "{out}"
+        );
     }
 
     /// RAL-363: what the real Codex 0.180.0 printed, signed out, cut to what's read.
@@ -1398,6 +1550,7 @@ mod tests {
             &Here {
                 runs: &|_| false,
                 way_in: &|_| SIGNED_IN,
+                git: None,
             },
             &mut "\n".as_bytes(),
             &mut Vec::new(),

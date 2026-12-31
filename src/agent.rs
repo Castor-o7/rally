@@ -10,7 +10,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::agent_file::{AgentFile, Filling, KNOWN, NotNeeded, When, fill};
+use crate::agent_file::{AgentFile, Filling, KNOWN, NotNeeded, When, fill, names};
 use crate::home::Home;
 use crate::key;
 use crate::parts::write_whole;
@@ -103,6 +103,10 @@ pub struct Start<'a> {
     pub role: &'a Path,
     /// A folder it may use besides the one it starts in.
     pub other_folder: Option<&'a Path>,
+    /// Whether the person lets it have the network, when it has [`Agent::limits`].
+    pub network: bool,
+    /// The folders of git's that it may write to, by the same yes.
+    pub git_folders: &'a [PathBuf],
     pub conversation: &'a str,
     pub resume: bool,
     /// What it's told first.
@@ -284,6 +288,25 @@ impl Agent {
         read().unwrap_or(WithoutSignIn::CantTell)
     }
 
+    /// Whether it keeps its sessions off the network and out of git's folders until the person says otherwise.
+    pub fn has_limits(&self) -> bool {
+        self.file().is_some_and(|file| file.limits.is_some())
+    }
+
+    /// What the Watchman is told of the limits that stay, whatever the person said.
+    pub fn limits_for_watchman(&self) -> Option<&str> {
+        self.file()?.limits.as_ref()?.watchman.as_deref()
+    }
+
+    /// How the person allows both themselves, for `folders`: the file, and the lines to put in it.
+    pub fn to_allow(&self, folders: &[PathBuf]) -> Option<(&str, String)> {
+        let limits = self.file()?.limits.as_ref()?;
+        let quoted = |folder: &PathBuf| format!("  {},", json!(folder.display().to_string()));
+        let all: Vec<String> = folders.iter().map(quoted).collect();
+        let lines = limits.lines.trim().replace("{folders}", &all.join("\n"));
+        Some((&limits.file, lines))
+    }
+
     /// The arguments that make it say whether it would open with `folder` besides the project's: see
     /// [`Agent::takes_folder`]. `None`: it always does.
     pub fn folder_check(&self, folder: &Path) -> Option<Vec<OsString>> {
@@ -377,6 +400,7 @@ impl Agent {
                 let id = |wanted: bool| wanted.then(|| start.conversation.into());
                 let value = |name: &str| -> Option<OsString> {
                     match name {
+                        "network" => start.network.then(|| "true".into()),
                         "who" => Some(start.who.into()),
                         "role" => Some(start.role.into()),
                         "read_role" => (!start.resume).then(|| first_message(start.role).into()),
@@ -397,7 +421,31 @@ impl Agent {
                 let group = |words: &Vec<String>| -> Option<Vec<OsString>> {
                     words.iter().map(|word| fill(word, &value)).collect()
                 };
-                file.arguments.iter().filter_map(group).flatten().collect()
+                // Once for each folder, and so not at all without one.
+                let for_each = |words: &Vec<String>| -> Vec<OsString> {
+                    let one = |folder: &PathBuf| -> Option<Vec<OsString>> {
+                        let value = |name: &str| match name {
+                            "new_git_folder" => Some(folder.into()),
+                            _ => value(name),
+                        };
+                        words.iter().map(|word| fill(word, &value)).collect()
+                    };
+                    start
+                        .git_folders
+                        .iter()
+                        .filter(|_| !start.resume)
+                        .filter_map(one)
+                        .flatten()
+                        .collect()
+                };
+                let given = |words: &Vec<String>| match words
+                    .iter()
+                    .any(|word| names(word, "new_git_folder"))
+                {
+                    true => for_each(words),
+                    false => group(words).unwrap_or_default(),
+                };
+                file.arguments.iter().flat_map(given).collect()
             }
             // The role is a file, so the first message names it: no other way suits every agent.
             Self::Own(own) => {
@@ -580,6 +628,8 @@ mod tests {
             files: &files,
             role: Path::new("/r/watchman.md"),
             other_folder: Some(Path::new("/w/watchman")),
+            network: true,
+            git_folders: &[],
             conversation: "an-id",
             resume: false,
             line: "Start.",
@@ -608,6 +658,8 @@ mod tests {
             files: &Files::default(),
             role: Path::new("/r/team 1.md"),
             other_folder: Some(Path::new("/w")),
+            network: true,
+            git_folders: &[],
             conversation: "an-id",
             resume: false,
             line: "Start.",

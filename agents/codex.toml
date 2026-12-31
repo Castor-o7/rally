@@ -28,6 +28,9 @@ arguments = [
   ["-c", "{setting:hooks}"],
   # `resume` refuses it, whatever else is given, and goes on with the folders the conversation began with (0.180.0).
   ["--add-dir", "{new_other_folder}"],
+  # Only with the person's yes. `writable_roots` by `-c` would take the place of their own, and this adds to them.
+  ["-c", "sandbox_workspace_write.network_access={network}"],
+  ["--add-dir", "{new_git_folder}"],
   ["{read_role}"],
   ["{resumed_line}"],
 ]
@@ -60,6 +63,21 @@ missing = "/checks/auth.credentials/remediation"
 [other_folder]
 check = ["--add-dir", "{other_folder}", "debug", "prompt-input", "hi"]
 taken = ["sandbox_mode` is `workspace-write`", "sandbox_mode` is `danger-full-access`"]
+
+# Its sandbox keeps commands off the network, which `rally` needs, and out of git's folders, which a commit needs.
+[limits]
+file = "~/.codex/config.toml"
+lines = """
+[sandbox_workspace_write]
+network_access = true
+writable_roots = [
+{folders}
+]"""
+# `rally begin` writes to Rally's own folder, which has the keys and pairings in it, so that stays closed to it. The
+# project's own `.git` does too.
+watchman = """
+## Your sandbox
+Codex's sandbox refuses two things you need: `rally begin`, and git commands that change the project's own folder, such as a merge. Ask to run each of those outside the sandbox, and the person is asked. If you can't ask, or they say no, give them the exact command to type. Never do a team's work yourself because a team couldn't be started. The teams are Rally's sessions. Never use Codex's own agents in their place."""
 
 [conversations]
 folder = "~/.codex"

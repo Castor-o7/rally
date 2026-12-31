@@ -808,15 +808,30 @@ fn ensure(home: &Home, tmux: &Tmux, project: &Path, who: &str) -> Result<bool, S
     // Agents take a worktree of a trusted project without a word, and ask about any other folder. So it's named only once it is one: with no commit yet, from the next start on.
     let has_checkout = who == WATCHMAN
         && git(project, &["rev-parse", "--verify", "--quiet", "HEAD"]).is_ok()
-        && worktree(home, project, WATCHMAN)? == check
-        && setup::takes_folder(&agent, project, &check);
+        && worktree(home, project, WATCHMAN)? == check;
+    let mut other_folder = has_checkout.then_some(check.as_path());
+    let allowed = agent.has_limits() && settings.allow_network_and_git == Some(true);
+    // The Lamplighter changes nothing in the project, so it has none.
+    let copy = team_number(who).map(|_| folder.as_path()).or(other_folder);
+    let mut git_folders = match copy {
+        Some(copy) if allowed => git_folders(copy)?,
+        _ => Vec::new(),
+    };
+    if (other_folder.is_some() || !git_folders.is_empty())
+        && !setup::takes_folder(&agent, &folder, &check)
+    {
+        other_folder = None;
+        git_folders.clear();
+    }
     let wiring = parts::wiring(home, who)?;
 
     let id_file = ours.join(format!("{who}.id"));
     let earlier = std::fs::read_to_string(&id_file)
         .ok()
         .map(|id| id.trim().to_owned())
-        .filter(|id| agent.has_conversation(id));
+        .filter(|id| agent.has_conversation(id))
+        // It keeps the folders it began with, so one begun by another answer isn't gone on with (RAL-368).
+        .filter(|_| started_as(home, who).git == !git_folders.is_empty());
     let resume = earlier.is_some();
     // One that names its own tells us once it has begun: see `saw_session`.
     let ours_to_choose = !agent.names_its_own();
@@ -835,6 +850,11 @@ fn ensure(home: &Home, tmux: &Tmux, project: &Path, who: &str) -> Result<bool, S
         text += NO_MESSAGES;
     } else if !can.wake {
         text += NO_WAKE;
+    }
+    if who == WATCHMAN
+        && let Some(limits) = agent.limits_for_watchman()
+    {
+        text += &format!("\n{}\n", limits.trim());
     }
     write(&role, &text)?;
     // It has this role only if it said something since it was given it: a start can fail before that.
@@ -900,7 +920,9 @@ fn ensure(home: &Home, tmux: &Tmux, project: &Path, who: &str) -> Result<bool, S
         who,
         files: &wiring.files,
         role: &role,
-        other_folder: has_checkout.then_some(check.as_path()),
+        other_folder,
+        network: allowed,
+        git_folders: &git_folders,
         conversation: &id,
         resume,
         line: &line,
@@ -921,6 +943,7 @@ fn ensure(home: &Home, tmux: &Tmux, project: &Path, who: &str) -> Result<bool, S
             at_ms,
             given,
             has_token: true,
+            git: !git_folders.is_empty(),
         };
         write(
             &ours.join(format!("{who}.json")),
@@ -1082,6 +1105,9 @@ struct Started {
     /// Whether it gives Marshal our token. One that 0.1.0 opened doesn't.
     #[serde(default)]
     has_token: bool,
+    /// Whether its conversation began with git's folders: see [`Agent::has_limits`].
+    #[serde(default)]
+    git: bool,
 }
 
 impl Started {
@@ -1115,6 +1141,7 @@ fn started_as(home: &Home, who: &str) -> Started {
         at_ms: 0,
         given: None,
         has_token: false,
+        git: false,
     })
 }
 
@@ -1210,6 +1237,24 @@ fn worktree(home: &Home, project: &Path, who: &str) -> Result<PathBuf, String> {
     )
     .map(|_| path)
     .map_err(|why| format!("couldn't make {who}'s copy of the project: {why}"))
+}
+
+/// What a commit in `copy`, a worktree, writes to: not git's settings and hooks, nor another worktree's folder.
+fn git_folders(copy: &Path) -> Result<Vec<PathBuf>, String> {
+    let ask = |what| git(copy, &["rev-parse", what]).map(|said| copy.join(said));
+    let (shared, own) = (ask("--git-common-dir")?, ask("--git-dir")?);
+    let mut folders = shared_git_folders(&shared);
+    // The same for a copy that isn't a worktree, and then its settings and hooks are in it.
+    if own != shared {
+        folders.push(own);
+    }
+    Ok(folders)
+}
+
+pub fn shared_git_folders(git: &Path) -> Vec<PathBuf> {
+    ["objects", "refs", "logs"]
+        .map(|name| git.join(name))
+        .into()
 }
 
 fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
