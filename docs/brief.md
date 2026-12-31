@@ -1,7 +1,7 @@
 # The brief (RAL-22a, RAL-157)
 
-`rally brief` is what a watchman reads when it starts with no memory: the muster's state, from the ledger, in
-one read. It confers no authority: holds, conditions and grants are listed as their writers declared them.
+`rally brief` is what a watchman reads when it starts with no memory: the state of the agents, from the ledger, in one
+read. It confers no authority: holds, conditions and grants are listed as their writers declared them.
 
 ## `rally brief --watchman`: read this first (RAL-157)
 
@@ -24,7 +24,7 @@ rally's projects, with every list bounded and every note cut short (well under 2
 5. **You wait on** (RAL-165): the open blockers your team raised, oldest first, each with the team it waits on, the
    story and the note; and each landed story in the rally with no submit since it landed, with its team.
    **Waiting on the operator:** the operator's inbox (RAL-146), urgent first.
-6. **Rulings:** holds, conditions and grants in force, and the rally's events, newest first. A ruling given
+6. **Rulings:** holds, conditions, grants and the person's instructions in force, and the rally's events, newest first. A ruling given
    only in chat isn't here: record it as one of those.
 7. **Teams:** each team's assignments and the stories it holds in the rally.
 8. **More:** counts of what's outside the rally or past the bounds, with the command that lists each.
