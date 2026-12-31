@@ -6,7 +6,7 @@
 set -euo pipefail
 
 version=0.61.0
-commit=670bb65ade2685ee91dc55b2e7d6846a0f0b9c7e
+commit=507a46b8040aee330f9652532151e961cbfb2bee
 repo=https://github.com/Castor-o7/marshal
 
 here=$(cd "$(dirname "$0")" && pwd -P)
