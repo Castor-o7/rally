@@ -902,6 +902,61 @@ fn the_watchman_hears_when_its_check_is_due() {
     assert!(again.heard().contains("Your check is due"));
 }
 
+/// The kernel stopping a program is the one shortage a test can stage without causing it: what's kept says one fewer
+/// than the kernel's own count.
+#[test]
+fn the_lamplighter_hears_that_memory_ran_short() {
+    if no_real_marshal() || !cfg!(target_os = "linux") {
+        return;
+    }
+    let scratch = Scratch::new();
+    let root = scratch.root("one");
+    let home = Home::at(&root);
+    let set = Stop(scratch.set("one"));
+    set.0.start().unwrap();
+    let marshal = format!("ws://{}", ports(&root)["messages"].as_str().unwrap());
+    let id = "e2e00328-0000-4000-8000-000000000328";
+    let lamplighter = Listening::start(&scratch, &set.0, &root, "lamplighter", id);
+    let open = [
+        "open-rally",
+        "--name=one",
+        "--project=DEMO",
+        "--team=team-1",
+    ];
+    let (ok, why) = rally(&set.0, "watchman", &open);
+    assert!(ok, "{why}");
+    let look = || {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap();
+        rally::checks::look(&home, &marshal, now.as_millis() as i64).unwrap()
+    };
+    look();
+    let file = root.join("parts/checks.json");
+    let mut kept: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    let count = kept["room"]["killed"]["count"].as_u64().unwrap();
+    if count == 0 {
+        return; // None since this computer started, so there's no fewer to say.
+    }
+    kept["room"]["killed"]["count"] = (count - 1).into();
+    std::fs::write(&file, kept.to_string()).unwrap();
+    // Its session takes a moment to join, and until then it's told at a later look.
+    let told = (0..30).any(|_| {
+        let kept = serde_json::to_value(look()).unwrap();
+        let told = !kept["room"]["killed"]["told_ms"].is_null();
+        if !told {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
+        told
+    });
+    assert!(told, "{:?}", look());
+    look();
+    let heard = lamplighter.heard();
+    let news = "for lack of memory in the last";
+    assert_eq!(heard.matches(news).count(), 1, "{heard}");
+}
+
 /// Sends one request to the viewer at `at`, and gives its status and all it answered.
 fn ask_viewer(at: &str, method: &str, path: &str, headers: &str, body: &str) -> (u16, String) {
     use std::io::{Read, Write};
