@@ -55,6 +55,13 @@ const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 /// given this rather than left to read a token of the person's own Marshal.
 const NO_TOKEN: &str = "none";
 const SOCKET_NAME: &str = ".s.PGSQL.5432";
+/// Marshal's own default, and not a line for each connection: Rally's parts make several a minute. A web page
+/// reaching for Marshal is a warning, and still said.
+const MARSHAL_LOG: &str = "info,myko_server::ws_timing=warn,myko_server::ws_handler=warn,\
+                           myko_server::mem_probe=warn,myko::server::report_cache_stats=warn,\
+                           myko::search::search_stats=warn,daemon::conn_log=warn";
+/// A log longer than this is moved to `<part>.log.1` (RAL-323), so each part keeps at most about twice this.
+const LOG_BYTES: u64 = 5 * 1024 * 1024;
 
 /// The programs the parts run.
 #[derive(Clone, Debug, Default)]
@@ -260,12 +267,21 @@ pub fn up(home: &Home) -> Result<bool, String> {
     Set::new(home, &Programs::default()).up()
 }
 
-/// The `backups` part: backs the ledger up whenever the newest backup is a day old. Runs until it's stopped.
+/// The `backups` part: backs the ledger up whenever the newest backup is a day old, and keeps the logs small. Runs
+/// until it's stopped.
 pub fn keep_backups(home: &Home) -> Result<(), String> {
     let programs = Programs::default();
     let set = Set::new(home, &programs);
     let mut before = None;
+    let mut logs_before = Ok(());
     loop {
+        let logs = keep_logs_small(&set.logs, LOG_BYTES);
+        if logs != logs_before
+            && let Err(why) = &logs
+        {
+            println!("{} {why}", now_ms());
+        }
+        logs_before = logs;
         // Asked every minute, not slept through, so a laptop that was closed catches up when it's opened.
         let due = set
             .newest_backup()
@@ -1039,6 +1055,7 @@ impl<'a> Set<'a> {
             .env("MARSHAL_HOOK_BIND", address(written, "hooks")?)
             .env("MARSHAL_LAUNCH_SERVICE", "off")
             .env("MARSHAL_STATE_DIR", own.join("state"))
+            .env("RUST_LOG", MARSHAL_LOG)
             .env("XDG_CONFIG_HOME", own.join("config"))
             .env("XDG_STATE_HOME", own.join("state"))
             .env(
@@ -1744,9 +1761,64 @@ pub(crate) fn write_whole<T: Serialize>(path: &Path, value: &T) -> Result<(), St
     )
 }
 
+/// Moves what's in each log longer than `most` to `<part>.log.1`, in place of what was there.
+fn keep_logs_small(logs: &Path, most: u64) -> Result<(), String> {
+    let said = |e| format!("can't read {}: {e}", logs.display());
+    let mut failed = Ok(());
+    for entry in std::fs::read_dir(logs).map_err(said)? {
+        let log = entry.map_err(said)?.path();
+        if log.extension().is_some_and(|end| end == "log")
+            && let Err(e) = keep_small(&log, most)
+        {
+            failed = Err(format!("can't shorten {}: {e}", log.display()));
+        }
+    }
+    failed
+}
+
+/// The part keeps its log open and goes on writing at the end of it, so the file is copied and emptied, never
+/// renamed. Only a line written between the last read and the emptying, some microseconds, could be missed.
+fn keep_small(log: &Path, most: u64) -> std::io::Result<()> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    let mut from = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(log)?;
+    let long = from.metadata()?.len();
+    if long <= most {
+        return Ok(());
+    }
+    let mut last = Vec::new();
+    // One from before there was a limit can be far longer: its newest lines are kept.
+    if long > 2 * most {
+        from.seek(SeekFrom::Start(long - most))?;
+        from.read_to_end(&mut last)?;
+        let line = last.iter().position(|byte| *byte == b'\n');
+        last.drain(..line.map_or(0, |at| at + 1));
+    } else {
+        from.read_to_end(&mut last)?;
+    }
+    let old = log.with_extension("log.1");
+    // Whole before it takes the older one's place, and before anything is emptied.
+    let partial = log.with_extension("log.partial");
+    let mut to = std::fs::File::create(&partial)?;
+    to.write_all(&last)?;
+    std::fs::rename(&partial, &old)?;
+    // What was written meanwhile.
+    loop {
+        last.clear();
+        if from.read_to_end(&mut last)? == 0 {
+            return from.set_len(0);
+        }
+        to.write_all(&last)?;
+    }
+}
+
 /// The last lines a part wrote since `from`, for an error.
 fn tail(log: &Path, from: u64) -> String {
     let bytes = std::fs::read(log).unwrap_or_default();
+    // Emptied since, by [`keep_small`]: all of it is newer.
+    let from = if from > bytes.len() as u64 { 0 } else { from };
     let text = String::from_utf8_lossy(bytes.get(from as usize..).unwrap_or_default()).into_owned();
     let lines: Vec<&str> = text
         .lines()
@@ -1822,6 +1894,56 @@ fn started_at(pid: u32) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// RAL-323: a part that keeps its log open goes on writing to it, and its lines are all in one file or the other.
+    #[test]
+    fn a_long_log_is_moved_aside_while_its_part_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("messages.log");
+        let old = dir.path().join("messages.log.1");
+        let open = || {
+            let mut options = std::fs::OpenOptions::new();
+            options.create(true).append(true).open(&log).unwrap()
+        };
+        let mut part = Command::new("sh")
+            .args(["-c", "while read line; do echo \"$line\"; done"])
+            .stdin(Stdio::piped())
+            .stdout(open())
+            .spawn()
+            .unwrap();
+        let mut say = part.stdin.take().unwrap();
+        let mut tell = |line: &str| {
+            use std::io::Write;
+            let before = std::fs::metadata(&log).unwrap().len();
+            writeln!(say, "{line}").unwrap();
+            let until = Instant::now() + Duration::from_secs(10);
+            while std::fs::metadata(&log).unwrap().len() == before {
+                assert!(Instant::now() < until, "{line} was never written");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let read = |file: &Path| std::fs::read_to_string(file).unwrap();
+
+        tell("failed: one");
+        keep_logs_small(dir.path(), 20).unwrap();
+        assert!(!old.exists(), "it's short");
+        tell("failed: two");
+        keep_logs_small(dir.path(), 20).unwrap();
+        assert_eq!(read(&old), "failed: one\nfailed: two\n");
+        assert_eq!(read(&log), "");
+        tell("three");
+        assert_eq!(read(&log), "three\n", "no gap where the old lines were");
+        assert!(tail(&log, 24).ends_with("three"), "{}", tail(&log, 24));
+
+        // Far too long, as one from before there was a limit: the newest whole lines are kept.
+        for line in 0..20 {
+            tell(&format!("line {line}"));
+        }
+        keep_logs_small(dir.path(), 20).unwrap();
+        assert_eq!(read(&old), "line 18\nline 19\n");
+        drop(say);
+        part.wait().unwrap();
+    }
 
     /// RAL-303: what the digest did before a stop says nothing of the one that has just started.
     #[test]

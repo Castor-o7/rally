@@ -347,9 +347,10 @@ Check with `ls -l ~/.local/bin/muster-shim`. `gh` must be signed in on a1 for th
 each flagged merge says it couldn't be checked.
 
 The first pass starts at the ledger's current head and sends nothing; the first digest covers what happens after.
-Each pass logs one line of JSON per watchman: `nothing new`, `batching` with `due_in_s`, `sent` with the records
-covered, or why it couldn't send. To stop it: `launchctl bootout gui/$(id -u)/com.rally.digest`. To change the
-watchman, re-run the `sed` and the two `launchctl` lines.
+A pass logs one line of JSON, with a row per watchman: `nothing new`, `batching` with `due_in_s`, `sent` with the records
+covered, or why it couldn't send. One that finds the same as the pass before logs nothing (RAL-323), so a quiet log is a
+quiet ledger; `last_pass_ms` in the state file says the loop still runs. To stop it:
+`launchctl bootout gui/$(id -u)/com.rally.digest`. To change the watchman, re-run the `sed` and the two `launchctl` lines.
 
 ## As built
 

@@ -18,7 +18,8 @@ no port, only on a socket there. The others listen on this computer alone, on po
 Rally can run beside a Postgres, a Marshal or another Rally you already have, and touches none of them.
 
 - `parts/`: the data, the pairings and `parts.json`, which says what's running
-- `logs/`: a log for each part
+- `logs/`: a log for each part. One that passes 5 MB is moved to `<part>.log.1`, in place of the one before, so each
+  part keeps at least its last 5 MB
 - `backups/`: a folder for each day
 
 They keep running when you close the terminal, but not when the computer restarts. Type `rally` again.
