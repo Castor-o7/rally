@@ -27,6 +27,7 @@ With Rally, agents have a method of reporting their current working state, and w
 - **A coding agent.** Rally works best with Claude Code, whose sessions it can wake and resume. It can start another
   agent by its own command, but you tell the Watchman yourself when something is new.
 - **`git`,** and a project with at least one commit. If yours isn't a git repository, the Watchman offers to set it up.
+  Say no if the folder isn't one project but holds several: [start in one of them](#every-day) instead.
 
 Each team is a session of your agent, and so are the Watchman and the Lamplighter, on your plan or your API key. More
 teams use it up faster.
@@ -79,8 +80,9 @@ an address works for one minute.
 | `rally restore` | list the ledger's backups |
 | `rally restore --from <name>` | go back to one of them |
 
-**One project at a time.** Typed in another folder, `rally` opens the project it's already working on, and says so. To
-change projects, type `rally stop`, then `rally` in the other folder.
+**One project at a time, for now.** If you keep many projects in one folder, such as `~/src`, type `rally` in the folder
+of the one you want to work on. Typed in another folder, `rally` opens the project it's already working on, and says so.
+To change projects, type `rally stop`, then `rally` in the other folder. What it recorded for each is kept.
 
 **Closing a window stops nothing.** The agents go on working, and using your plan, until you type `rally stop`. After a
 stop, or when the computer has restarted, `rally` starts it again with everything it recorded.
