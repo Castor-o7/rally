@@ -27,10 +27,12 @@ const EVERY_AGENT: &[&str] = &[
     "new-story",
     "next",
     "release",
+    "role",
     "send-back",
     "show",
     "status",
     "submit",
+    "team-state",
     "verify",
     "waiting",
 ];

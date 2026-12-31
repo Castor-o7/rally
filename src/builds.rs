@@ -109,6 +109,7 @@ pub const SHARED_MODULES: &[&str] = &[
     "own_marshal",
     "rally_room",
     "roadmap_d",
+    "role",
     "web",
 ];
 

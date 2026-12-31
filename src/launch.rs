@@ -65,6 +65,26 @@ fn resumed_line(role: Option<&str>, teams: &[String]) -> String {
     line
 }
 
+/// `at_ms` as this computer's clock says it, in `date`'s own form. Its system has two forms of asking.
+pub fn local_time(at_ms: i64, form: &str) -> String {
+    let seconds = at_ms / 1000;
+    let ways = [
+        vec!["-d".to_owned(), format!("@{seconds}")],
+        vec!["-r".to_owned(), seconds.to_string()],
+    ];
+    ways.iter()
+        .find_map(|way| {
+            let out = Command::new("date")
+                .args(way)
+                .arg(format!("+{form}"))
+                .output()
+                .ok()?;
+            let said = String::from_utf8(out.stdout).ok()?;
+            (out.status.success() && !said.trim().is_empty()).then(|| said.trim().to_owned())
+        })
+        .unwrap_or_else(|| format!("{} hours ago", (now_ms() - at_ms).max(0) / 3_600_000))
+}
+
 fn highest(teams: &[String]) -> Option<u8> {
     teams.iter().filter_map(|team| team_number(team)).max()
 }
@@ -1225,6 +1245,12 @@ fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
     } else {
         Err(String::from_utf8_lossy(&out.stderr).trim().to_owned())
     }
+}
+
+/// The folder's name of the project Rally runs in.
+pub fn project_name(home: &Home) -> Option<String> {
+    let project = running(home).ok().flatten()?;
+    Some(project.file_name()?.to_string_lossy().into_owned())
 }
 
 pub(crate) fn running(home: &Home) -> Result<Option<PathBuf>, String> {

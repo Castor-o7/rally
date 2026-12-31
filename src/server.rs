@@ -420,6 +420,7 @@ fn router(
         .route("/v1/rallies", get(list_rallies))
         .route("/v1/rally/broadcast", post(rally_broadcast))
         .route("/v1/standings", get(list_standings))
+        .route("/v1/roles/{name}", get(role_statement))
         .route("/v1/blockers", get(open_blockers))
         .route("/v1/track-records", get(list_track_records))
         .route("/v1/track-records/{name}", get(one_track_record))
@@ -1606,6 +1607,19 @@ async fn list_standings(
     Query(query): Query<ReadQuery>,
 ) -> Response {
     view(service, identity, query, views::standings).await
+}
+
+/// What a role is told and is doing (RAL-353).
+async fn role_statement(
+    State(service): State<Arc<Service>>,
+    Extension(identity): Extension<Identity>,
+    UrlPath(name): UrlPath<String>,
+    Query(query): Query<ReadQuery>,
+) -> Response {
+    view(service, identity, query, move |ledger, _| {
+        crate::role::statement(ledger, &name)
+    })
+    .await
 }
 
 /// The refusal of anything else from the dashboard's pairing (RAL-284).

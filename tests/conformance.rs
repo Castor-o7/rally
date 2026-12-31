@@ -278,6 +278,37 @@ fn conforms(agent: &Agent) {
         );
     }
 
+    // RAL-353: an instruction it records names the project, and the person isn't told the one they're in.
+    let grant = [
+        "grant",
+        "--team",
+        "watchman",
+        "--scope",
+        "instruction",
+        "--direct",
+        "--note",
+        "ask me first",
+    ];
+    let mut agent = trial.command(env!("CARGO_BIN_EXE_rally"));
+    let pairing = trial.path("h/parts/pairing/agent-watchman.json");
+    assert!(pairing.exists(), "{name}: {}", pairing.display());
+    let done = agent
+        .env("RALLY_CONFIG", pairing)
+        .env("RALLY_AGENT", "watchman")
+        .env("RALLY_NAME", "watchman")
+        .args(grant)
+        .output()
+        .unwrap();
+    assert!(done.status.success(), "{name}: {}", said(&done));
+    let kept: Value =
+        serde_json::from_str(&said(&trial.rally(&["role", "watchman", "--json"]))).unwrap();
+    assert_eq!(kept["instructions"][0]["project"], "app", "{name}: {kept}");
+    let shown = said(&trial.rally(&["role", "watchman"]));
+    assert!(
+        shown.contains(": \"ask me first\"") && !shown.contains("in app"),
+        "{name}: {shown}"
+    );
+
     // The key is nowhere another account can read it.
     for what in [
         &["list-panes", "-a", "-F", "#{pane_start_command}"][..],
