@@ -10,10 +10,10 @@ is, and `rally restart <part>` starts one again.
 | `service` | The ledger's service |
 | `viewer` | The page that shows the ledger. Its pairing can tick off your inbox items and record your answers, and nothing else |
 | `digest` | Tells the Watchman what the teams record, within about a minute. Not every agent: see below |
-| `checks` | While a rally is open, tells the Watchman every 10 minutes and the Lamplighter every 15 that a check is due, unless they haven't read the last one. Wakes the Lamplighter early when memory or disk runs short. Claude Code only: see below |
+| `checks` | While a rally is open, tells the Watchman every 10 minutes and the Lamplighter every 15 that a check is due, unless they haven't read the last one. Wakes the Lamplighter early when memory or disk runs short. Not every agent: see below |
 | `backups` | Copies the ledger each day |
 
-The messages from `digest` and `checks` reach Claude Code and Codex sessions, and wake only Claude Code's: see
+The messages from `digest` and `checks` go to an agent that can receive messages, and wake one that can be woken: see
 [When your agent can't be sent messages](#when-your-agent-cant-be-sent-messages).
 
 Everything is in `~/.rally`, or the folder `RALLY_HOME` names, and only your account can open it. The database listens on
@@ -51,7 +51,9 @@ tells the Watchman once for each. Rally never answers such a question, and keeps
 If a session hasn't begun 30 seconds after Rally started it, they say that too, and that it may be asking you something, such as
 to sign in or to trust the folder. Rally can't see what it asks.
 
-It knows of a question from Claude Code's own `Notification` hook, about ten seconds after the question appears. It won't see:
+It knows of a question when the agent has a hook that tells it, and its [agent file](agent-files.md) names that hook.
+With Claude Code it takes about ten seconds. Codex's file names one too, which needs you to trust Rally's hooks, and
+nobody has tried it yet. It won't see:
 
 - a team that asks something in plain text and ends its turn. Its role tells it to use the inbox instead
 - anything, if your or your company's settings turn hooks off. Rally's messages don't reach the agents then either
@@ -59,8 +61,8 @@ It knows of a question from Claude Code's own `Notification` hook, about ten sec
 
 After you answer No, a team that has stopped may go on saying it's waiting for you, until you tell it what to do.
 
-Codex tells of it through a hook of its own, once you've trusted Rally's hooks; nobody has tried that yet. For another
-agent, Rally can't see any of this. For one with no window, `rally status` says so, with when it was last active.
+For an agent with no file, Rally can't see any of this. For one with no window, `rally status` says so, with when it was
+last active.
 
 ## When your agent can't be sent messages
 

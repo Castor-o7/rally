@@ -5,7 +5,7 @@ For people who want to know how Rally works, or to work on it. To install and us
 
 ## What Rally is for
 
-Rally is the ledger of progress for a muster of agents: what work exists, who has it, how
+Rally is the ledger of progress for a swarm/flock/fleet etc of agents: what work exists, who has it, how
 far along it is, and what evidence backs that up.
 
 What Rally gives a team. Some of it needs a service set up by hand, and isn't in the Rally that typing `rally` starts;
@@ -53,13 +53,13 @@ each such item says so:
 - **An inbox for the operator.** Everything waiting on the operator in one list, urgent first: items any team
   raises, questions to the operator, and faults Rally files itself, such as GitHub refusing its token. They tick
   them off in the viewer (RAL-146). See [docs/inbox.md](inbox.md).
-- **One message for the watchman when something changed.** `rally digest` sends a batched digest of what's new,
-  and nothing when nothing is (RAL-8). In the Rally that `rally` starts, it reaches the Watchman only when the agent is
-  Claude Code. See [docs/digest.md](digest.md).
-- **A restarted session told what it was doing,** where the hook is installed; no Rally install sets it up. At a Claude
-  Code session's start, `rally session-start --hook` tells a
-  session that took over a nickname which session held it before, where its transcript is, and what that nickname
-  holds and last recorded (RAL-152). See [docs/session-hook.md](session-hook.md).
+- **One message for the watchman when something changed.** `rally digest` sends a batched digest of what's new, and
+  nothing when nothing is (RAL-8). In the Rally that `rally` starts, it reaches the Watchman only when its agent can
+  receive messages ([Agents](../README.md#agents)). See [docs/digest.md](digest.md).
+- **A restarted session told what it was doing,** where the hook is installed; no Rally install sets it up. It reads
+  only Claude Code's hook input so far. At a session's start, `rally session-start --hook` tells a session that took
+  over a nickname which session held it before, where its transcript is, and what that nickname holds and last
+  recorded (RAL-152). See [docs/session-hook.md](session-hook.md).
 - **Untrusted text kept out of terminals and pages.** Text agents write has length limits, is marked untrusted
   wherever an agent reads it, and is shown only as text, never as markup or terminal control (RAL-16). The mark asks an
   agent not to obey the text; it can't make it.
@@ -171,10 +171,10 @@ commands and to projects not on Levi is still to settle. See "Levi" in [docs/des
 ## What this gives the operator
 
 - **Coordination without asking each team.** The watchman reads which teams are working, blocked or quiet, and what
-  they've submitted, from the ledger (team states, RAL-2; the live view, RAL-27; `rally brief`, RAL-22a) instead
-  of messaging each team to ask, and a possible stall is flagged for the watchman to take up with the team
-  (RAL-7). It does poll the ledger: while a rally is open, the Rally that `rally` starts wakes a Claude Code Watchman every
-  10 minutes to look.
+  they've submitted, from the ledger (team states, RAL-2; the live view, RAL-27; `rally brief`, RAL-22a) instead of
+  messaging each team to ask, and a possible stall is flagged for the watchman to take up with the team (RAL-7). It
+  does poll the ledger: while a rally is open, the Rally that `rally` starts sends the Watchman a message every 10
+  minutes to look, if its agent can receive one.
 - **Progress you can recompute.** The analysis is as deterministic as the facts allow. Replaying the ledger
   always gives the same state, and `rally check` finds a change to it, within the limits above. Whether a state change was
   valid, or a commit exists, can be decided by a program. Whether work meets its "done when" line can't, so

@@ -65,7 +65,8 @@ pub fn brief(ledger: &Ledger, hashes: &[String], key: Option<&OperatorKey>, now_
     };
 
     // RAL-157: with a rally open, claims, blockers and teams outside its projects are counted, not
-    // listed. Questions to the operator stay whole: the operator's inbox is the muster's.
+    // listed. Questions to the operator stay whole: the operator's inbox is for
+    // all the agents.
     let rally = ledger.open_rally();
     let in_rally = |id: &str| {
         rally.is_none_or(|rally| {
