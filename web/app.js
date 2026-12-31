@@ -575,6 +575,15 @@ function checkWords(check) {
   return parts.join(" · ");
 }
 
+// What the server says of a submission that changes no file (RAL-365), as a label and what follows
+// it: "No work in this commit: it changes no file against main", or "Already on main: this commit
+// adds nothing to it". Null for any other.
+function nothingNew(from) {
+  if (from.no_work) return ["No work in this commit", from.no_work.replace(/^this commit/, "it")];
+  const already = /^this commit is (already on .*): it (adds .*)$/.exec(from.already_on || "");
+  return already && [already[1].replace(/^a/, "A"), "this commit " + already[2]];
+}
+
 // Evidence for stories in review or verified (RAL-27): what the team submitted, declared, beside
 // Rally's own check of it, observed, each with how old it is. Newest submission first.
 function evidenceGroup(stories, untrusted, now) {
@@ -605,7 +614,9 @@ function evidenceGroup(stories, untrusted, now) {
         { text: statePill(story.state), label: story.state === "verified" ? undefined : "declared",
           className: "nowrap" },
         { text: ago(evidence.at_ms, now), className: "nowrap" },
-        short ? { text: short, label: "declared", className: "nowrap" }
+        nothingNew(evidence) ? { text: [short || evidence.text, " · " + nothingNew(evidence).join(": ")],
+          label: "declared", className: "text" }
+          : short ? { text: short, label: "declared", className: "nowrap" }
           : { text: evidence.text, label: "declared", className: "text" },
         check
           ? { text: checkText(check, now), label: "observed", className: "text" }
@@ -1706,6 +1717,7 @@ function renderStory(status, id, now) {
   const handed = last("submit");
   if (handed) {
     fact("Submitted", handed.change.evidence, "declared");
+    if (nothingNew(detail)) fact(...nothingNew(detail), "declared");
     fact("Not tested", handed.change.untested, "declared");
     const looked = last("evidence_check");
     if (looked && looked.seq > handed.seq) fact("Evidence check", checkSaid(looked.change.outcome), "observed");

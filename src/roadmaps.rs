@@ -89,7 +89,7 @@ pub fn summarize(prefix: &str, detail: Option<&Value>) -> Value {
             "note": format!("The ledger has no {story}, so no roadmap has been put forward for {prefix}."),
             "next": format!(
                 "Draft the roadmap, then: rally ready {story}; rally claim {story} --team <team>; \
-                 rally submit {story} --team <team> --evidence owner/repo@<full commit>"
+                 rally submit {story} --team <team> --evidence \"$(rally head)\""
             ),
         });
     };
@@ -146,7 +146,7 @@ pub fn summarize(prefix: &str, detail: Option<&Value>) -> Value {
     out["next"] = json!(match stage {
         "not_started" => format!("rally claim {story} --team <team>, draft it, then submit it"),
         "drafting" | "revising" => format!(
-            "rally submit {story} --team <team> --evidence owner/repo@<full commit>, once it's pushed"
+            "rally submit {story} --team <team> --evidence \"$(rally head)\", once it's pushed"
         ),
         "awaiting_clearance" | "revision_awaiting_clearance" => format!(
             "The watchman (or, with none designated, another team) reads it: rally verify {story} \
