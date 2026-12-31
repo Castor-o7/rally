@@ -131,7 +131,8 @@ impl Cluster {
             .arg(&owned.data)
             .arg("-l")
             .arg(owned.dir.join("log"))
-            .args(["-w", "-t", "60", "start"])
+            // Its data is thrown away, so it needn't reach the disk at every commit (RAL-338).
+            .args(["-o", "-c fsync=off", "-w", "-t", "60", "start"])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
