@@ -275,8 +275,15 @@ fn rally_starts_reattaches_begins_and_stops() {
     trial.wait_for(&["lamplighter 0", "watchman 0"]);
     trial.type_rally("two", "other");
     let until = Instant::now() + Duration::from_secs(60);
-    while !said(&trial.outer(&["capture-pane", "-p", "-t", "two"])).contains("rally stop") {
-        assert!(Instant::now() < until, "it never said how to switch");
+    loop {
+        let shown = said(&trial.outer(&["capture-pane", "-p", "-t", "two"]));
+        if shown.contains("rally stop") {
+            break;
+        }
+        assert!(
+            Instant::now() < until,
+            "it never said how to switch: {shown}"
+        );
         std::thread::sleep(Duration::from_millis(50));
     }
     trial.outer(&["send-keys", "-t", "two", "Enter"]);

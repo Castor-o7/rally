@@ -5039,14 +5039,18 @@ enum Open {
     Window(Option<String>),
 }
 
-/// Whether no Rally was ever set up here: there's no pairing for a viewer to read with, and none answers.
+/// Whether no Rally was ever set up here: there's no pairing for a viewer to read with, and none of its own answers.
 fn nothing_to_view(config: &Path, bind: Option<&str>) -> Result<bool, String> {
     if view::viewer_pairing(config).exists() {
         return Ok(false);
     }
     let saved: view::Settings =
         view::read_json(&config.with_file_name(view::SETTINGS_FILE))?.unwrap_or_default();
-    Ok(!view::answering(bind.unwrap_or(saved.bind())))
+    let bind = bind.unwrap_or(saved.bind());
+    let ours = view::find_viewers(bind)
+        .into_iter()
+        .any(|pid| view::is_beside(pid, config));
+    Ok(!(ours && view::answering(bind)))
 }
 
 /// `rally view` (RAL-82): makes sure the viewer runs this build with these settings, then opens it.
@@ -5088,13 +5092,24 @@ fn view_command(
     let bind = settings.bind().to_owned();
     let exe = std::env::current_exe()?;
     let build = view::build_id(rally::COMMIT, &exe)?;
-    let running: Option<view::Running> =
-        view::read_json(&run_path)?.filter(|r: &view::Running| view::alive(r.pid));
+    let running: Option<view::Running> = view::read_json(&run_path)?.filter(|r: &view::Running| {
+        // The number may since have gone to another program.
+        view::alive(r.pid)
+            && view::find_viewers(r.settings.bind()).contains(&r.pid)
+            && view::is_beside(r.pid, config)
+    });
     let ours = running.as_ref().map(|r| r.pid);
-    let by_hand: Vec<u32> = view::find_viewers(&bind)
+    // Another Rally's viewer at the same address is never this one's to stop (RAL-374).
+    let (by_hand, others): (Vec<u32>, Vec<u32>) = view::find_viewers(&bind)
         .into_iter()
         .filter(|pid| Some(*pid) != ours)
-        .collect();
+        .partition(|pid| view::is_beside(*pid, config));
+    let other = others.first().map(|pid| {
+        let files = view::folder_of(*pid)
+            .map(|folder| format!(", with its files in {}", folder.display()))
+            .unwrap_or_default();
+        format!("another Rally's viewer at {bind} (process {pid}{files})")
+    });
     let mut notes: Vec<String> = Vec::new();
     let reason: Option<std::borrow::Cow<str>> = if stop {
         Some("you asked to stop it".into())
@@ -5126,10 +5141,16 @@ fn view_command(
         if notes.is_empty() {
             notes.push("no viewer was running".into());
         }
+        if let Some(other) = other {
+            notes.push(format!("left alone {other}"));
+        }
         return Ok(json!({"stopped": notes}).to_string());
     }
     if current.is_none() {
         if view::answering(&bind) {
+            if let Some(other) = other {
+                return Err(format!("left alone {other}. Use --bind for another address").into());
+            }
             if by_hand.is_empty() || restart {
                 return Err(format!(
                     "something other than a Rally viewer answers at {bind}: stop it, or use --bind"

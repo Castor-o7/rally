@@ -1650,6 +1650,104 @@ fn a_pairing_made_by_hand_keeps_its_own_viewer() {
     assert!(!home.path().join(".rally/sessions").exists());
 }
 
+/// RAL-374: a viewer of another home, at the same address, is left alone and named, whatever is asked.
+#[test]
+fn another_homes_viewer_is_left_alone() {
+    let homes = [(); 3].map(|()| tempfile::tempdir().unwrap());
+    let [first, second, nothing] = homes.each_ref().map(|home| home.path());
+    let pairing = format!(
+        r#"{{"address":"127.0.0.1:1","fingerprint":"{}","token":"t"}}"#,
+        "0".repeat(64)
+    );
+    for home in [first, second] {
+        std::fs::create_dir_all(home.join(".config/rally")).unwrap();
+        std::fs::write(home.join(".config/rally/client.json"), &pairing).unwrap();
+    }
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let bind = port.local_addr().unwrap().to_string();
+    drop(port);
+    let _end = NoViewer(bind.clone());
+    for home in [first, second, nothing] {
+        let folder = home.join(".config/rally");
+        std::fs::create_dir_all(&folder).unwrap();
+        let settings = format!(r#"{{"bind":"{bind}"}}"#);
+        std::fs::write(folder.join("view-settings.json"), settings).unwrap();
+    }
+    let command = |home: &std::path::Path, args: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_rally"));
+        command
+            .args(args)
+            .env("HOME", home)
+            .env_remove("RALLY_HOME")
+            .env_remove("RALLY_CONFIG")
+            .env_remove("RALLY_AGENT")
+            .env_remove("RALLY_DB");
+        command
+    };
+    let view = |home: &std::path::Path, args: &[&str]| {
+        let args = [&["view", "--no-open"], args].concat();
+        let out = command(home, &args).output().unwrap();
+        let text = [out.stdout, out.stderr].concat();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&text).into_owned(),
+        )
+    };
+    let running = || rally::view::find_viewers(&bind);
+
+    let (started, said) = view(first, &[]);
+    assert!(started, "{said}");
+    let its = running();
+    assert_eq!(its.len(), 1, "{said}");
+    let named = format!(
+        "left alone another Rally's viewer at {bind} (process {}, with its files in {})",
+        its[0],
+        first.join(".config/rally").display()
+    );
+    let (ok, said) = view(second, &["--stop"]);
+    assert!(
+        ok && said.contains("no viewer was running") && said.contains(&named),
+        "{said}"
+    );
+    for args in [&["--restart"][..], &[]] {
+        let (ok, said) = view(second, args);
+        assert!(!ok && said.contains(&named), "{args:?}: {said}");
+    }
+    // Where Rally was never set up.
+    for args in [&["--restart"][..], &[]] {
+        let (ok, said) = view(nothing, args);
+        let right = said.contains("Rally isn't running. Type `rally` to start it.");
+        assert!(!ok && right, "{args:?}: {said}");
+    }
+    let (ok, said) = view(nothing, &["--stop"]);
+    assert!(ok && said.contains(&named), "{said}");
+    // The number the second home wrote down has since gone to the first one's viewer.
+    let run = std::fs::read(first.join(".config/rally/view-run.json")).unwrap();
+    std::fs::write(second.join(".config/rally/view-run.json"), run).unwrap();
+    let (_, said) = view(second, &["--stop"]);
+    assert!(said.contains(&named), "{said}");
+    assert_eq!(running(), its);
+
+    let (_, said) = view(first, &["--stop"]);
+    assert!(said.contains("stopped the viewer"), "{said}");
+    assert!(running().is_empty());
+    // One it started by hand, with no --config to tell its home by, is still its own.
+    let mut by_hand = command(first, &["web", "--bind", &bind])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !rally::view::answering(&bind) {
+        assert!(std::time::Instant::now() < until, "it never answered");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let reaped = std::thread::spawn(move || by_hand.wait());
+    let (_, said) = view(first, &["--stop"]);
+    assert!(said.contains("started by hand"), "{said}");
+    reaped.join().unwrap().unwrap();
+}
+
 /// RAL-306: before Rally was ever set up there's nothing to view, and nothing is started or made.
 #[test]
 fn view_before_any_rally_says_to_type_rally() {

@@ -7,7 +7,8 @@
 //! `view.log`. None of them is `viewer.json`, which is the viewer's read-only pairing. The viewer
 //! is started with that pairing when it exists, so it reads with a credential that can't write.
 //! A viewer started by hand with `rally web` is found by its command line, but only stopped when
-//! asked to with `--restart` or `--stop`.
+//! asked to with `--restart` or `--stop`, and only if it reads from the same folder: another Rally's
+//! is left alone, and named (RAL-374).
 
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
@@ -215,6 +216,58 @@ pub fn reads_from(args: &[String], pairings: &Path) -> bool {
 /// This user's viewer processes serving at `bind`, found by command line in `/proc`.
 pub fn find_viewers(bind: &str) -> Vec<u32> {
     find(|args| is_viewer(args, bind))
+}
+
+/// The folder process `pid`, a viewer of this user's, has its pairing in: from its `--config`, or else from the
+/// environment it was started in, as [`crate::home`] and the command read it. `None` when that can't be told.
+pub fn folder_of(pid: u32) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+    let proc = Path::new("/proc").join(pid.to_string());
+    let words = |file: &str| -> Option<Vec<PathBuf>> {
+        let raw = std::fs::read(proc.join(file)).ok()?;
+        Some(
+            raw.split(|b| *b == 0)
+                .map(|word| std::ffi::OsString::from_vec(word.to_vec()).into())
+                .collect(),
+        )
+    };
+    let after = |word: &Path, start: &str| -> Option<PathBuf> {
+        let rest = word.to_str()?.strip_prefix(start)?;
+        (!rest.is_empty()).then(|| rest.into())
+    };
+    let args = words("cmdline")?;
+    let given = args
+        .iter()
+        .position(|a| a == Path::new("--config"))
+        .and_then(|i| args.get(i + 1).cloned())
+        .or_else(|| args.iter().find_map(|a| after(a, "--config=")));
+    let config = if let Some(given) = given {
+        given
+    } else {
+        let set = words("environ")?;
+        let var = |name: &str| set.iter().find_map(|v| after(v, &format!("{name}=")));
+        if let Some(config) = var("RALLY_CONFIG") {
+            config
+        } else if let Some(home) = var(crate::home::HOME_ENV) {
+            crate::parts::person_pairing(&crate::home::Home::at(&home))
+        } else {
+            var("HOME")?.join(".config/rally/client.json")
+        }
+    };
+    let at = std::fs::read_link(proc.join("cwd")).ok()?.join(config);
+    at.parent().map(Path::to_owned)
+}
+
+/// Whether process `pid`'s viewer has its pairing beside `config`.
+pub fn is_beside(pid: u32, config: &Path) -> bool {
+    let real = |folder: PathBuf| folder.canonicalize().unwrap_or(folder);
+    let ours = std::path::absolute(config)
+        .ok()
+        .and_then(|config| config.parent().map(Path::to_owned));
+    match (folder_of(pid), ours) {
+        (Some(its), Some(ours)) => real(its) == real(ours),
+        _ => false,
+    }
 }
 
 /// This user's other processes whose command line `wanted` picks.
