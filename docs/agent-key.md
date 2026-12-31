@@ -13,7 +13,8 @@ before ours.
 An agent started by a command reads its key from a variable, which the person names in setup. `rally with-key` sets it
 and becomes the agent, so the key is on no command line. The commands that agent runs can see it, and setup says so.
 
-**Later.** `rally key` adds, replaces or removes it, typed hidden as in setup.
+**Later.** `rally key` adds, replaces or removes it, typed hidden as in setup. A role with an agent of its own has a key of its
+own, `keys/other-<role>` for one started by a command. When there's more than one agent to choose from, `rally key` asks whose.
 
 **What an agent is refused.** Claude Code's settings deny the reading command and the key's folder, and it asks the
 person before running `rally key`. Rally gives no other agent such rules. An agent works as the person, though, and this

@@ -295,13 +295,13 @@ shows that Rally and the file fit together, not that the real program works.
 **An agent for each role.** `agents` in [`settings.json`](#configuration) names another agent for the Watchman, the
 Lamplighter or the teams. All teams run the same one. A role given another agent starts a new conversation, with its
 role and what the ledger holds. Rally keeps one conversation for each role, so changing from Claude Code to Codex and back
-starts a new one each time. Setup doesn't ask about roles, and `rally setup --yes` removes `agents`. Setup and `rally key`
-save a key only for the agent in `agent`, so a role's own `key_variable` isn't set today.
+starts a new one each time. Setup doesn't ask about roles, and `rally setup --yes` keeps `agents`. Setup asks for a key
+only for the agent in `agent`. `rally key` asks whose key it is when the roles use more than one agent that takes a key.
 
 **Where one agent is still assumed.** These are in the code today:
 
-- `agent` in `settings.json` is `claude` when it's absent, and `rally setup --yes` writes that without asking. In setup's
-  first question, Enter alone takes Claude Code when nothing was chosen before.
+- `agent` in `settings.json` is `claude` when it's absent, and `rally setup --yes` writes that without asking when no
+  agent was chosen. In setup's first question, Enter alone takes Claude Code when nothing was chosen before.
 - `rally init` writes to the `AGENTS.md` and `CLAUDE.md` it finds, and makes a `CLAUDE.md` when there is neither.
 - `rally session-start --hook` reads only the hook input and folders of Claude Code.
 
@@ -345,15 +345,16 @@ content security policy allows no inline script. See [docs/web.md](docs/web.md).
 
 ## Configuration
 
-`rally setup` asks the questions again, and `rally key` adds, replaces or removes an API key. Sessions read the
-answers when they start, so `rally stop` and then `rally` puts either change in every session.
+`rally setup` asks the questions again (`rally setup --yes` takes the defaults and keeps the agents), and `rally key` adds,
+replaces or removes an API key. Sessions read the answers when they start, so `rally stop` and then `rally` puts either
+change in every session.
 
 | `settings.json` | Values | Default |
 |---|---|---|
 | `agent` | The name of an agent file, `claude` or `codex`, or `other` for a command: the agent of every role that isn't in `agents` | `claude` when absent. Setup asks |
 | `agent_command` | For `other`: the command, as an array of words | – |
 | `agent_key_variable` | For `other`: the variable it reads its API key from | – |
-| `agents` | Another agent for a role: `watchman`, `lamplighter` or `teams`, each with its own `agent` and `command`. Its `key_variable` [has no effect yet](#agents), and setup doesn't ask for any of it | – |
+| `agents` | Another agent for a role: `watchman`, `lamplighter` or `teams`, each with its own `agent` and `command`. `key_variable` is, for a command, the variable it reads its API key from; `rally key` saves the key. Setup doesn't ask for any of it | – |
 | `lamplighter` | `window`, `background` | `window` |
 | `teams` | 1 to 12 | 4 |
 | `teams_in` | `window`, `background` | `window` when absent. Setup offers `background` |
