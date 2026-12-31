@@ -165,6 +165,16 @@ fn purpose(who: &str) -> &'static str {
     }
 }
 
+/// Words from the ledger on one line, whole: only what can't be seen, or would move a terminal's cursor, is left out.
+fn whole(text: &str) -> String {
+    let lines: Vec<&str> = text.split_whitespace().collect();
+    lines
+        .join(" ")
+        .chars()
+        .filter(|c| !c.is_control() && !crate::record::is_invisible(*c))
+        .collect()
+}
+
 /// `statement` for a person to read. `agent`: the program that has the role. `date` and `time`: a moment in the
 /// person's own words for it.
 pub fn text(
@@ -173,13 +183,13 @@ pub fn text(
     date: impl Fn(i64) -> String,
     time: impl Fn(i64) -> String,
 ) -> String {
-    let clean = |value: &Value| crate::session::clean(value.as_str().unwrap_or_default());
+    let clean = |value: &Value| whole(value.as_str().unwrap_or_default());
     let at = |row: &Value| row["at_ms"].as_i64().unwrap_or(0);
     let who = statement["role"].as_str().unwrap_or_default();
     let name = match who {
         "watchman" => "The Watchman".to_owned(),
         "lamplighter" => "The Lamplighter".to_owned(),
-        team => crate::session::clean(team),
+        team => whole(team),
     };
     let agent = agent.map(|agent| format!(" ({agent})")).unwrap_or_default();
     let mut lines = vec![format!("{name}{agent}"), purpose(who).to_owned()];
@@ -192,7 +202,7 @@ pub fn text(
     }
     for one in &instructions {
         let by = match one["relayed_by"].as_str() {
-            Some(by) => format!(" (passed on by {})", crate::session::clean(by)),
+            Some(by) => format!(" (passed on by {})", whole(by)),
             None => String::new(),
         };
         lines.push(format!(
@@ -332,6 +342,37 @@ mod tests {
                 .is_empty()
         );
         assert!(statement(&ledger, "teams").is_err());
+    }
+
+    /// The next agent has nothing but these words, so none is cut, escaped or dropped.
+    #[test]
+    fn the_persons_words_are_shown_whole() {
+        let words = format!(
+            "keep <Button> & \"Save\" as they are; {}and ask me first",
+            "check it twice, ".repeat(60)
+        );
+        let plan = format!("{}then APP-9", "one more thing; ".repeat(60));
+        let state =
+            json!({"change": "team_state", "team": "watchman", "status": "working", "note": plan});
+        let hidden = "wait\u{202e} for\u{200b} me\u{1b}[2J";
+        let ledger = Ledger::replay(&[
+            by("watchman", told("watchman", &words)),
+            by("watchman", told("watchman", hidden)),
+            by("watchman", state),
+        ])
+        .unwrap();
+        let said = text(
+            &statement(&ledger, "watchman").unwrap(),
+            None,
+            |_| "1 May".into(),
+            |_| "14:05".into(),
+        );
+        assert!(said.contains(&format!("- 1 May: \"{words}\"\n")), "{said}");
+        assert!(
+            said.contains(&format!("Now, as of 14:05: {plan}")),
+            "{said}"
+        );
+        assert!(said.contains("- 1 May: \"wait for me[2J\""), "{said}");
     }
 
     /// An instruction gives no authority: whatever lists grants, or looks for one, doesn't get it as a grant.
