@@ -438,8 +438,14 @@ function drawLamplighter(data) {
   if (!parts || !lamp) return box.replaceChildren();
   // Nobody knows what runs now, so nothing is said to.
   if (isStale()) {
-    return box.replaceChildren(flameOf("unknown"), h("div", "", h("span", "", "Not known now"),
-      problem ? h("small", "", "If Rally is stopped, type rally in a terminal") : ""));
+    // A tab left open may not reconnect after Rally stops or starts again (RAL-336), so it says what to
+    // type rather than wait.
+    const lost = problem
+      ? h("small", "", "Rally may have stopped or started again. Type ", h("code", "", "rally view"),
+          " to open the dashboard.")
+      : "";
+    return box.replaceChildren(flameOf("unknown"),
+      h("div", "", h("span", "", problem ? "Can't reach Rally" : "Not known now"), lost));
   }
   const open = data.phase === "open";
   const down = open ? data.teams.filter((team) => team.running === false) : [];

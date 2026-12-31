@@ -2179,11 +2179,16 @@ async function refresh() {
     if (!response.ok) throw new Error("status " + response.status);
     status = await response.json();
   } catch (error) {
-    freshnessProblem = "⚠ Can't reach the viewer, so this may be out of date";
+    freshnessProblem = "⚠ Can't reach Rally. Type rally view to open the dashboard.";
     showFreshness(Date.now());
     // Don't leave an earlier green check standing when nothing can back it up.
     const ledger = document.getElementById("ledger");
-    ledger.replaceChildren(el("p", "warning", "⚠ The viewer isn't answering, so the ledger's state is unknown"));
+    ledger.replaceChildren(el(
+      "p",
+      "warning",
+      // RAL-336: a tab left open may not reconnect after Rally stops or starts again.
+      "⚠ Can't reach Rally, so the ledger's state is unknown. It may have stopped or started again. Type rally view to open the dashboard.",
+    ));
     return;
   }
   if (reloadForNewCode(status)) return;
