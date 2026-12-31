@@ -112,6 +112,11 @@ impl Agent {
         Some(Self::Known(file.clone()))
     }
 
+    /// Every one that a file describes.
+    pub fn all() -> impl Iterator<Item = Self> {
+        KNOWN.iter().cloned().map(Self::Known)
+    }
+
     fn file(&self) -> Option<&AgentFile> {
         match self {
             Self::Known(file) => Some(file),
@@ -155,6 +160,35 @@ impl Agent {
 
     pub fn can(&self) -> Can {
         self.file().map_or(Can::NONE, |file| file.can)
+    }
+
+    /// What Rally can't do with it, each to follow "Rally can't:". None for one that does it all.
+    pub fn gaps(&self) -> Vec<&'static str> {
+        let can = self.can();
+        let mut gaps = Vec::new();
+        if !can.receive {
+            gaps.push(
+                "wake it. When the dashboard shows something new, tell the Watchman yourself",
+            );
+        } else if !can.wake {
+            gaps.push("wake it. It reads its messages when it next works, so tell it when something is new");
+        }
+        if !can.resume {
+            gaps.push(
+                "continue an earlier conversation. After a stop, each session starts afresh and reads\n\
+                 \x20   where things stand",
+            );
+        }
+        if !can.say_waiting {
+            gaps.push("see when it waits for your answer. `rally attach` shows each session");
+        }
+        if !can.say_begun {
+            gaps.push("see whether a session has begun, or is still asking you something first");
+        }
+        if self.sign_in_check().is_none() {
+            gaps.push("tell whether it's signed in");
+        }
+        gaps
     }
 
     /// The first message for the person to give it by hand, when its command has no place for one.
@@ -473,6 +507,31 @@ mod tests {
             agent.arguments(&start),
             ["--prompt", told, &format!("--note={told}"), "a b"]
         );
+    }
+
+    /// RAL-347: whatever an agent lacks, setup has a line for it, and none for one that lacks nothing.
+    #[test]
+    fn each_capability_that_s_missing_is_said() {
+        const REST: &str = "name = \"X\"\nprogram = \"x\"\narguments = []\n[sign_in]\ncheck = []\nfield = \"in\"\n[can]\n";
+        let names = ["receive", "wake", "resume", "say_begun", "say_waiting"];
+        let gaps = |without: Option<&str>| {
+            let can = names.map(|name| format!("{name} = {}\n", Some(name) != without));
+            let file = AgentFile::parse("x", &(REST.to_owned() + &can.concat())).unwrap();
+            Agent::Known(Arc::new(file)).gaps()
+        };
+        assert!(gaps(None).is_empty());
+        let mut said: Vec<&str> = names.iter().flat_map(|name| gaps(Some(name))).collect();
+        assert_eq!(said.len(), names.len(), "{said:?}");
+        said.sort();
+        said.dedup();
+        assert_eq!(said.len(), names.len(), "each has its own: {said:?}");
+        let can = serde_json::to_value(Can::ALL).unwrap();
+        assert_eq!(
+            can.as_object().unwrap().len(),
+            names.len(),
+            "a new one needs its line"
+        );
+        assert!(Agent::default().gaps().is_empty());
     }
 
     #[test]

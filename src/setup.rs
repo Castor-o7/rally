@@ -61,6 +61,13 @@ fn own(command: &[String]) -> Agent {
     })
 }
 
+/// The list of what Rally can't do with `agent`.
+fn cant(agent: &Agent) -> String {
+    let gaps = agent.gaps().into_iter();
+    let gaps: String = gaps.map(|gap| format!("\x20 - {gap}\n")).collect();
+    format!("Rally can't:\n{gaps}\n")
+}
+
 /// What the person answered.
 struct Answers {
     settings: Settings,
@@ -576,13 +583,9 @@ impl Asking<'_> {
             self.out,
             "\nWith this agent, Rally can:\n\
              \x20 - open a session for the Watchman, the Lamplighter and each team\n\
-             \x20 - record their work and show it on the dashboard\n\
-             Rally can't:\n\
-             \x20 - wake it. When the dashboard shows something new, tell the Watchman yourself\n\
-             \x20 - continue an earlier conversation. After a stop, each session starts afresh and reads\n\
-             \x20   where things stand\n\
-             \x20 - tell whether it's signed in\n\n",
+             \x20 - record their work and show it on the dashboard\n",
         )?;
+        say(self.out, &cant(&own(&command)))?;
         if !command
             .iter()
             .skip(1)

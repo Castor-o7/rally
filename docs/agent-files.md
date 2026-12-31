@@ -44,3 +44,16 @@ is refused.
 | `[[file]]` | A file written for each session: its `slot`, its `name` and its `json`. `[[file.also]]` adds to it `when` `commands_allowed`, `key_kept` or `own_marshal` |
 
 `tests/agent_file.rs` compares everything Claude Code is started with to what it was given before it had a file.
+
+## Adding an agent
+
+1. Write `agents/<name>.toml`, and add it to `OURS` in `src/agent_file.rs`. Put `false` for what you haven't seen work.
+2. Write a stand-in, `tests/agents/<name>.py`: a program that takes that agent's own options and files and does what it
+   does with them. `tests/agents/claude.py` says what every stand-in must write down.
+3. Run `cargo test --test conformance`. It starts a whole Rally with the stand-in and tries each thing the file says the
+   agent can do: its role, sign-in, key, command rules, conversation after a stop, the mark of a question, messages. For
+   each it can't, it checks that `rally status` or the role says so.
+
+Messages are tried only with the real Marshal: set `RALLY_TEST_MARSHAL_BIN` to a folder with `marshal-daemon` and
+`marshal-shim`. CI hasn't got it, so run that yourself. A stand-in does what its author believes the program does, so the
+test shows that Rally and the file fit together, not that the real program works. Only a real run shows that.
