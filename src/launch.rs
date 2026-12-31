@@ -1029,7 +1029,19 @@ fn open_again(
         if tmux.sessions()?.iter().any(|session| session.name == *who) {
             tmux.run(&["kill-session", "-t", &format!("={who}")])?;
         }
-        ensure(home, tmux, project, who)?;
+        let mut started = ensure(home, tmux, project, who);
+        // tmux's server ends with its last session, and refuses one that's asked of it just then.
+        for _ in 0..10 {
+            if !started
+                .as_ref()
+                .is_err_and(|why| why.contains("server exited"))
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+            started = ensure(home, tmux, project, who);
+        }
+        started?;
     }
     // tmux says it started whatever became of the program, so each is watched.
     let until = Instant::now() + STAYS;
