@@ -2,7 +2,7 @@
 # Builds the `rally` that people download (RAL-273), from this checkout's commit, with the licences of what's in it.
 # usage: scripts/release/build-rally.sh <out-dir> [work-dir]
 # Without the viewer's window, which would need the system's WebKitGTK: the dashboard opens in the browser instead.
-# Needs cargo, git, python3, a C compiler and what build-openssl.sh needs. OPENSSL_DIR names one already built.
+# Needs git, python3, a C compiler, the Rust that check-rust.sh names and what build-openssl.sh needs. OPENSSL_DIR names one already built.
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd -P)
@@ -12,6 +12,7 @@ work=${2:-$(mktemp -d)}
 mkdir -p "$out" "$work"; out=$(cd "$out" && pwd -P); work=$(cd "$work" && pwd -P)
 [ -z "$(ls -A "$out")" ] || { echo "build-rally: $out isn't empty" >&2; exit 1; }
 
+"$here/check-rust.sh"
 if [ -z "${OPENSSL_DIR:-}" ]; then
   "$here/build-openssl.sh" "$work/openssl-static" "$work"
   export OPENSSL_DIR=$work/openssl-static
