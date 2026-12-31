@@ -103,7 +103,7 @@ that Git ignores, such as a `.env`, and tells you what to do.
 ## How it works
 
 - **Two agents look after things.** The Watchman plans with you and checks finished work. The Lamplighter keeps Rally
-  itself running.
+  and your computer running well, so the teams don't run out of memory or disk space.
 - **The ledger records every claim, submission and check,** says how each is known, and can show that it hasn't been
   rewritten.
 - **Whoever did the work never verifies it.** Someone else reads it first, at an exact commit.
