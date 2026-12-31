@@ -51,12 +51,13 @@ set -g extended-keys on
 set -s escape-time 10
 set -g window-size latest
 set -g remain-on-exit failed
+set -g remain-on-exit-format "This agent has stopped. Close this and type: rally status  (#{?#{!=:#{pane_dead_signal},},signal #{pane_dead_signal},status #{pane_dead_status}})"
 set -g set-titles on
 set -g set-titles-string "Rally: #{session_name}"
 set -g status-style "bg=default,fg=default,dim"
 set -g status-left " Rally: #{session_name} "
 set -g status-left-length 40
-set -g status-right "`rally view` dashboard | `rally stop` ends all | closing this ends nothing "
+set -g status-right "#{?#{e|<:#{client_width},96},`rally stop` ends all ,`rally view` dashboard | `rally stop` ends all | closing this ends nothing }"
 set -g status-right-length 80
 set -g window-status-format ""
 set -g window-status-current-format ""
@@ -295,6 +296,22 @@ pub fn attach(home: &Home, who: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// [`attach`] for what was typed: with no name, it says which there are.
+pub fn attach_named(home: &Home, who: Option<&str>) -> Result<(), String> {
+    if let Some(who) = who {
+        return attach(home, who);
+    }
+    let sessions = Tmux::new(home)?.sessions()?;
+    let running: Vec<&str> = sessions.iter().map(|s| s.name.as_str()).collect();
+    Err(match running.first() {
+        None => "Rally isn't running. Type `rally` to start it.".to_owned(),
+        Some(first) => format!(
+            "say which one, such as `rally attach {first}`. Running now: {}.",
+            running.join(", ")
+        ),
+    })
+}
+
 /// The Watchman's `rally begin`: the rally in the ledger, then a terminal for each team.
 pub fn begin(
     home: &Home,
@@ -386,8 +403,13 @@ pub fn status(home: &Home) -> Result<Value, String> {
 pub fn status_words(status: &Value) -> String {
     let rows = |of: &str| status[of].as_array().cloned().unwrap_or_default();
     let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
+    let parts_run = rows("parts").iter().any(|part| part["ok"] == json!(true));
     let mut out = if status["running"] == json!(true) {
         format!("Rally is running in {}\n", text(&status["project"]))
+    } else if parts_run {
+        "Rally's background parts are running, but none of its agents. `rally` starts the agents; \
+         `rally stop` stops the rest.\n"
+            .to_owned()
     } else {
         "Rally isn't running. Type `rally` to start it.\n".to_owned()
     };
@@ -460,6 +482,7 @@ pub fn stop(home: &Home, only_teams: bool) -> Result<String, String> {
     let _lock = Lock::take(home)?;
     let tmux = Tmux::new(home)?;
     let mut ended = Vec::new();
+    let parts_ran = !only_teams && parts::up(home)?;
     for session in tmux.sessions()? {
         if !only_teams || team_number(&session.name).is_some() {
             tmux.run(&["kill-session", "-t", &format!("={}", session.name)])?;
@@ -471,8 +494,9 @@ pub fn stop(home: &Home, only_teams: bool) -> Result<String, String> {
         let _ = std::fs::remove_file(begun_file(home)?);
         parts::stop(home)?;
     }
-    Ok(match (ended.is_empty(), only_teams) {
-        (true, _) => "Nothing was running.".to_owned(),
+    Ok(match (ended.is_empty() && !parts_ran, only_teams) {
+        (true, true) => "No team was running.".to_owned(),
+        (true, false) => "Nothing was running.".to_owned(),
         (false, true) => format!("Closed {}.", ended.join(", ")),
         (false, false) => {
             "Rally is stopped. Everything it recorded is kept; `rally` starts it again.".to_owned()

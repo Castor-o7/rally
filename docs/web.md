@@ -249,7 +249,7 @@ runs past the window. Reaching the page from a phone is a separate matter, RAL-3
 - **Track records** (RAL-27), under Teams, repeat `rally track-record`: each team's verifications and
   send-backs (verified records) and problems reported (blockers it declared, and how many are open), each with
   when the last one was. Counts and dates only: no scores or ranking.
-- **Ledger check** repeats `rally check`. It can't show a rewrite of the whole host without a saved head.
+- **Ledger check** repeats `rally check`. It can't show a rewrite of the whole host without a saved head, which the page says in plain words.
 
 ## With no rally open (RAL-69)
 
@@ -333,7 +333,7 @@ lists them, declared. Adding a project that's already in, or removing one that i
 removing the last project; that's closing the rally. The same rule as `rally-session` decides who may do it.
 It's one record kind, `rally_project`, and the first one ends the rollback window.
 
-Beside the rally, **Standing in force** (RAL-136) lists every hold, condition and grant not yet ended, holds
+Beside the rally, **Rules in force** (RAL-136) lists every hold, condition and grant not yet ended, holds
 first: what it holds or allows, the story or team it's on, what releases a hold or a grant's scope, and who declared
 it and when, labelled declared. They decide what may happen in the rally, such as a deploy held until a soak ends,
 so they sit where the rally is read. The viewer reads them from the service's `/v1/standings`, a light read on every

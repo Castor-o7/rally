@@ -17,6 +17,12 @@ const STRIPED = ["claimed", "in_review", "sent_back"];
 const onBoard = location.pathname === "/board";
 const byId = (id) => document.getElementById(id);
 
+// A story's title without the test it ends with, "Done when: …", which its own page shows (RAL-313).
+function nameOf(title) {
+  const text = String(title || "");
+  return text.replace(/[\s.;,:]*\bdone when:[\s\S]*$/i, "") || text;
+}
+
 function h(tag, className, ...kids) {
   const node = document.createElement(tag);
   if (className) node.className = className;
@@ -89,7 +95,7 @@ function middle(data, story) {
   if (!box) return;
   if (story) {
     const team = story.team && story.state !== "ready" ? h("p", "dim", String(story.team)) : null;
-    box.replaceChildren(h("p", "dim", story.id), h("p", "title", story.title || "No title"),
+    box.replaceChildren(h("p", "dim", story.id), h("p", "title", nameOf(story.title) || "No title"),
       h("p", "", WORDS[story.state] || "State not known"), team || "");
     return;
   }
@@ -129,7 +135,7 @@ function middle(data, story) {
 const left = (data) => data.planned_not_started || [];
 const plannedLine = (data) => left(data).length + " planned, not started";
 function planned(data, most) {
-  const names = left(data).slice(0, most).map((story) => h("li", "", String(story.title || story.id)));
+  const names = left(data).slice(0, most).map((story) => h("li", "", String(nameOf(story.title) || story.id)));
   const more = left(data).length - names.length;
   const box = h("div", "", h("p", "dim", plannedLine(data)), h("ul", "", ...names, more ? h("li", "dim", "and " + more + " more") : null));
   box.className = "planned";
@@ -170,7 +176,7 @@ function drawRing(data, width, height, small) {
       if (story.state === "verified") picture.append(s("path", { d: shape, fill: "var(--verified)", filter: "url(#blur)", opacity: "var(--shine)" }));
       const segment = s("path", { class: "seg", d: shape, fill: fillOf(story.state), stroke: colourOf(story.state),
         tabindex: segments.length ? -1 : 0, role: "link", "data-id": story.id, "pointer-events": "all",
-        "aria-label": `${story.id}, ${story.title || "no title"}: ${WORDS[story.state] || "state not known"}${story.team ? ", " + story.team : ""}` });
+        "aria-label": `${story.id}, ${nameOf(story.title) || "no title"}: ${WORDS[story.state] || "state not known"}${story.team ? ", " + story.team : ""}` });
       segment.story = story;
       if (data.total > 60) segment.style.strokeWidth = "0.8";
       segments.push(segment);
@@ -302,7 +308,7 @@ function drawTeams(data, ring, width, height, small) {
     const off = team.running === false;
     const colour = off ? "var(--wrong)" : colourOf(team.state);
     const item = h("li", "team" + (side ? " " + side : "") + (off ? " off" : ""), h("b", "", String(team.name)),
-      team.story ? h("p", "", String(team.title || team.story)) : null, teamWords(team));
+      team.story ? h("p", "", String(nameOf(team.title) || team.story)) : null, teamWords(team));
     if (team.stopped && team.stopped.note) item.title = String(team.stopped.note);
     item.style.setProperty("--state", colour);
     if (!small) {
@@ -336,7 +342,7 @@ function mark(state) {
 }
 
 function card(story, goal, team) {
-  const link = h("a", "", String(story.title || story.id));
+  const link = h("a", "", String(nameOf(story.title) || story.id));
   link.href = "/details#/story/" + encodeURIComponent(story.id);
   const facts = [story.title ? story.id : null, story.state === "ready" ? null : story.team].filter(Boolean)
     .flatMap((fact, i) => [i ? " · " : null, keep(String(fact))]);

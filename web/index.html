@@ -27,7 +27,7 @@
         <p class="eyebrow">Details</p>
         <h1>Rally</h1>
         <p class="muted">Everything Rally has recorded. The operator is you.</p>
-        <nav aria-label="Views"><a href="/">Lantern</a> · <a href="/board">Board</a></nav>
+        <nav aria-label="Views"><a href="/">Lantern</a><a href="/board">Board</a><a href="/details" aria-current="page">Details</a></nav>
       </div>
     </div>
     <p id="freshness" class="muted" role="status">Loading…</p>
@@ -39,9 +39,9 @@
   <main id="overview">
     <section id="inbox-section" aria-labelledby="inbox-title">
       <!-- RAL-193: the arrow folds the panel away; the heading keeps its counts, so nothing urgent hides. -->
-      <h2 id="inbox-title"><button type="button" id="inbox-fold" class="fold" aria-expanded="true" aria-controls="inbox-body"><span class="fold-arrow" aria-hidden="true"></span><span id="inbox-title-text">Operator inbox</span></button></h2>
+      <h2 id="inbox-title"><button type="button" id="inbox-fold" class="fold" aria-expanded="true" aria-controls="inbox-body"><span class="fold-arrow" aria-hidden="true"></span><span id="inbox-title-text">Your inbox</span></button></h2>
       <div id="inbox-body">
-        <p class="muted">Everything waiting on the operator, urgent first, then oldest first. Tick an item off when it's done or seen.</p>
+        <p class="muted">Everything waiting on you, urgent first, then oldest first. Tick an item off when it's done or seen.</p>
         <div id="inbox" class="panel"></div>
       </div>
     </section>
@@ -70,7 +70,7 @@
       <div><dt><span class="label">observed</span></dt><dd>came from a system, not from an agent's account of itself</dd></div>
       <div><dt><span class="label">declared</span></dt><dd>an agent or person said so</dd></div>
       <div><dt><span class="label">verified</span></dt><dd>someone other than its author checked it</dd></div>
-      <div><dt><span class="label">attested</span></dt><dd>Muster set it from the machine's pairing, not the session</dd></div>
+      <div><dt><span class="label">attested</span></dt><dd>set from the computer's own pairing with Rally, not by the session</dd></div>
     </dl>
     <p>A label in a column's header covers every cell in that column. A cell carries its own only where its column mixes kinds.</p>
   </footer>

@@ -184,7 +184,7 @@ function sharedLabel(rows, column) {
 
 function table(headers, rows) {
   const wrap = el("div", "table-wrap");
-  const tbl = el("table");
+  const tbl = el("table", "stacks");
   const head = el("tr");
   const shared = headers.map((_, column) => sharedLabel(rows, column));
   headers.forEach((header, column) => {
@@ -200,6 +200,7 @@ function table(headers, rows) {
     row.forEach((cell, column) => {
       const plain = !isCellObject(cell);
       const td = el("td", plain ? "" : cell.className || "");
+      td.dataset.head = String(headers[column] || ""); // Shown beside it on a narrow screen.
       // Said once in the header when the whole column shares it; on the cell where it differs.
       if (!plain && cell.label && !shared[column]) td.append(el("span", "label", cell.label), " ");
       const content = plain ? cell : cell.text;
@@ -254,7 +255,7 @@ function renderLedger(ledger, backup, now, untrusted, rally, roster) {
     for (const problem of check.problems || []) root.append(el("p", "warning", problem));
     for (const note of check.notes || []) root.append(el("p", "muted", note));
     root.append(el("p", "muted", ["Record " + check.head.seq + ", read ", ago(ledger.read_at_ms, now),
-      ". This check can't show a rewrite of the whole host without a saved head."]));
+      ". On its own, this check can't show that the whole record was replaced."]));
   }
   if (check && !check.ok) {
     root.append(el("p", "muted", "Its contents aren't shown, because they can't be trusted."));
@@ -323,10 +324,10 @@ function tickedLine(closed) {
 }
 
 function inboxCount(inbox) {
-  if (!inbox || inbox.available === false) return "Operator inbox: not read";
+  if (!inbox || inbox.available === false) return "Your inbox: not read";
   const open = inbox.open || 0;
-  if (!open) return "Operator inbox: empty";
-  return "Operator inbox: " + counted(open, "item", "items") + " open"
+  if (!open) return "Your inbox: empty";
+  return "Your inbox: " + counted(open, "item", "items") + " open"
     + (inbox.urgent ? ", " + inbox.urgent + " urgent" : "");
 }
 
@@ -341,11 +342,11 @@ function holdsUp(held) {
 function renderInbox(inbox, tickInfo, now) {
   const root = drawing("inbox");
   const heading = document.getElementById("inbox-title");
-  const title = inboxCount(inbox).replace(/^Operator inbox: /, "");
+  const title = inboxCount(inbox).replace(/^Your inbox: /, "");
   if (heading) {
     // RAL-193: the text sits beside the fold arrow, inside its button, so writing it keeps the button.
     const label = document.getElementById("inbox-title-text") || heading;
-    const text = "Operator inbox · " + title;
+    const text = "Your inbox · " + title;
     if (label.textContent !== text) label.textContent = text;
     heading.dataset.urgent = inbox && inbox.urgent ? "yes" : "no";
   }
@@ -460,14 +461,14 @@ document.addEventListener("change", inboxTicked);
 // beside the rally because they decide what may happen in it. A grant confers no authority.
 function standingBox(standings, now) {
   const box = el("div", "standings");
-  box.append(el("h3", "", "Standing in force"));
+  box.append(el("h3", "", "Rules in force"));
   if (!standings || standings.available === false) {
     box.append(el("p", "muted", "Not read: " + ((standings && standings.reason) || "the viewer didn't say.")));
     return box;
   }
   const rows = standings.standings || [];
   if (!rows.length) {
-    box.append(el("p", "muted", "No hold, condition or grant is in force."));
+    box.append(el("p", "muted", "None. A rule can hold work back, say what must come first, or allow something."));
     return box;
   }
   const order = { hold: 0, condition: 1, grant: 2 };
@@ -1680,7 +1681,10 @@ function renderStory(status, id, now) {
   const history = [...read.entries.values()].sort((a, b) => b.seq - a.seq); // Newest first.
   const last = (kind) => history.find((entry) => entry.change.change === kind);
   const made = history.find((entry) => entry.change.title);
-  root.append(el("h2", "", row.title || (made && made.change.title) || id));
+  const title = row.title || (made && made.change.title) || id;
+  const test = /[\s.;,:]*\b(done when:[\s\S]*)$/i.exec(title);
+  root.append(el("h2", "", (test && title.slice(0, test.index)) || title));
+  if (test && test.index) root.append(el("p", "story-test", test[1]));
   const where = el("p", "figure");
   where.append(el("span", "story-id", id), " ", el("span", "state-pill", [el("span", "dot s-" + detail.state),
     STORY_STATES[detail.state] || String(detail.state).replace(/_/g, " ")]));
@@ -2212,7 +2216,7 @@ function foldInbox(folded, remember) {
   if (!button || !body) return;
   body.hidden = folded;
   button.setAttribute("aria-expanded", String(!folded));
-  button.title = folded ? "Show the operator inbox" : "Hide the operator inbox";
+  button.title = folded ? "Show your inbox" : "Hide your inbox";
   if (!remember) return;
   try {
     if (folded) localStorage.setItem(INBOX_FOLDED, "yes");

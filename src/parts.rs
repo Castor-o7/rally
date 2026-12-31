@@ -239,8 +239,25 @@ pub fn restore(home: &Home, from: Option<&str>) -> Result<String, String> {
 }
 
 /// Ends one part of [`NAMES`] and starts it again, with whatever needs it.
-pub fn restart(home: &Home, part: &str) -> Result<(), String> {
-    Set::new(home, &Programs::find()?).restart(part)
+pub fn restart(home: &Home, part: Option<&str>) -> Result<(), String> {
+    let part = part.ok_or_else(|| {
+        format!(
+            "say which part, such as `rally restart viewer`: they are {}",
+            NAMES.join(", ")
+        )
+    })?;
+    let programs = Programs::find()?;
+    let set = Set::new(home, &programs);
+    // It would start them all, with no agent to use them (RAL-313).
+    if NAMES.contains(&part) && !set.up()? {
+        return Err("Rally isn't running. Type `rally` to start it.".to_owned());
+    }
+    set.restart(part)
+}
+
+/// Whether any of Rally's background parts runs, besides the viewer.
+pub fn up(home: &Home) -> Result<bool, String> {
+    Set::new(home, &Programs::default()).up()
 }
 
 /// The `backups` part: backs the ledger up whenever the newest backup is a day old. Runs until it's stopped.

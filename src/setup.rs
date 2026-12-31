@@ -382,7 +382,9 @@ impl Asking<'_> {
             Lamplighter::Background => "background",
         };
         let Some(lamplighter) = self.answer(
-            "The Lamplighter is the session that keeps Rally itself running.\n\
+            "The Watchman is the session you talk to. It splits the work, gives it to the teams and\n\
+             checks what they finish.\n\n\
+             The Lamplighter is the session that keeps Rally itself running.\n\
              Should it have its own window, or run in the background?",
             shown,
             "Please type window or background.",
