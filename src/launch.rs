@@ -1636,6 +1636,12 @@ fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
     }
 }
 
+/// The folder's name of the project Rally runs in.
+pub fn project_name(home: &Home) -> Option<String> {
+    let project = running(home).ok().flatten()?;
+    Some(project.file_name()?.to_string_lossy().into_owned())
+}
+
 pub(crate) fn running(home: &Home) -> Result<Option<PathBuf>, String> {
     Ok(read_running(home)?.map(|running| running.project))
 }

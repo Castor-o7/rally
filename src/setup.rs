@@ -71,6 +71,8 @@ fn cant(agent: &Agent) -> String {
 /// What the person answered.
 struct Answers {
     settings: Settings,
+    /// Whether the person ever chose the agent in `settings`. Until then it's only what the type needs.
+    agent_chosen: bool,
     key: Option<Key>,
     /// Whether they answered every question.
     finished: bool,
@@ -81,7 +83,7 @@ struct Answers {
 pub fn run(home: &Home, current: Option<Settings>) -> Result<Option<Settings>, String> {
     let mut out = std::io::stdout();
     let first = current.is_none();
-    let current = current.or_else(|| unfinished(home)).unwrap_or_default();
+    let current = current.or_else(|| unfinished(home));
     check_git(&run_tool)?;
     let answers = ask(
         current,
@@ -94,7 +96,13 @@ pub fn run(home: &Home, current: Option<Settings>) -> Result<Option<Settings>, S
         &Hidden::begin,
     )?;
     if !answers.finished {
-        if first {
+        if first && !answers.agent_chosen {
+            // The agent is the first question, so there's no answer to keep, and none may look like one.
+            say(
+                &mut out,
+                "\n\nSetup was stopped, and Rally hasn't started. Type `rally` to carry on.\n",
+            )?;
+        } else if first {
             keep_unfinished(home, &answers.settings)?;
             say(
                 &mut out,
@@ -143,9 +151,38 @@ pub fn run(home: &Home, current: Option<Settings>) -> Result<Option<Settings>, S
 
 /// `rally setup --yes`: the defaults, asking nothing, so it never grants a permission. The agents the person chose aren't
 /// ours to change back (RAL-359).
-pub fn defaults(home: &Home) -> Result<Settings, String> {
+/// `agent` is the one to use from now on, by its file's name. With none given or chosen before it refuses.
+pub fn defaults(home: &Home, agent: Option<&str>) -> Result<Settings, String> {
+    let names = || {
+        let all: Vec<String> = Agent::all()
+            .map(|agent| agent.key_name().to_owned())
+            .collect();
+        all.join(", ")
+    };
     // Settings that can't be read are what this replaces.
-    let before = Settings::load(home).ok().flatten().unwrap_or_default();
+    let before = Settings::load(home).ok().flatten();
+    let before = match (agent, before) {
+        (None, Some(before)) => before,
+        (None, None) => {
+            return Err(format!(
+                "no agent has been chosen yet. Say which: `rally setup --yes --agent <name>`. The agents: {}",
+                names()
+            ));
+        }
+        (Some(id), before) => {
+            if Agent::known(id).is_none() {
+                return Err(format!(
+                    "there's no agent called {id:?}. The agents: {}",
+                    names()
+                ));
+            }
+            Settings {
+                agent: id.to_owned(),
+                agents: before.map(|before| before.agents).unwrap_or_default(),
+                ..Settings::default()
+            }
+        }
+    };
     let settings = Settings {
         teams_in: Some(Place::Background),
         agent: before.agent,
@@ -245,7 +282,8 @@ fn whose_key(
 
 /// `rally key`: adds, replaces or removes the key.
 pub fn change_key(home: &Home) -> Result<(), String> {
-    let settings = Settings::load(home)?.unwrap_or_default();
+    // Without settings nobody has said whose key it would be.
+    let settings = Settings::load(home)?.ok_or("Rally isn't set up yet. Type `rally` first.")?;
     let mut out = std::io::stdout();
     let mut input = std::io::stdin().lock();
     let mut with_a_key = settings.with_a_key()?;
@@ -445,7 +483,7 @@ fn teams(typed: &str, now: (u8, Place)) -> Option<(u8, Place)> {
 
 /// The questions, in order. Stopping at one keeps the answers to those before it.
 fn ask(
-    current: Settings,
+    current: Option<Settings>,
     here: &Here,
     input: &mut dyn BufRead,
     out: &mut dyn Write,
@@ -457,7 +495,8 @@ fn ask(
          Press Enter to take the answer shown, or type q to stop.\n\n",
     )?;
     let mut answers = Answers {
-        settings: current,
+        agent_chosen: current.is_some(),
+        settings: current.unwrap_or_default(),
         key: None,
         finished: false,
     };
@@ -475,9 +514,10 @@ impl Asking<'_> {
     /// `None`: they stopped.
     fn all(&mut self, answers: &mut Answers, here: &Here) -> Result<Option<()>, String> {
         let settings = &mut answers.settings;
-        let Some(agent) = self.agent(settings, here)? else {
+        let Some(agent) = self.agent(settings, answers.agent_chosen, here)? else {
             return Ok(None);
         };
+        answers.agent_chosen = true;
         let name = agent.name();
         let way_in = (here.way_in)(&agent);
         let taken = match agent {
@@ -592,7 +632,12 @@ impl Asking<'_> {
     }
 
     /// Which agent, and for another one its command. Kept in `settings` once it can be started.
-    fn agent(&mut self, settings: &mut Settings, here: &Here) -> Result<Option<Agent>, String> {
+    fn agent(
+        &mut self,
+        settings: &mut Settings,
+        chosen: bool,
+        here: &Here,
+    ) -> Result<Option<Agent>, String> {
         let known: Vec<Agent> = Agent::all().collect();
         let last = known.len() + 1;
         let mut menu = String::from("Which agent do you use?\n");
@@ -620,9 +665,17 @@ impl Asking<'_> {
         let now = known
             .iter()
             .position(|agent| agent.key_name() == settings.agent);
-        let shown = now.map_or(last, |at| at + 1).to_string();
+        // Nobody's agent is assumed: Enter alone takes only one that was chosen before.
+        let shown = match chosen {
+            true => now.map_or(last, |at| at + 1).to_string(),
+            false => String::new(),
+        };
+        let prompt = match chosen {
+            true => format!("Enter = {shown} > "),
+            false => "Type a number > ".to_owned(),
+        };
         let choice = loop {
-            say(self.out, &format!("Enter = {shown} > "))?;
+            say(self.out, &prompt)?;
             let Some(typed) = self.line()? else {
                 return Ok(None);
             };
@@ -972,7 +1025,7 @@ mod tests {
     fn asked_with(current: Option<Settings>, way_in: WayIn, typed: &str) -> (Answers, String) {
         let mut out = Vec::new();
         let got = ask(
-            current.unwrap_or_default(),
+            current,
             &Here {
                 runs: &|agent| agent.program() != "missing",
                 way_in: &|_| way_in,
@@ -993,7 +1046,7 @@ mod tests {
 
     #[test]
     fn enter_each_time_is_the_defaults_and_grants_nothing() {
-        let (got, out) = asked_with(None, SIGNED_IN, "\n\n\n\n\n");
+        let (got, out) = asked_with(None, SIGNED_IN, "1\n\n\n\n\n");
         assert!(got.finished && got.key.is_none());
         let teams_in = Some(Place::Background);
         assert_eq!(
@@ -1004,14 +1057,15 @@ mod tests {
             }
         );
         assert!(!got.settings.allow_rally_commands);
-        assert_eq!(out.matches("Enter = ").count(), QUESTIONS, "{out}");
+        // Every question but the agent, which nobody is given.
+        assert_eq!(out.matches("Enter = ").count(), QUESTIONS - 1, "{out}");
         assert!(out.contains("5 of 5. ") && out.contains("five short questions"));
         assert!(out.contains("all of them use your Claude plan"), "{out}");
     }
 
     #[test]
     fn answers_are_kept_and_an_unusable_one_is_asked_again() {
-        let (got, out) = asked(None, "\n\nattic\nBackground\n0\n13\nsix\n 6 \nmaybe\nY\n");
+        let (got, out) = asked(None, "1\n\nattic\nBackground\n0\n13\nsix\n 6 \nmaybe\nY\n");
         assert_eq!(
             (got.lamplighter, got.teams, got.allow_rally_commands),
             (Place::Background, 6, true)
@@ -1032,7 +1086,7 @@ mod tests {
             ("b 2", (2, Background)),
             ("2 windows", (2, Window)),
         ] {
-            let (got, _) = asked(None, &format!("\n\n\n{typed}\n\n"));
+            let (got, _) = asked(None, &format!("1\n\n\n{typed}\n\n"));
             assert_eq!(
                 (got.teams, got.teams_in),
                 (wanted.0, Some(wanted.1)),
@@ -1040,7 +1094,7 @@ mod tests {
             );
         }
         for wrong in ["0 window", "3 4", "window background", "3 attic", "13 b"] {
-            let (_, out) = asked(None, &format!("\n\n\n{wrong}\n\n\n"));
+            let (_, out) = asked(None, &format!("1\n\n\n{wrong}\n\n\n"));
             assert!(out.contains("both, such as: 3 window"), "{wrong}: {out}");
             assert!(out.contains("or both, for example: 3 window\n"), "{out}");
         }
@@ -1075,19 +1129,19 @@ mod tests {
         for typed in [
             "q\n",
             "",
-            "\n",
-            "\n\u{3}",
-            "\nq\n",
-            "\n\nq\n",
-            "\n\n\nquit\n",
-            "\n\n\n\n",
+            "1\n",
+            "1\n\u{3}",
+            "1\nq\n",
+            "1\n\nq\n",
+            "1\n\n\nquit\n",
+            "1\n\n\n\n",
             "3\n",
             "3\nq\n",
         ] {
             let (got, _) = asked_with(None, SIGNED_IN, typed);
             assert!(!got.finished, "{typed:?}");
         }
-        let (got, _) = asked_with(None, SIGNED_IN, "\n\nbackground\n3\n");
+        let (got, _) = asked_with(None, SIGNED_IN, "1\n\nbackground\n3\n");
         let settings = got.settings;
         assert_eq!(
             (settings.lamplighter, settings.teams),
@@ -1103,7 +1157,7 @@ mod tests {
 
     #[test]
     fn a_key_is_taken_or_skipped_and_never_said_back() {
-        let (got, out) = asked_with(None, SIGNED_IN, &format!("\na key\n {MADE_UP} \n\n\n\n"));
+        let (got, out) = asked_with(None, SIGNED_IN, &format!("1\na key\n {MADE_UP} \n\n\n\n"));
         assert!(got.finished);
         assert_eq!(got.key.unwrap().reveal(), MADE_UP);
         assert!(!out.contains(MADE_UP) && !out.contains("a key\n"), "{out}");
@@ -1155,7 +1209,7 @@ mod tests {
             (kept, "already has an API key for", "keep it"),
             (in_shell, "in ANTHROPIC_API_KEY", "no key"),
         ] {
-            let (_, out) = asked_with(None, way_in, "\n\n");
+            let (_, out) = asked_with(None, way_in, "1\n\n");
             assert!(out.contains(says), "{out}");
             assert!(out.contains(&format!("Enter = {enter} >")), "{out}");
             assert!(way_in == shut || !way_in.shut(), "{way_in:?}");
@@ -1273,13 +1327,13 @@ mod tests {
             out.contains("Claude Code session, and all of them use your Claude plan"),
             "{out}"
         );
-        assert!(!asked(None, "\n\n\n\n\n").1.contains("every role but"));
+        assert!(!asked(None, "1\n\n\n\n\n").1.contains("every role but"));
     }
 
     #[test]
     fn a_missing_claude_code_ends_setup_with_where_to_get_it() {
         let got = ask(
-            Settings::default(),
+            Some(Settings::default()),
             &Here {
                 runs: &|_| false,
                 way_in: &|_| SIGNED_IN,
@@ -1352,7 +1406,7 @@ mod tests {
             teams_in: Some(Place::Background),
             ..Settings::default()
         };
-        assert_eq!(defaults(&home).unwrap(), wanted);
+        assert_eq!(defaults(&home, None).unwrap(), wanted);
         assert_eq!(Settings::load(&home).unwrap(), Some(wanted));
     }
 
@@ -1370,11 +1424,59 @@ mod tests {
             teams_in: Some(Place::Background),
             ..given
         };
-        assert_eq!(defaults(&home).unwrap(), wanted);
-        assert_eq!(Settings::load(&home).unwrap(), Some(wanted));
-        // Settings that can't be read are what it's there to replace.
-        std::fs::write(home.settings_file(), "{").unwrap();
-        assert!(defaults(&home).is_ok());
+        assert_eq!(defaults(&home, None).unwrap(), wanted);
+        assert_eq!(Settings::load(&home).unwrap().as_ref(), Some(&wanted));
+        // Another for everyone leaves a role's own.
+        let codex = defaults(&home, Some("codex")).unwrap();
+        assert_eq!(
+            (codex.agent.as_str(), &codex.agents),
+            ("codex", &wanted.agents)
+        );
+        assert!(codex.agent_command.is_empty() && codex.agent_key_variable.is_none());
+    }
+
+    /// RAL-369: no agent is anyone's unless they said so.
+    #[test]
+    fn no_agent_is_assumed_when_none_was_chosen() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().join("r"));
+        std::fs::create_dir_all(home.root()).unwrap();
+        for broken in [false, true] {
+            if broken {
+                // Settings that can't be read say nothing of an agent, and are what `--agent` replaces.
+                std::fs::write(home.settings_file(), "{").unwrap();
+            }
+            let why = defaults(&home, None).unwrap_err();
+            assert!(
+                why.contains("`rally setup --yes --agent <name>`")
+                    && why.ends_with("claude, codex"),
+                "{why}"
+            );
+            assert!(
+                defaults(&home, Some("gemini"))
+                    .unwrap_err()
+                    .contains("no agent called \"gemini\"")
+            );
+            assert_eq!(home.settings_file().exists(), broken);
+        }
+        assert_eq!(defaults(&home, Some("codex")).unwrap().agent, "codex");
+        // Nor by Enter, or by stopping before one was chosen.
+        let (got, out) = asked_with(None, SIGNED_IN, "\n\n2\nq\n");
+        assert_eq!(
+            (got.settings.agent.as_str(), got.agent_chosen),
+            ("codex", true)
+        );
+        assert_eq!(out.matches("Type a number > ").count(), 3, "{out}");
+        assert_eq!(
+            out.matches("Please type a number from 1 to 3").count(),
+            2,
+            "{out}"
+        );
+        assert!(!asked_with(None, SIGNED_IN, "\nq\n").0.agent_chosen);
+        // 0.1.0's settings, which may not name it, meant Claude Code, and still do.
+        let old: Settings = serde_json::from_str(r#"{"version": 1, "teams": 4}"#).unwrap();
+        let (got, _) = asked(Some(old), "\n\n\n\n\n");
+        assert_eq!(got.agent, "claude");
     }
 
     #[test]

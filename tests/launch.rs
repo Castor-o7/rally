@@ -117,8 +117,13 @@ impl Trial {
 
     fn outer(&self, args: &[&str]) -> Output {
         let socket = self.path("outer.sock");
+        // A server ends with its last session, and refuses one that's asked of it just then.
+        let conf = self.path("outer.conf");
+        std::fs::write(&conf, "set -s exit-empty off\n").unwrap();
         self.command("tmux", "app")
-            .args(["-f", "/dev/null", "-S"])
+            .arg("-f")
+            .arg(conf)
+            .arg("-S")
             .arg(socket)
             .args(args)
             .output()
