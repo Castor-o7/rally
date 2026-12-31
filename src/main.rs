@@ -3776,8 +3776,13 @@ fn digest_pass(
         if let Some(home) = &launched {
             let to = rally::launch::address(home, name);
             if to.is_none() {
-                row["decision"] = json!("due, and kept until the Watchman is started");
-                row["not_started"] = json!(true);
+                // Neither is anything to alarm the operator about: `rally status` says the second.
+                row["not_told"] = json!(true);
+                row["decision"] = json!(if rally::launch::cannot_hear(home, name) {
+                    "due, and kept: the Watchman's agent can't be sent messages"
+                } else {
+                    "due, and kept until the Watchman is started"
+                });
             }
             return to;
         }
@@ -4036,8 +4041,7 @@ fn digest_pass(
                     .to_owned();
                 let delivery = match (due, row["decision"] == "sent") {
                     (_, true) => Delivery::Sent,
-                    // No one has started a Watchman yet, which is nothing to alarm the operator about.
-                    _ if row["not_started"] == true => Delivery::NotDue,
+                    _ if row["not_told"] == true => Delivery::NotDue,
                     (true, false) => Delivery::Undelivered(&why),
                     (false, false) => Delivery::NotDue,
                 };

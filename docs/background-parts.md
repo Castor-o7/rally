@@ -56,6 +56,13 @@ After you answer No, a team that has stopped may go on saying it's waiting for y
 
 For another agent, Rally can't see any of this. For one with no window, `rally status` says so, with when it was last active.
 
+## When your agent can't be sent messages
+
+With an agent started by a command of your own, Rally's messages reach nobody: not the digest, not the word that a check is due,
+not the warning that memory or disk runs short. The parts still run and look. `rally status` marks them `NOT SENT` in place of
+`ok`, with what to ask the Watchman and the Lamplighter yourself, and a shortage it couldn't tell. The dashboard says it too.
+The same mark shows for an agent that gets messages but isn't woken by them.
+
 ## When the computer restarts
 
 They keep running when you close the terminal, but not when the computer restarts. Type `rally` again.

@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
-use crate::agent::{self, Agent, Start};
+use crate::agent::{self, Agent, Can, Start};
 use crate::digest_loop::now_ms;
 use crate::home::{HOME_ENV, Home};
 use crate::settings::{MAX_TEAMS, Place, Settings};
@@ -35,6 +35,8 @@ const ROLES: [(&str, &str); 3] = [
 
 /// Added to the role of an agent that can't be sent messages.
 const NO_MESSAGES: &str = include_str!("../roles/no-messages.md");
+/// Added to the role of one that can be, and isn't woken by them.
+const NO_WAKE: &str = include_str!("../roles/no-wake.md");
 
 const FIRST_LINE: &str = "Start, as your role says.";
 const RESUMED_LINE: &str =
@@ -522,7 +524,7 @@ fn no_older_sessions(home: &Home, tmux: &Tmux) -> Result<(), String> {
         .map(|session| session.name)
         .filter(|who| {
             let started = started_as(home, who);
-            started.hears && !started.has_token
+            started.can().receive && !started.has_token
         })
         .collect();
     if older.is_empty() {
@@ -544,7 +546,7 @@ pub fn status(home: &Home) -> Result<Value, String> {
             json!({"name": s.name, "ok": !s.dead,
                    "never_began": s.dead && s.name == WATCHMAN && yet_to_begin(home),
                    "waiting_for_you": stopped_at(home, s, now_ms()),
-                   "prompts_seen": started_as(home, &s.name).hears,
+                   "prompts_seen": started_as(home, &s.name).can().say_waiting,
                    "on_a_screen": s.shown,
                    "last_active_ms": s.active,
                    "to_paste": started_as(home, &s.name).to_paste,
@@ -553,7 +555,7 @@ pub fn status(home: &Home) -> Result<Value, String> {
         .collect();
     let parts: Vec<Value> = parts::health(home)
         .into_iter()
-        .map(|part| json!({"name": part.name, "ok": part.ok, "detail": part.detail, "shown": part.shown}))
+        .map(|part| json!({"name": part.name, "ok": part.ok, "detail": part.detail, "shown": part.shown, "unsent": part.unsent}))
         .collect();
     let mut not_started = serde_json::Map::new();
     for who in [WATCHMAN, LAMPLIGHTER] {
@@ -670,10 +672,10 @@ pub fn status_words(status: &Value) -> String {
     let quiet =
         status["running"] != json!(true) && parts.iter().all(|part| part["ok"] != json!(true));
     for part in parts.iter().filter(|_| !quiet) {
-        let mark = if part["ok"] == json!(true) {
-            "ok"
-        } else {
-            "NOT OK"
+        let mark = match (part["ok"] == json!(true), &part["unsent"]) {
+            (false, _) => "NOT OK",
+            (true, Value::Null) => "ok",
+            (true, _) => "NOT SENT",
         };
         out += &format!(
             "  {:<14}{mark}: {}\n",
@@ -746,6 +748,7 @@ fn ensure(home: &Home, tmux: &Tmux, project: &Path, who: &str) -> Result<bool, S
     }
     let settings = Settings::load(home)?.unwrap_or_default();
     let agent = settings.agent()?;
+    let can = agent.can();
     let program = agent.find()?;
     let ours = home.sessions()?.join(slug(project));
     std::fs::create_dir_all(&ours)
@@ -771,14 +774,16 @@ fn ensure(home: &Home, tmux: &Tmux, project: &Path, who: &str) -> Result<bool, S
     let resume = earlier.is_some();
     let id = earlier.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     // Kept for the day the person chooses that agent again.
-    if agent.hears() {
+    if can.receive || can.resume {
         write(&id_file, &id)?;
     }
     prompts::forget(home, who);
     let watchman = address(home, WATCHMAN).unwrap_or_default();
     let mut text = role_text(who, project, settings.teams, &check, &watchman)?;
-    if !agent.hears() {
+    if !can.receive {
         text += NO_MESSAGES;
+    } else if !can.wake {
+        text += NO_WAKE;
     }
     write(&role, &text)?;
     // It has this role only if it said something since it was given it: a start can fail before that.
@@ -786,7 +791,7 @@ fn ensure(home: &Home, tmux: &Tmux, project: &Path, who: &str) -> Result<bool, S
     let has_it = |given: &Given| given.role == hash && agent.spoke_since(&id, given.at_ms);
     let (given, new_role) = match started_as(home, who).given {
         // Another agent's start says nothing about the conversation that's kept.
-        given if !agent.hears() => (given, false),
+        given if !can.resume => (given, false),
         Some(given) if resume && has_it(&given) => (Some(given), false),
         _ => {
             let at_ms = now_ms();
@@ -848,7 +853,7 @@ fn ensure(home: &Home, tmux: &Tmux, project: &Path, who: &str) -> Result<bool, S
         line: &line,
     }));
     let at_ms = now_ms();
-    if agent.hears() {
+    if can.say_begun {
         // Before it starts, since its session's start takes this away.
         prompts::starting(home, who, at_ms)?;
     }
@@ -857,7 +862,8 @@ fn ensure(home: &Home, tmux: &Tmux, project: &Path, who: &str) -> Result<bool, S
         .map_err(|why| format!("couldn't run tmux: {why}"))?;
     if out.status.success() {
         let started = Started {
-            hears: agent.hears(),
+            hears: can.receive,
+            can: Some(can),
             to_paste: agent.to_paste(&role),
             at_ms,
             given,
@@ -949,7 +955,20 @@ fn role_text(
 
 /// Whether `who` is one of Rally's own agents, started as one that can't be sent messages.
 pub fn cannot_hear(home: &Home, who: &str) -> bool {
-    is_ours(who) && !started_as(home, who).hears
+    is_ours(who) && !started_as(home, who).can().receive
+}
+
+/// Why what Rally sends `who` by itself, such as the digest, doesn't do its work. `None`: it does, or `who` was never
+/// started.
+pub fn unsent(home: &Home, who: &str) -> Option<&'static str> {
+    let can = started_as(home, who).can();
+    match can {
+        _ if !can.receive => Some("agent can't be sent messages"),
+        _ if !can.wake => {
+            Some("agent isn't woken by messages, and has them only when it next works")
+        }
+        _ => None,
+    }
 }
 
 fn is_ours(who: &str) -> bool {
@@ -959,7 +978,7 @@ fn is_ours(who: &str) -> bool {
 /// Where Marshal delivers to `who`: the id its session was started with. `None`: it
 /// has never been started in the project now being worked on, or its agent can't be sent messages.
 pub fn address(home: &Home, who: &str) -> Option<String> {
-    if !started_as(home, who).hears {
+    if !started_as(home, who).can().receive {
         return None;
     }
     let project = running(home).ok()??;
@@ -986,8 +1005,10 @@ pub fn address_of_then(home: &Home, who: &str, at_ms: i64) -> Option<String> {
 /// How a session was started, in `<agent>.json` beside its role. The settings may have changed since.
 #[derive(Serialize, Deserialize)]
 struct Started {
-    /// Whether it can be sent messages.
+    /// Whether it can be sent messages: all that a Rally before RAL-345 wrote, and what it reads.
     hears: bool,
+    #[serde(default)]
+    can: Option<Can>,
     /// The first message, when the person has to give it by hand.
     to_paste: Option<String>,
     /// When, in milliseconds since the Unix epoch.
@@ -999,6 +1020,13 @@ struct Started {
     /// Whether it gives Marshal our token. One that 0.1.0 opened doesn't.
     #[serde(default)]
     has_token: bool,
+}
+
+impl Started {
+    fn can(&self) -> Can {
+        self.can
+            .unwrap_or(if self.hears { Can::ALL } else { Can::NONE })
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1020,11 +1048,26 @@ fn started_as(home: &Home, who: &str) -> Started {
     };
     read().unwrap_or(Started {
         hears: true,
+        can: None,
         to_paste: None,
         at_ms: 0,
         given: None,
         has_token: false,
     })
+}
+
+/// Writes down that each of `names` was started by an agent that can do only what `can` says.
+#[cfg(test)]
+pub(crate) fn started_for_test(home: &Home, names: &[&str], can: &str) {
+    let project = Path::new("/p/app");
+    save_running(home, project).unwrap();
+    let ours = home.sessions().unwrap().join(slug(project));
+    std::fs::create_dir_all(&ours).unwrap();
+    for who in names {
+        let text = format!(r#"{{"hears": true, "can": {can}, "to_paste": null, "at_ms": 1}}"#);
+        write(&ours.join(format!("{who}.json")), &text).unwrap();
+        write(&ours.join(format!("{who}.id")), &format!("{who}-id")).unwrap();
+    }
 }
 
 // ---- The project ----
@@ -1594,6 +1637,8 @@ mod tests {
         .unwrap();
         save_running(&home, project).unwrap();
         assert!(cannot_hear(&home, "team-1") && !cannot_hear(&home, "team-2"));
+        // What an older Rally wrote says one thing for all of them.
+        assert!(unsent(&home, "team-1").is_some() && unsent(&home, "team-2").is_none());
         assert!(!cannot_hear(&home, "calm-otter"));
 
         let send = |names: &[&str]| {

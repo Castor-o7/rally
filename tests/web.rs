@@ -2169,7 +2169,12 @@ fn everything_is_running_is_said_only_when_it_is() {
             look([team("team-1", down), team("team-2", down)]),
             look([team("team-1", { running: null, not_started: "waiting" })]),
             look([team("team-1")], { watchman: { waiting: 0, running: false } }),
-            look([team("team-1", down)], { phase: "closed", closed_at_ms: 1 })];
+            look([team("team-1", down)], { phase: "closed", closed_at_ms: 1 }),
+            // RAL-345: it runs, and what it sends reaches nobody. A team that's down comes first.
+            look([team("team-1")], { parts: { ok: true, stopped: [], unsent: ["Not told", "Ask it"] } })
+                + "|" + document.querySelector("#lamplighter small").textContent,
+            look([team("team-1", down)], { parts: { ok: true, stopped: [], unsent: ["Not told", "Ask it"] } })];
+        look([team("team-1")]);
         problem = true;
         tick();
         seen.push(document.querySelector("#lamplighter div").textContent);
@@ -2196,6 +2201,8 @@ fn everything_is_running_is_said_only_when_it_is() {
             "Teams not started yet",
             "Watchman isn't running",
             "Everything is running",
+            "Not told|Ask it",
+            "team-1 isn't running",
             "Can't reach RallyRally may have stopped or started again. Type rally view to open the dashboard.",
             "Everything is running"
         ]),

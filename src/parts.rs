@@ -138,6 +138,8 @@ pub struct PartHealth {
     pub detail: String,
     /// For the dashboard, when it hasn't simply stopped: what's wrong and what to do, with no path in it.
     pub shown: Option<[&'static str; 2]>,
+    /// For the dashboard, when it runs and what it sends does nothing, since the agent can't take it (RAL-345).
+    pub unsent: Option<[&'static str; 2]>,
 }
 
 /// What [`start`] left running.
@@ -641,9 +643,27 @@ impl<'a> Set<'a> {
                     }
                     Ok(answer)
                 });
+                let home = Home::at(&self.root);
+                // Only of one that runs: the launcher's own records are looked for in a folder it makes.
+                let unsent = match *name {
+                    _ if answer.is_err() => None,
+                    "digest" => crate::launch::unsent(&home, WATCHMAN).map(|why| {
+                        let detail = format!(
+                            "the Watchman's {why}. Ask the Watchman yourself to look at what's new"
+                        );
+                        (detail, UNSENT)
+                    }),
+                    "checks" => crate::checks::unsent(&home),
+                    _ => None,
+                };
+                let (answer, unsent) = match unsent {
+                    Some((detail, shown)) => (Ok(detail), Some(shown)),
+                    None => (answer, None),
+                };
                 PartHealth {
                     name: (*name).to_owned(),
                     ok: answer.is_ok(),
+                    unsent,
                     shown: answer
                         .as_ref()
                         .err()
@@ -1599,6 +1619,12 @@ impl<'a> Set<'a> {
         Ok(())
     }
 }
+
+/// What the dashboard says when Rally's own messages do nothing with this agent.
+pub(crate) const UNSENT: [&str; 2] = [
+    "Your agent isn't told what's new",
+    "Ask the Watchman to look. rally status says more",
+];
 
 /// How a digest that runs is doing, by its last look at the ledger and its last start (RAL-303). It has as long
 /// for its first look as between any two.

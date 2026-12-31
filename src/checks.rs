@@ -48,6 +48,8 @@ pub struct Kept {
     pub room: room::Kept,
     /// The prompt the Watchman was last told of, for each agent, by when it came (RAL-330).
     pub prompts_told: BTreeMap<String, i64>,
+    /// The last look's news of memory or disk, when the Lamplighter can't be sent it (RAL-345).
+    pub untold: Option<String>,
 }
 
 /// The last check someone was sent.
@@ -147,11 +149,16 @@ fn tell_room(
     send: impl Fn(&str, &str) -> Sent,
 ) {
     kept.room.look(room, now_ms);
+    kept.untold = None;
     if kept.open_since_ms.is_none() {
         kept.room.skip_kills(room, now_ms);
         return;
     }
-    let Some((news, to)) = kept.room.news(room, now_ms).zip(address(LAMPLIGHTER)) else {
+    let Some(news) = kept.room.news(room, now_ms) else {
+        return;
+    };
+    let Some(to) = address(LAMPLIGHTER) else {
+        kept.untold = Some(news);
         return;
     };
     match send(&to, &news) {
@@ -346,6 +353,53 @@ pub fn health(home: &Home, now_ms: i64) -> Result<String, String> {
     .into())
 }
 
+/// What the person has to do themselves while a rally is open, when a check or a warning can't do its work: a
+/// sentence for `rally status`, and the words for the dashboard.
+pub fn unsent(home: &Home) -> Option<(String, [&'static str; 2])> {
+    let kept = read(home);
+    kept.open_since_ms?;
+    let to_do = [
+        (
+            WATCHMAN,
+            "the Watchman's",
+            "Ask it now and then to do its check",
+        ),
+        (
+            LAMPLIGHTER,
+            "the Lamplighter's",
+            "Ask it now and then to look at the computer",
+        ),
+    ];
+    let mut lines: Vec<String> = to_do
+        .iter()
+        .filter_map(|(who, whose, ask)| {
+            let why = launch::unsent(home, who)?;
+            Some(format!("{whose} {why}. {ask}"))
+        })
+        .collect();
+    if lines.is_empty() {
+        return None;
+    }
+    let Some(news) = kept
+        .untold
+        .filter(|_| launch::cannot_hear(home, LAMPLIGHTER))
+    else {
+        return Some((lines.join(". "), parts::UNSENT));
+    };
+    lines.insert(
+        0,
+        format!(
+            "this computer is running short, and the Lamplighter can't be told. {}",
+            news.trim_end_matches('.')
+        ),
+    );
+    let shown = [
+        "This computer is running short",
+        "The Lamplighter can't be told. Type rally status",
+    ];
+    Some((lines.join(". "), shown))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -430,6 +484,59 @@ mod tests {
         assert!(told[0].contains("Never answer it"), "{told:?}");
         let own = vec![(WATCHMAN.to_owned(), mark(0))];
         assert!(look(&own, 9 * PROMPT_MS, delivered).is_empty());
+    }
+
+    #[test]
+    fn what_reaches_nobody_is_said_and_never_called_well() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().join("r"));
+        std::fs::create_dir_all(home.root().join("parts")).unwrap();
+        let started = |can: &str| launch::started_for_test(&home, &[WATCHMAN, LAMPLIGHTER], can);
+        let gb = 1u64 << 30;
+        let low = Room {
+            memory: Some(room::Space {
+                free: gb,
+                total: 16 * gb,
+            }),
+            ..Room::default()
+        };
+        let look = |open: bool| {
+            let mut kept = Kept {
+                open_since_ms: open.then_some(OPEN),
+                ..read(&home)
+            };
+            for minute in 0..3 {
+                let now = OPEN + minute * MINUTE_MS;
+                let none = |_: &str| None;
+                tell_room(&mut kept, &low, now, none, |_, _| unreachable!());
+                kept.looked_ms = now;
+            }
+            parts::write_whole(&file(&home), &kept).unwrap();
+        };
+        started(r#"{"receive": false}"#);
+        look(false);
+        assert_eq!(unsent(&home), None, "no rally is open, so nothing is due");
+        look(true);
+        let (said, shown) = unsent(&home).unwrap();
+        assert!(
+            said.contains("Memory: 1.0 GB available of 16.0 GB"),
+            "{said}"
+        );
+        assert!(
+            said.contains("the Watchman's agent can't be sent messages"),
+            "{said}"
+        );
+        assert!(shown[0].contains("running short"), "{shown:?}");
+        // One that has them later is sent them, so only the waking is said.
+        started(r#"{"receive": true, "wake": false}"#);
+        let (said, shown) = unsent(&home).unwrap();
+        assert!(
+            said.contains("isn't woken") && !said.contains("Memory"),
+            "{said}"
+        );
+        assert_eq!(shown, parts::UNSENT);
+        started(r#"{"receive": true, "wake": true}"#);
+        assert_eq!(unsent(&home), None);
     }
 
     #[test]
