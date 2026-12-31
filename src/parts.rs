@@ -1235,6 +1235,11 @@ impl<'a> Set<'a> {
     }
 
     fn start_viewer(&self, written: &mut Written) -> Result<(), String> {
+        // Never the port it had, and it isn't a second lock on the same door. While Rally was stopped, any account
+        // could answer there and leave a page open in the person's browser. On the same port that page would count as
+        // Rally's own, and read everything through the person's own browser, which `own_account` lets in.
+        let before = written.ports.remove("viewer");
+        let _held = before.map(|port| TcpListener::bind((Ipv4Addr::LOCALHOST, port)));
         self.choose_port(written, "viewer")?;
         let pairings = self.pairings();
         // Theirs to fill in. Without a file, the viewer shows the projects Rally itself was made with.

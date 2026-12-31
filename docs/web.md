@@ -483,6 +483,10 @@ why.
 ## What protects it
 
 - **Loopback only.** It refuses any other address. Viewing from a phone is RAL-34, with its own review.
+- **Only your own account, on Linux.** The kernel lists which account owns each local connection, and the viewer closes
+  any that isn't its own account's. Cookies go to every port of 127.0.0.1, so another account can be sent one; it can't
+  use it. A viewer that `rally` started also takes a new port at each start, since a page another account left open on
+  the old one would count as the viewer's. On a system without such a list, every account can connect.
 - **Only a signed-in browser.** Every request needs a session cookie, HttpOnly and SameSite=Strict, so a script
   can't read it and another site's request doesn't carry it. Without one, the answer is 401 and nothing else.
 - **The key never travels in a URL.** It's 32 random bytes in a file only your account can read (a key file

@@ -2414,7 +2414,7 @@ pub async fn serve(
         .with_state(app);
     listener.set_nonblocking(true)?;
     let listener = tokio::net::TcpListener::from_std(listener)?;
-    axum::serve(listener, router).await?;
+    axum::serve(crate::own_account::OwnOnly(listener), router).await?;
     Ok(())
 }
 
@@ -3294,9 +3294,12 @@ async fn sign_in_posted(app: &App, request: Request) -> Response {
     else {
         return (StatusCode::METHOD_NOT_ALLOWED, "this page is read-only").into_response();
     };
-    // Spaces picked up with it, as a form sends them.
-    let offered = offered.replace("%20", "+");
-    sign_in(app, offered.trim_matches('+'))
+    // White space picked up with it, as a form sends it: a copy from a terminal can bring a line's end.
+    let mut code = offered.to_owned();
+    for space in ["%20", "%09", "%0A", "%0D", "%0a", "%0d"] {
+        code = code.replace(space, "+");
+    }
+    sign_in(app, code.trim_matches('+'))
 }
 
 /// Exchanges a one-time code for a session cookie, once, before it expires.

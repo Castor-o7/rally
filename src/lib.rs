@@ -56,6 +56,7 @@ pub mod marshal_rooms;
 pub mod merge_check;
 pub mod merge_notes;
 pub mod next;
+pub mod own_account;
 pub mod own_marshal;
 pub mod parts;
 pub mod prompts;

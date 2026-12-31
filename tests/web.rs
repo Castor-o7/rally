@@ -681,9 +681,9 @@ fn a_code_is_pasted_into_the_page() {
         old.1
     );
     assert_eq!(press("nonsense").0, 401);
-    // Copied with the spaces around it.
+    // Copied with the white space around it.
     let code = code["code"].as_str().unwrap();
-    assert_eq!(press(&format!("++{code}%20")).0, 303);
+    assert_eq!(press(&format!("+%09{code}%20%0D%0A")).0, 303);
     assert_eq!(press(code).0, 401, "it works once");
 }
 

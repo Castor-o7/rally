@@ -1279,12 +1279,18 @@ fn a_start_shows_the_dashboards_code_until_a_browser_is_signed_in() {
     trial.outer(&["send-keys", "-t", "one", "Enter"]);
     trial.wait_for(&["lamplighter 0", "watchman 1"]);
 
-    // The next start opens the dashboard and asks for nothing.
+    // The next start is on another port, opens the dashboard and asks for nothing.
     assert!(trial.rally(&["stop"]).status.success());
     trial.wait_for(&[]);
     start("two");
     trial.wait_for(&["lamplighter 0", "watchman 1"]);
-    assert_eq!(opened().lines().count(), 2, "{}", opened());
+    let opened = opened();
+    let each: Vec<&str> = opened.lines().collect();
+    assert_eq!(each.len(), 2, "{opened}");
+    assert_ne!(
+        each[0], each[1],
+        "another account could have used the old port"
+    );
 }
 
 /// RAL-306: `rally view` opens Rally's own viewer or none, and `rally stop` leaves none.

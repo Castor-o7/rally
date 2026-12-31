@@ -179,7 +179,10 @@ fn one_start_does_it_all_and_the_data_stays() {
 
     let again = set.0.start().unwrap();
     assert_eq!(again.started, NAMES);
-    assert_eq!(again.viewer, parts.viewer, "a listener keeps its port");
+    assert_ne!(
+        again.viewer, parts.viewer,
+        "a page another account left open on the old port would read this Rally through the person's own browser"
+    );
     let (_, said) = rally(&set.0, "team-1", &["show", "DEMO-1", "--field", "state"]);
     assert_eq!(said.trim(), "claimed");
 
