@@ -505,6 +505,8 @@ function answerBox(ask, stop) {
   text.readOnly = Boolean(draft.sending || ask.gone);
   text.dataset.answer = ask.seq;
   text.setAttribute("aria-label", "Your answer");
+  text.setAttribute("aria-describedby", "keys-" + ask.seq);
+  text.enterKeyHint = "send";
   const send = h("button", "", draft.sending ? "Sending…" : "Send");
   send.type = "submit";
   send.disabled = Boolean(draft.sending || stop) || !draft.text.trim();
@@ -520,10 +522,21 @@ function answerBox(ask, stop) {
   });
   const said = h("small", stop ? "wrong" : "", stop || draft.said);
   said.setAttribute("role", "status");
-  const form = h("form", "", text, ask.gone ? null : send, cancel, said);
+  const keys = h("small", "keys", "Enter sends, Shift+Enter makes a new line");
+  keys.id = "keys-" + ask.seq;
+  const form = h("form", "", text, ask.gone ? null : keys, ask.gone ? null : send, cancel, said);
+  text.addEventListener("keydown", (event) => {
+    // An Enter that ends a word being composed isn't for the form: Safari says so only by the code 229.
+    if (event.key !== "Enter" || event.shiftKey || event.isComposing || event.keyCode === 229) return;
+    event.preventDefault();
+    // One held down, or the second of two quick ones, was meant for the answer already sent: it mustn't send
+    // again, nor replace somebody else's answer that has only just been shown.
+    if (event.repeat || Date.now() < (draft.enterAfter || 0)) return;
+    form.requestSubmit();
+  });
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
-    if (draft.sending || stop) return;
+    if (draft.sending || stop || !draft.text.trim()) return;
     draft.sending = true;
     draft.said = "";
     drawAsks(true);
@@ -547,6 +560,7 @@ function answerBox(ask, stop) {
       draft.said = "Rally didn't reply. Press Send again: it's recorded only once.";
     }
     draft.sending = false;
+    draft.enterAfter = Date.now() + 700;
     drawAsks(true);
     refresh();
   });

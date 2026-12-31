@@ -15,6 +15,7 @@ def listen(name):
     host, port = os.environ[name].rsplit(":", 1)
     s = socket.create_server((host, int(port))); return s
 a, b = listen("MARSHAL_BIND"), listen("MARSHAL_HOOK_BIND")
+print("marshal-daemon listening on", os.environ["MARSHAL_BIND"], flush=True)
 print(sorted(k for k in os.environ if k.startswith(("RALLY_", "MARSHAL_", "MYKO_", "PG"))), flush=True)
 time.sleep(3600)
 "#;
@@ -275,6 +276,76 @@ fn two_rallies_on_one_machine_never_meet() {
         "stopping one leaves the other: {:?}",
         two.0.health()
     );
+}
+
+/// RAL-325: a port is chosen while it's free, and another program can take it before the part does.
+#[test]
+fn a_port_taken_just_before_a_part_starts_is_swapped_for_another() {
+    for (part, setting) in [
+        ("messages", "MARSHAL_BIND"),
+        ("messages", "MARSHAL_HOOK_BIND"),
+        ("service", "--bind"),
+        ("viewer", "--bind"),
+    ] {
+        let mut scratch = Scratch::new();
+        // In front of the real program: says where it was told to listen, and waits until that's taken.
+        let real = match part {
+            "messages" => scratch.programs.marshal_daemon.clone(),
+            _ => scratch.programs.rally.clone(),
+        };
+        let (at, go) = (scratch.root("at"), scratch.root("go"));
+        let front = scratch.root("front");
+        let which = match part {
+            "messages" => format!("at=${setting}"),
+            "service" => {
+                "case \" $* \" in *' serve '*) all=$*; at=${all#*--bind }; at=${at%% *};; esac"
+                    .to_owned()
+            }
+            _ => "case \" $* \" in *' web '*) all=$*; at=${all#*--bind }; at=${at%% *};; esac"
+                .to_owned(),
+        };
+        let text = format!(
+            "#!/bin/sh\nat=\n{which}\nif [ -n \"$at\" ] && [ ! -e '{at}' ]; then\n  echo \"$at\" >'{at}.new'; mv '{at}.new' '{at}'\n  \
+             while [ ! -e '{go}' ]; do sleep 0.02; done\nfi\nexec '{real}' \"$@\"\n",
+            at = at.display(),
+            go = go.display(),
+            real = real.display()
+        );
+        std::fs::write(&front, text).unwrap();
+        std::fs::set_permissions(&front, std::fs::Permissions::from_mode(0o755)).unwrap();
+        match part {
+            "messages" => scratch.programs.marshal_daemon = front,
+            _ => scratch.programs.rally = front,
+        }
+        let set = Stop(scratch.set("one"));
+        let taken = std::thread::scope(|s| {
+            let start = s.spawn(|| set.0.start());
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while !at.exists() {
+                assert!(
+                    std::time::Instant::now() < until && !start.is_finished(),
+                    "{part} never started"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            let first = std::fs::read_to_string(&at).unwrap().trim().to_owned();
+            let taken = std::net::TcpListener::bind(&first).unwrap();
+            std::fs::write(&go, "").unwrap();
+            start.join().unwrap().unwrap();
+            taken
+        });
+        let first = taken.local_addr().unwrap().to_string();
+        assert!(all_ok(&set.0), "{part}: {:?}", set.0.health());
+        let now = ports(&scratch.root("one"));
+        assert!(
+            now.as_object()
+                .unwrap()
+                .values()
+                .all(|port| *port != first.as_str()),
+            "{part}: {first} is another program's, in {now}"
+        );
+        assert!(rally(&set.0, "team-1", &["ready", "DEMO-1"]).0, "{part}");
+    }
 }
 
 #[test]

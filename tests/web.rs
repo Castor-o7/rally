@@ -2135,6 +2135,143 @@ fn everything_is_running_is_said_only_when_it_is() {
     );
 }
 
+/// RAL-334, with real key presses: Enter sends an answer once, and only when it's meant to.
+#[test]
+fn enter_sends_an_answer_once() {
+    let Some(chrome) = browser() else { return };
+    let viewer = start();
+    let probe = r##"(async () => {
+        const wait = async (test, what) => {
+            const until = Date.now() + 20000;
+            while (!test()) {
+                if (Date.now() > until) throw new Error("never: " + what);
+                await new Promise((r) => setTimeout(r, 20));
+            }
+        };
+        const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+        await wait(() => status?.lantern, "a status");
+        // The page's own polls would take the made-up question away.
+        const sent = [];
+        let reply = null;
+        window.fetch = (path, options) => {
+            if (path !== "/api/answer") return new Promise(() => {});
+            sent.push(JSON.parse(options.body).answer);
+            return new Promise((resolve, reject) => { reply = { resolve, reject }; });
+        };
+        const input = (method, params) => new Promise((done) => {
+            window.inputDone = done;
+            sendInput(JSON.stringify(["Input." + method, params]));
+        });
+        const enter = { key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 };
+        const down = (more) => input("dispatchKeyEvent", { type: "keyDown", text: "\r", ...enter, ...more });
+        const up = () => input("dispatchKeyEvent", { type: "keyUp", ...enter });
+        const press = async (more) => { await down(more); await up(); };
+        const type = (text) => input("insertText", { text });
+        const box = () => document.querySelector("[data-answer]");
+        const answer = async (code, body) => {
+            reply.resolve(new Response(JSON.stringify(body), { status: code }));
+            await wait(() => !box() || !box().readOnly, "the reply");
+        };
+        const open = () => {
+            status.answers = { available: true };
+            status.tick = { available: true, token: "t" };
+            status.lantern = { ...status.lantern, asks: [{ seq: 1, kind: "question", from: "team-1", text: "Which colour?", answerable: true }] };
+            drafts.clear();
+            drawAsks(true);
+            document.querySelector("#asks button").click();
+        };
+        const seen = {};
+        const step = (name) => { seen[name] = { sent: sent.splice(0), box: box() && box().value }; };
+
+        open();
+        seen.focused = document.activeElement === box();
+        seen.says = document.getElementById(box().getAttribute("aria-describedby")).textContent;
+        await press();
+        await type("  ");
+        await press();
+        step("blank");
+
+        open();
+        await type("one");
+        await press({ modifiers: 8 });
+        await type("two");
+        step("shift");
+
+        await input("imeSetComposition", { text: "にほ", selectionStart: 2, selectionEnd: 2 });
+        let composing = null;
+        box().addEventListener("keydown", (event) => { composing = event.isComposing; }, { once: true });
+        await down({ text: "" });
+        await up();
+        seen.midWord = composing;
+        step("composing");
+
+        open();
+        await type("blue");
+        await down();
+        for (let i = 0; i < 5; i++) await down({ autoRepeat: true });
+        await up();
+        await press();
+        step("held");
+        // Someone else's answer came first. The same quick Enter mustn't replace it unread.
+        await answer(409, { error: "Someone answered.", answer: { seq: 9, text: "red" } });
+        await press();
+        step("quick");
+        seen.refused = document.querySelector("#asks form [role=status]").textContent;
+        await pause(800);
+        await press();
+        step("again");
+        reply.reject(new Error("gone"));
+        await wait(() => !box().readOnly, "the failure");
+        step("failed");
+        seen.failed.says = document.querySelector("#asks form [role=status]").textContent;
+
+        // By keyboard to the button, which sends too.
+        const tab = { key: "Tab", code: "Tab", windowsVirtualKeyCode: 9 };
+        await input("dispatchKeyEvent", { type: "keyDown", ...tab });
+        await input("dispatchKeyEvent", { type: "keyUp", ...tab });
+        seen.tab = document.activeElement.textContent;
+        await press();
+        step("button");
+        await answer(200, {});
+        step("done");
+        return seen;
+    })()"##;
+    let (ok, seen, stderr) = run_browser_env(
+        &viewer,
+        &chrome,
+        Some(probe),
+        None,
+        None,
+        &[("RALLY_BROWSER_PAGE", "/")],
+    );
+    assert!(ok, "{seen}\n{stderr}");
+    let p = &seen["probe"];
+    assert_eq!(p["focused"], true, "{seen}");
+    assert_eq!(p["says"], "Enter sends, Shift+Enter makes a new line");
+    assert_eq!(p["blank"], json!({"sent": [], "box": "  "}), "{seen}");
+    assert_eq!(p["shift"], json!({"sent": [], "box": "one\ntwo"}), "{seen}");
+    assert_eq!(
+        p["midWord"], true,
+        "the key came while a word was composed: {seen}"
+    );
+    assert_eq!(p["composing"]["sent"], json!([]), "{seen}");
+    assert_eq!(
+        p["held"],
+        json!({"sent": ["blue"], "box": "blue"}),
+        "{seen}"
+    );
+    assert_eq!(p["quick"], json!({"sent": [], "box": "blue"}), "{seen}");
+    let refused = p["refused"].as_str().unwrap();
+    assert!(refused.contains("“red”"), "{refused}");
+    assert_eq!(p["again"]["sent"], json!(["blue"]), "{seen}");
+    assert_eq!(p["failed"]["box"], "blue", "{seen}");
+    let failed = p["failed"]["says"].as_str().unwrap();
+    assert!(failed.contains("didn't reply"), "{failed}");
+    assert_eq!(p["tab"], "Send", "{seen}");
+    assert_eq!(p["button"]["sent"], json!(["blue"]), "{seen}");
+    assert_eq!(p["done"], json!({"sent": [], "box": null}), "{seen}");
+}
+
 /// RAL-90, in the browser: ages tick between polls, the live indicator shows, Verified is green
 /// and In review amber, a commit in evidence is shortened with the whole of it in its title, and
 /// IDs and ages don't wrap.
