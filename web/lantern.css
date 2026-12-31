@@ -25,7 +25,7 @@ h1 small { margin-left: 8px; font-size: 12px; font-weight: 400; color: var(--tex
 main { display: flex; align-items: flex-start; gap: 12px; padding: 12px 16px; }
 #sky { flex: 1; min-width: 0; }
 .stale #sky { opacity: 0.55; }
-.pane { min-width: 0; background: var(--base-200); border: 1px solid var(--border); border-radius: var(--radius-lg); overflow: hidden; }
+.pane { position: relative; min-width: 0; background: var(--base-200); border: 1px solid var(--border); border-radius: var(--radius-lg); overflow: hidden; }
 .pane > h2, #asks > h2 {
   display: flex; align-items: center; gap: 8px; min-height: 34px; padding: 4px 12px; font-size: 12px;
   background: var(--base-250); border-bottom: 1px solid var(--border);
@@ -49,6 +49,28 @@ ul { list-style: none; padding: 0; }
 #middle .title { font-size: 14px; font-weight: 600; }
 #middle .watch { margin-top: 8px; }
 .planned { margin-top: 8px; }
+/* The ring or a table of the same stories (RAL-349): two joined buttons at the right of the pane's header. */
+.switch { position: absolute; top: 4px; right: 8px; display: flex; }
+.switch button { min-height: 26px; padding: 0 10px; font-size: 12px; background: none; color: var(--text-2); border: 1px solid var(--border-strong); border-radius: var(--radius-sm) 0 0 var(--radius-sm); }
+.switch button + button { margin: 0 0 0 -1px; border-radius: 0 var(--radius-sm) var(--radius-sm) 0; }
+.switch button[aria-pressed="true"] { position: relative; color: var(--primary); border-color: var(--primary); }
+#summary { padding: 8px 12px; border-bottom: 1px solid var(--border); }
+#summary #middle { position: static; width: auto; transform: none; display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 8px; text-align: left; }
+#summary #middle .watch { margin: 0 0 0 16px; }
+#stories { width: 100%; border-collapse: collapse; font-size: 12px; text-align: left; }
+#stories th, #stories td { padding: 7px 12px; border-bottom: 1px solid var(--border); vertical-align: baseline; overflow-wrap: anywhere; }
+#stories thead th { padding: 6px 12px; font-size: 10px; font-weight: 600; letter-spacing: 0.06em; text-transform: uppercase; color: var(--text-2); }
+#stories .leg { background: var(--base-250); font-weight: 600; }
+#stories .leg span { float: right; font-weight: 400; color: var(--text-2); font-variant-numeric: tabular-nums; }
+#stories tbody:last-child tr:last-child td { border-bottom: 0; }
+#stories td { unicode-bidi: isolate; }
+#stories tr:hover td { background: var(--hover); }
+#stories a { color: var(--text); font-size: 13px; }
+#stories .id, #stories .who { white-space: nowrap; font-family: var(--mono); color: var(--text-2); }
+#stories .name { width: 60%; }
+#stories .is { white-space: nowrap; }
+#stories .is small { font-size: 12px; color: var(--text-2); }
+#stories .is .dot { display: inline-block; margin-right: 8px; vertical-align: 2px; }
 .legs { border-top: 1px solid var(--border); }
 .legs li { display: flex; gap: 12px; padding: 6px 12px; border-bottom: 1px solid var(--border); }
 .legs li:last-child { border-bottom: 0; }
@@ -123,4 +145,16 @@ button + button { margin-left: 8px; }
   #live { order: 3; }
   .columns-head { display: none; }
   .team { grid-template-columns: minmax(0, 1fr); gap: 2px; }
+}
+@media (max-width: 700px) {
+  /* A story's row stacks: its title, then its ID, team and state on a line. */
+  #stories thead { display: none; }
+  #stories, #stories tbody { display: block; }
+  #stories tr { display: flex; flex-wrap: wrap; gap: 2px 12px; padding: 8px 12px; border-bottom: 1px solid var(--border); }
+  #stories tbody:last-child tr:last-child { border-bottom: 0; }
+  #stories td { padding: 0; border: 0; }
+  #stories .name { order: -1; flex: 0 0 100%; }
+  #stories .who:empty { display: none; }
+  #stories tr:has(.leg) { padding: 0; }
+  #stories .leg { flex: 1; border: 0; }
 }

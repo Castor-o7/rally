@@ -180,6 +180,52 @@ function drawLegs(goals) {
     h("span", "of", goal.stories.filter((story) => story.state === "verified").length + " / " + goal.stories.length))));
 }
 
+// The same stories as a table, under their legs (RAL-349). The ring is the default; the choice is this browser's.
+const VIEW = "rally-lantern-view";
+let asTable = false;
+try { asTable = localStorage.getItem(VIEW) === "table"; } catch (error) { asTable = false; }
+function viewSwitch() {
+  const choice = (name, table) => {
+    const button = h("button", "", name);
+    button.type = "button";
+    button.dataset.id = "view-" + name;
+    button.setAttribute("aria-pressed", String(asTable === table));
+    button.addEventListener("click", () => {
+      asTable = table;
+      try {
+        if (table) localStorage.setItem(VIEW, "table");
+        else localStorage.removeItem(VIEW);
+      } catch (error) { /* Not kept, and it still works until the page is closed. */ }
+      draw(true);
+    });
+    return button;
+  };
+  const box = h("div", "switch", choice("Ring", false), choice("Table", true));
+  box.setAttribute("role", "group");
+  box.setAttribute("aria-label", "Show progress as");
+  return box;
+}
+
+function drawStories(goals) {
+  const heads = ["Story", "Title", "Team", "State"].map((name) => h("th", "", name));
+  const table = h("table", "", h("thead", "", h("tr", "", ...heads)), ...goals.map((goal) => {
+    const verified = goal.stories.filter((story) => story.state === "verified").length;
+    const head = h("th", "leg", String(goal.name || ""), h("span", "", verified + " / " + goal.stories.length));
+    head.colSpan = 4;
+    return h("tbody", "", named(goals) ? h("tr", "", head) : null, ...goal.stories.map((story) => {
+      const link = h("a", "", String(nameOf(story.title) || "No title"));
+      link.href = "/details#/story/" + encodeURIComponent(story.id);
+      link.dataset.id = story.id;
+      const word = WORDS[story.state] || "State not known";
+      return h("tr", "", h("td", "id", story.id), h("td", "name", link),
+        h("td", "who", story.state === "ready" ? "" : String(story.team || "")),
+        h("td", "is", dot(colourOf(story.state)), story.state === "ready" ? timed(word, null, "") : timed(word + " ", story.at_ms, " ago")));
+    }));
+  }));
+  table.id = "stories";
+  return table;
+}
+
 function wireRing(data, segments) {
   const rest = () => middle(data, document.activeElement && document.activeElement.story || null);
   segments.forEach((segment, index) => {
@@ -558,19 +604,22 @@ function draw(force) {
     return;
   }
   const focused = document.activeElement && document.activeElement.dataset ? document.activeElement.dataset.id : null;
-  const ring = drawRing(data);
+  // With no stories there's nothing to put in a table, so the ring's own words stand and there's no switch.
+  const table = asTable && data.total > 0;
+  const ring = table ? null : drawRing(data);
   const centre = h("div");
   centre.id = "middle";
-  const holder = h("div", "", ring.picture, centre);
-  holder.id = "ring";
+  const holder = h("div", "", ring ? ring.picture : patternsOnly(), centre);
+  holder.id = table ? "summary" : "ring";
   const teams = data.teams && data.teams.length ? drawTeams(data) : null;
-  const page = h("div", teams ? "" : "alone",
-    pane("Progress", null, holder, data.total && named(data.goals) ? drawLegs(data.goals) : null), teams);
+  const page = h("div", table || !teams ? "alone" : "",
+    pane("Progress", null, data.total ? viewSwitch() : null, holder,
+      table ? drawStories(data.goals) : data.total && named(data.goals) ? drawLegs(data.goals) : null), teams);
   page.id = "lantern";
   byId("sky").replaceChildren(page);
   middle(data, null);
-  wireRing(data, ring.segments);
-  const again = focused && ring.segments.find((segment) => segment.dataset.id === focused);
+  if (ring) wireRing(data, ring.segments);
+  const again = focused && [...page.querySelectorAll("[data-id]")].find((item) => item.dataset.id === focused);
   if (again) again.focus();
 }
 
