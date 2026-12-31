@@ -84,6 +84,16 @@ struct Answers {
     finished: bool,
 }
 
+/// Asks the person before the first start. `before`: what they should know of this folder first.
+pub fn first(home: &Home, before: Option<String>) -> Result<Option<Settings>, String> {
+    // A folder looks as if it had no commit when git itself is missing.
+    check_git(&run_tool)?;
+    if let Some(before) = before {
+        say(&mut std::io::stdout(), &before)?;
+    }
+    run(home, None)
+}
+
 /// Asks the person, starting from `current`, and keeps their answers. `None`: Rally isn't to start
 /// now, and they've been told why.
 pub fn run(home: &Home, current: Option<Settings>) -> Result<Option<Settings>, String> {
