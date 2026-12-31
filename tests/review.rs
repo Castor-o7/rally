@@ -324,7 +324,7 @@ fn help_never_shows_the_database_address_or_password_file() {
             "postgres://rally:hunter2secret@127.0.0.1:1/rally",
         )
         .env("RALLY_DB_PASSWORD_FILE", "/secret/place/hunter2file")
-        .arg("--help")
+        .args(["--help", "--all"])
         .output()
         .unwrap();
     let text = String::from_utf8_lossy(&output.stdout);

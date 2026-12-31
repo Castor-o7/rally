@@ -533,6 +533,70 @@ fn a_folder_with_no_repository_starts_without_a_checkout() {
     assert!(!starts[0][2].contains("--add-dir"), "{starts:?}");
 }
 
+/// RAL-322: a person's page first, and everything else one step behind it.
+#[test]
+fn help_is_one_short_page_and_all_of_it_is_still_there() {
+    let trial = Trial::new();
+    let help = |words: &[&str]| {
+        let out = trial.rally(words);
+        assert!(out.status.success(), "{words:?}: {}", said(&out));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let short = help(&["--help"]);
+    assert!(short.starts_with("Rally runs a team of coding agents on your project"));
+    assert!(short.lines().count() <= 24, "{short}");
+    assert!(short.lines().all(|line| line.len() <= 90), "{short}");
+    for same in [&["-h"][..], &["help"], &["--as", "someone", "--help"]] {
+        assert_eq!(help(same), short, "{same:?}");
+    }
+
+    let all = help(&["--help", "--all"]);
+    for same in [
+        &["--all", "--help"][..],
+        &["help", "--all"],
+        &["-h", "--all"],
+    ] {
+        assert_eq!(help(same), all, "{same:?}");
+    }
+    for word in [
+        "submit",
+        "send-back",
+        "new-story",
+        "wake",
+        "restore",
+        "--on-behalf",
+        "--db ",
+    ] {
+        assert!(all.contains(&format!("  {word}")), "{word} in {all}");
+    }
+
+    // Every command it names is there, and what's only for writing to the ledger isn't in its help.
+    let named: Vec<&str> = short
+        .lines()
+        .filter_map(|line| line.strip_prefix("  rally ")?.split_whitespace().next())
+        .filter(|word| word.starts_with(|c: char| c.is_ascii_lowercase()) && *word != "start")
+        .collect();
+    assert_eq!(named.len(), 8, "{named:?}");
+    for command in named {
+        let own = help(&[command, "--help"]);
+        assert!(own.contains(&format!("Usage: rally {command}")), "{own}");
+        assert!(
+            !own.contains("--on-behalf") && !own.contains("--request-key"),
+            "{own}"
+        );
+        assert_eq!(help(&["help", command]), own);
+    }
+    // The agents' commands keep them, and the everyday ones still take them.
+    for command in ["submit", "claim", "begin"] {
+        let own = help(&[command, "--help"]);
+        assert!(
+            own.contains("--on-behalf") && own.contains("--request-key"),
+            "{own}"
+        );
+    }
+    help(&["status", "--on-behalf"]);
+}
+
 #[test]
 fn rally_with_no_terminal_says_so_in_a_few_lines_and_starts_nothing() {
     let trial = Trial::new();
@@ -553,10 +617,13 @@ fn rally_with_no_terminal_says_so_in_a_few_lines_and_starts_nothing() {
     let after = std::fs::read_dir(trial.path("h")).map(Iterator::count).ok();
     assert_eq!(before, after, "it made something");
 
-    // An option with no command is another mistake, which the help answers as before.
-    let out = trial.rally(&["--as", "someone"]);
-    assert_eq!(out.status.code(), Some(2));
-    assert!(said(&out).contains("Usage: rally"), "{}", said(&out));
+    // An option with no command is another mistake, and a mistyped one another: a line or two, not a list.
+    for words in [&["--as", "someone"][..], &["statsu"]] {
+        let out = trial.rally(words);
+        assert_eq!(out.status.code(), Some(2), "{words:?}");
+        assert!(said(&out).contains("--help"), "{}", said(&out));
+        assert!(said(&out).lines().count() <= 8, "{}", said(&out));
+    }
 }
 
 /// Someone may also have a pairing of their own, with a ledger that isn't this Rally's.
