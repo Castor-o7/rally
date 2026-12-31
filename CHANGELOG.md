@@ -41,6 +41,12 @@ command of the user's own.
 
 - `rally wait-green` waits for `local/*` checks as well as hosted ones, for 3 hours by default. It was 1 hour.
 
+### Known faults
+
+- **Codex may close after `rally stop` and `rally`.** A session that goes on with its earlier conversation may close at once.
+  Codex 0.180.0 refuses the extra folder that Rally gives the Watchman, or Rally has no conversation ID because Codex's
+  hooks weren't trusted.
+
 ### Missing
 
 - **Changing a role's agent with a command** (`rally agent`). It takes an edit of `settings.json`, and the new agent isn't

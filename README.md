@@ -299,7 +299,8 @@ a command of the user's own. Neither is supported yet.
 
 - **Codex** did not finish a story. Its default sandbox blocks the network, which `rally` commands need, and blocks a
   commit in a team's worktree. Rally doesn't change those settings or ask about them. Its agent file has been run
-  with the real Codex, but not with a model that answers.
+  with the real Codex, but not with a model that answers. After `rally stop` and `rally`, a session that goes on with its
+  earlier conversation may close at once.
 - **Qwen Code** has no agent file. As a team it finished one small story. As the Watchman it recorded a merge that it
   hadn't made.
 
