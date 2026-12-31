@@ -181,9 +181,22 @@ function drawLegs(goals) {
 }
 
 // The same stories as a table, under their legs (RAL-349). The ring is the default; the choice is this browser's.
+// What this browser remembers (RAL-352): in a cookie, since the viewer takes a new port at each start, and local
+// storage is kept for each port. The viewer doesn't read it, and it holds nothing private: cookies go to every
+// port of 127.0.0.1. It lasts a year from the last change. A browser that keeps none starts at the default.
+function remembered(name) {
+  try {
+    const kept = document.cookie.split("; ").find((pair) => pair.startsWith(name + "="));
+    return kept ? kept.slice(name.length + 1) : null;
+  } catch (error) { return null; }
+}
+function remember(name, value) {
+  try {
+    document.cookie = name + "=" + (value || "") + "; Path=/; SameSite=Strict; Max-Age=" + (value ? 31536000 : 0);
+  } catch (error) { /* Not kept, and it still works until the page is closed. */ }
+}
 const VIEW = "rally-lantern-view";
-let asTable = false;
-try { asTable = localStorage.getItem(VIEW) === "table"; } catch (error) { asTable = false; }
+let asTable = remembered(VIEW) === "table";
 function viewSwitch() {
   const choice = (name, table) => {
     const button = h("button", "", name);
@@ -192,10 +205,7 @@ function viewSwitch() {
     button.setAttribute("aria-pressed", String(asTable === table));
     button.addEventListener("click", () => {
       asTable = table;
-      try {
-        if (table) localStorage.setItem(VIEW, "table");
-        else localStorage.removeItem(VIEW);
-      } catch (error) { /* Not kept, and it still works until the page is closed. */ }
+      remember(VIEW, table ? "table" : null);
       draw(true);
     });
     return button;
