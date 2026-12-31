@@ -2669,6 +2669,29 @@ fn local_commit_problem(commit: &str) -> Option<String> {
     })
 }
 
+/// Why `commit` can't be verified for a story submitted with `evidence`, if it can't (RAL-373): it's neither what
+/// the team submitted nor built on it. The service has no copy of the project, so only this command can look.
+/// Evidence that names no commit, and a commit the service will refuse for its form, are left to the service.
+fn not_submitted(evidence: &str, commit: &str) -> Option<String> {
+    let submitted = rally::evidence::commit_of(evidence)?;
+    if !rally::ledger::is_full_commit(commit) {
+        return None;
+    }
+    let here = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    match rally::merge_check::built_on(&here, &submitted, commit) {
+        Some(true) => None,
+        Some(false) => Some(format!(
+            "The team submitted {submitted}. {commit} isn't that one, and isn't built on it. Read what the \
+             team submitted and verify that. If the work has moved to another commit, the team records it \
+             first with `rally amend`."
+        )),
+        None => Some(format!(
+            "Can't tell whether {commit} is built on {submitted}, which the team submitted: this copy of \
+             the project doesn't have both. Run `git fetch`, then verify again."
+        )),
+    }
+}
+
 /// `owner/repo` from a github.com remote URL, in https or ssh form.
 fn github_repo(url: &str) -> Option<String> {
     let rest = url
@@ -6355,8 +6378,9 @@ fn run(cli: Cli, command: Command) -> Result<String, Box<dyn std::error::Error>>
             // (RAL-278). Evidence that can't be read leaves the refusing to the service.
             let backend = config_path(cli.config.clone())
                 .and_then(|config| Backend::choose(location.as_ref(), &config, false));
-            if let Ok(evidence) = story_evidence(&backend, &story, part)
-                && rally::evidence::parse_local(&evidence).is_some()
+            let submission = newest_submission(&backend, &story, part).unwrap_or_default();
+            let evidence = submission["evidence"].as_str().unwrap_or_default();
+            if rally::evidence::parse_local(evidence).is_some()
                 && let Some(problem) = local_commit_problem(&commit)
             {
                 return Err(problem.into());
@@ -6374,6 +6398,14 @@ fn run(cli: Cli, command: Command) -> Result<String, Box<dyn std::error::Error>>
                 also_said = Some(said);
                 (Kind::Declared, body)
             } else {
+                // History being entered is of work whose branches may be gone. Once a submission is amended, the
+                // service takes only its own commit, and its refusal names the amendment.
+                if cli.entered_at_ms.is_none()
+                    && submission["amend"] != true
+                    && let Some(problem) = not_submitted(evidence, &commit)
+                {
+                    return Err(problem.into());
+                }
                 let mut body =
                     json!({"change": "verify", "story": story, "note": note, "commit": commit});
                 if let Some(team) = team {
@@ -7628,6 +7660,19 @@ fn story_evidence(
     story: &str,
     part: Option<u32>,
 ) -> Result<String, String> {
+    let submission = newest_submission(backend, story, part)?;
+    Ok(submission["evidence"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned())
+}
+
+/// A story's newest submission, or its part `part`'s, as it was recorded; null if there's none.
+fn newest_submission(
+    backend: &Result<Backend, Box<dyn std::error::Error>>,
+    story: &str,
+    part: Option<u32>,
+) -> Result<Value, String> {
     let detail = backend.as_ref().map_err(|e| e.to_string()).and_then(|b| {
         let id = story.to_owned();
         b.read_value(
@@ -7647,9 +7692,8 @@ fn story_evidence(
             entry["change"]["change"] == "submit"
                 && part.is_none_or(|part| entry["change"]["part"] == part)
         })
-        .and_then(|entry| entry["change"]["evidence"].as_str())
-        .unwrap_or_default()
-        .to_owned())
+        .map(|entry| entry["change"].clone())
+        .unwrap_or_default())
 }
 
 /// Whether `commit` is on the default branch of the story's repository (RAL-220): this folder's

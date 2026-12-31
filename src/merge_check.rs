@@ -155,6 +155,16 @@ pub fn has_commit(dir: &Path, commit: &str) -> bool {
     git_text(dir, &["cat-file", "-e", &format!("{commit}^{{commit}}")]).is_some()
 }
 
+/// Whether `commit` is `submitted` or built on it, by the repository at `dir`, or `None` when it doesn't have
+/// both (RAL-373).
+pub fn built_on(dir: &Path, submitted: &str, commit: &str) -> Option<bool> {
+    if commit.eq_ignore_ascii_case(submitted) {
+        return Some(true);
+    }
+    (has_commit(dir, submitted) && has_commit(dir, commit))
+        .then(|| git_text(dir, &["merge-base", "--is-ancestor", submitted, commit]).is_some())
+}
+
 /// The checkout at `dir`'s default branch, as `<remote>/<branch>` and `<branch>`, fetched, from
 /// the remote that is `repo` (or `rally head`'s remote, when `repo` is `None`).
 fn fetched_default(dir: &Path, repo: Option<&str>) -> Result<(String, String), String> {
