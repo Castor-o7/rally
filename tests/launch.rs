@@ -602,12 +602,16 @@ fn a_no_to_the_trust_question_says_what_to_do() {
             std::thread::sleep(Duration::from_millis(50));
         }
     };
-    let rally = format!("{}; echo LEFT=$?", env!("CARGO_BIN_EXE_rally"));
+    // Each start says its own name when it ends: the one before can still be on the screen until `clear` has run.
+    let start = |name: &str| {
+        let rally = env!("CARGO_BIN_EXE_rally");
+        typed(&format!("clear; {rally}; echo LEFT-{name}=$?"));
+    };
     // Whether or not it calls a No an error.
     for status in ["1", "0"] {
         std::fs::write(trial.path("cc/no"), status).unwrap();
-        typed(&format!("clear; {rally}"));
-        let text = screen("LEFT=0");
+        start(status);
+        let text = screen(&format!("LEFT-{status}=0"));
         assert!(text.contains("choose Yes if you trust it"), "{text}");
         assert!(!text.contains("still running"), "{text}");
         let said = said(&trial.rally(&["status"]));
@@ -622,15 +626,15 @@ fn a_no_to_the_trust_question_says_what_to_do() {
     // Asked again, and stopped from elsewhere with the question still open: that isn't a No.
     std::fs::remove_file(trial.path("cc/no")).unwrap();
     std::fs::write(trial.path("cc/untrusted"), "").unwrap();
-    typed(&format!("clear; {rally}"));
+    start("stopped");
     trial.wait_for(&["watchman 1"]);
     assert!(trial.rally(&["stop"]).status.success());
-    let text = screen("LEFT=0");
+    let text = screen("LEFT-stopped=0");
     assert!(!text.contains("before it began"), "{text}");
 
     // And a Yes.
     std::fs::remove_file(trial.path("cc/untrusted")).unwrap();
-    typed(&format!("clear; {rally}"));
+    start("yes");
     trial.wait_for(&["lamplighter 0", "watchman 1"]);
 }
 
