@@ -188,6 +188,11 @@ pub enum Change {
         /// the commit is on the repository's default branch.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         unconfirmed: bool,
+        /// The project's default branch, when the writer's checkout saw that the commit wasn't on it
+        /// (RAL-366): the merge was recorded and hadn't happened. Declared. Written only where the
+        /// service takes it (`--merge-checks`); a build before RAL-366 reads one as newer.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        not_on: Option<String>,
         /// Recorded by someone other than the team holding the story, who says so (RAL-262, as
         /// RAL-215).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -4593,6 +4598,16 @@ fn check_fields(change: &Change) -> Result<(), LedgerError> {
     if commit.is_some_and(|commit| !is_commit(commit)) {
         return Err(LedgerError::InvalidCommit);
     }
+    if let Change::Merge {
+        not_on: Some(branch),
+        ..
+    } = change
+        && (branch.trim().is_empty() || branch.len() > 255 || branch.chars().any(char::is_control))
+    {
+        return Err(LedgerError::InvalidChange(
+            "a merge's branch is empty, too long or has a control character".to_owned(),
+        ));
+    }
     let fields: &[(&'static str, &str)] = match change {
         Change::NewStory { title, .. } => &[("title", title)],
         Change::Ready { .. }
@@ -6438,6 +6453,7 @@ mod tests {
                 story: STORY.into(),
                 commit: OTHER_COMMIT.into(),
                 unconfirmed: false,
+                not_on: None,
                 on_behalf: true,
             }
         );
@@ -6870,6 +6886,7 @@ mod tests {
                     story: STORY.into(),
                     commit: OTHER_COMMIT.into(),
                     unconfirmed: false,
+                    not_on: None,
                     on_behalf: false,
                 }
             );

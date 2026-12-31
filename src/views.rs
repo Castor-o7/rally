@@ -189,6 +189,9 @@ pub fn stories(ledger: &Ledger, story: Option<&str>, page: &Page) -> Result<Valu
         if let Some(commit) = &detail.merged_commit {
             shown["merged_commit"] = json!(commit);
         }
+        if let Some((_, said)) = not_on_default(detail) {
+            shown["not_on_default"] = json!(said);
+        }
         if let Some((verified, merged)) = detail.commit_mismatch() {
             shown["commit_differs"] = commit_differs(verified, merged);
         }
@@ -260,8 +263,11 @@ pub fn stories(ledger: &Ledger, story: Option<&str>, page: &Page) -> Result<Valu
             if !story.requested_reads.is_empty() {
                 row["requested_reads"] = json!(story.requested_reads.len());
             }
-            if story.merged_commit.is_some() {
+            if let Some(commit) = &story.merged_commit {
                 row["merged"] = json!(true);
+                if let Some((seq, said)) = not_on_default(story) {
+                    row["not_on_default"] = json!({"said": said, "commit": commit, "seq": seq});
+                }
             }
             if let Some(leg) = &story.leg {
                 row["leg"] = json!(leg);
@@ -505,6 +511,25 @@ fn state_since(story: &crate::ledger::Story) -> Option<i64> {
     };
     let last = story.history.iter().rev().find(|e| sets_state(&e.change))?;
     Some(last.at_ms)
+}
+
+/// The story's latest merge record and what's said of it, when the checkout it was recorded from saw
+/// that the commit wasn't on the project's default branch (RAL-366). Recording it again, once the
+/// commit is there, ends that.
+fn not_on_default(story: &crate::ledger::Story) -> Option<(u64, String)> {
+    let merges =
+        |entry: &&crate::ledger::HistoryEntry| matches!(entry.change, Change::Merge { .. });
+    let latest = story.history.iter().rev().find(merges)?;
+    match &latest.change {
+        Change::Merge {
+            not_on: Some(branch),
+            ..
+        } => Some((
+            latest.seq,
+            format!("this commit wasn't on {branch} when the merge was recorded"),
+        )),
+        _ => None,
+    }
 }
 
 /// What's said of a submission that changes no file, and its name (RAL-365), from the diff its

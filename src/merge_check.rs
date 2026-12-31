@@ -150,6 +150,13 @@ pub fn local_only(dir: &Path, commit: &str) -> Answer {
     }
 }
 
+/// [`local_only`], when the checkout at `dir` has no GitHub remote (RAL-366): work there lands on its
+/// own default branch, whatever repository the evidence names. `None` for any other folder.
+pub fn local_project(dir: &Path, commit: &str) -> Option<Answer> {
+    git_text(dir, &["rev-parse", "--git-dir"])?;
+    (!on_github(dir)).then(|| local_only(dir, commit))
+}
+
 /// Whether the repository at `dir` has `commit` (RAL-278).
 pub fn has_commit(dir: &Path, commit: &str) -> bool {
     git_text(dir, &["cat-file", "-e", &format!("{commit}^{{commit}}")]).is_some()

@@ -2553,6 +2553,223 @@ fn a_repository_not_on_github_submits_and_verifies_its_own_commits() {
     assert_eq!(shown["detail"]["state"], "verified");
 }
 
+/// RAL-366: what a Watchman on Qwen Code did on 2026-12-31. The evidence named an owner that was made
+/// up, in a project that isn't on GitHub. `rally merge` refused a commit that was never merged, so it
+/// added `--unconfirmed` and closed the rally. That's recorded, and said wherever the person looks.
+#[test]
+fn an_unconfirmed_merge_that_never_happened_says_so() {
+    let with_checks = {
+        let mut limits = GENEROUS.to_vec();
+        limits.push("--merge-checks");
+        limits
+    };
+    for (limits, marked) in [(with_checks, true), (GENEROUS.to_vec(), false)] {
+        let service = start_with(&limits);
+        let pairing = service.add("a1", false);
+        let config = service.dir.path().join("client/config.json");
+        assert!(pair(&config, &pairing.code()).status.success());
+        let project = service.dir.path().join("app");
+        std::fs::create_dir_all(&project).unwrap();
+        // GitHub is never asked for a repository that was made up.
+        let bin = service.dir.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        rally::script::write(
+            bin.join("gh"),
+            "#!/bin/sh\necho no-such-thing >&2\nexit 1\n",
+        )
+        .unwrap();
+        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&project)
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}");
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        let tried = |name: &str, args: &[&str]| {
+            rally()
+                .current_dir(&project)
+                .env("PATH", &path)
+                .env("RALLY_HOME", service.dir.path().join("home"))
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("RALLY_ROSTER_FROM", "no-such-shim-for-tests")
+                .arg("--config")
+                .arg(&config)
+                .args(["--as", name])
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        let errors = |out: &std::process::Output| String::from_utf8_lossy(&out.stderr).into_owned();
+        let read = |name: &str, args: &[&str]| -> Value {
+            let out = tried(name, args);
+            assert!(out.status.success(), "{args:?}: {}", errors(&out));
+            serde_json::from_slice(&out.stdout).unwrap()
+        };
+
+        git(&["init", "-q", "-b", "main"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "one"]);
+        git(&["switch", "-q", "-c", "work"]);
+        std::fs::write(project.join("hello.txt"), "hello\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "ABC-1: hello"]);
+        let commit = git(&["rev-parse", "HEAD"]);
+        git(&["switch", "-q", "main"]);
+
+        let open = ["open-rally", "--name", "r", "--project", "ABC"];
+        read("watchman", &open);
+        read("watchman", &["new-story", "ABC", "--title", "hello"]);
+        read("team-1", &["claim", "ABC-1", "--team", "team-1"]);
+        let evidence = format!("owner/app@{commit}");
+        let submit = [
+            "submit",
+            "ABC-1",
+            "--team",
+            "team-1",
+            "--evidence",
+            &evidence,
+        ];
+        read("team-1", &submit);
+        let verify = ["verify", "ABC-1", "--commit", &commit, "--note", "read"];
+        read("watchman", &verify);
+
+        let merge = ["merge", "ABC-1", "--commit", &commit, "--on-behalf"];
+        let merge = [&merge[..], &["--ci-wait", "0"]].concat();
+        let refused = tried("watchman", &merge);
+        assert!(!refused.status.success());
+        let why = errors(&refused);
+        assert!(
+            why.trim().ends_with(&format!(
+                "{commit} isn't on main, this project's default branch: merge it there first, then \
+                 record it"
+            )),
+            "{why}"
+        );
+
+        let anyway = [&merge[..], &["--unconfirmed"]].concat();
+        let said = read("watchman", &anyway);
+        let mark = if marked {
+            ", marked as not on main"
+        } else {
+            ""
+        };
+        assert_eq!(
+            said["warning"],
+            format!(
+                "this commit isn't on main, so the work isn't merged. It's recorded{mark}. Merge \
+                 it, then run `rally merge` again"
+            )
+        );
+        let flag = "this commit wasn't on main when the merge was recorded";
+        let shown = read("watchman", &["show", "ABC-1"]);
+        let list = read("watchman", &["show"]);
+        let digest = || {
+            let state = service.dir.path().join("digest.json");
+            let kept = json!({"lamplighter": {"head": 0, "seen_to": 0, "first_seen_ms": 1,
+                                              "last_change_ms": 1}});
+            std::fs::write(&state, kept.to_string()).unwrap();
+            let args = [
+                "digest",
+                "--quiet",
+                "1s",
+                "--max",
+                "1s",
+                "--watchman",
+                "lamplighter",
+            ];
+            let args = [&args[..], &["--report-only", "--state-file"]].concat();
+            let out = tried(
+                "lamplighter",
+                &[&args[..], &[state.to_str().unwrap()]].concat(),
+            );
+            assert!(out.status.success(), "{}", errors(&out));
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        let told = "NOT MERGED? this commit wasn't on main when this was recorded";
+        let close = ["close-rally", "--note", "done"];
+        if !marked {
+            // A service that doesn't take the mark isn't sent one, and only the writer is told.
+            assert!(shown["detail"].get("not_on_default").is_none(), "{shown}");
+            assert!(!digest().contains(told));
+            assert!(
+                read("watchman", &close)
+                    .get("warning")
+                    .is_none_or(|w| { !w.to_string().contains("recorded as merged") })
+            );
+            continue;
+        }
+        assert_eq!(shown["detail"]["not_on_default"], flag, "{shown}");
+        assert_eq!(
+            list["stories"]["ABC-1"]["not_on_default"]["said"], flag,
+            "{list}"
+        );
+        let sent = digest();
+        assert!(sent.contains(told), "{sent}");
+
+        // The close names it first, and closes.
+        let missing = format!(
+            "recorded as merged, but not on main: ABC-1 ({}). Closing the rally anyway.",
+            &commit[..7]
+        );
+        let out = tried("watchman", &close);
+        assert!(out.status.success(), "{}", errors(&out));
+        assert!(errors(&out).contains(&missing), "{}", errors(&out));
+        let said: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(said["warning"].to_string().contains(&missing), "{said}");
+        assert!(read("watchman", &["rallies"])["open"].is_null());
+
+        // Merged but not recorded again: the close looks for itself, and has nothing to say.
+        read("watchman", &open);
+        read("watchman", &anyway);
+        git(&["merge", "-q", "--ff-only", "work"]);
+        let out = tried("watchman", &close);
+        assert!(out.status.success() && !errors(&out).contains("not on main"));
+
+        // Recorded again, with no way round needed: the mark is gone.
+        let said = read("watchman", &merge);
+        assert!(said.get("warning").is_none(), "{said}");
+        assert_eq!(
+            said["on_default_branch"]["on_default_branch"], true,
+            "{said}"
+        );
+        let shown = read("watchman", &["show", "ABC-1"]);
+        assert!(shown["detail"].get("not_on_default").is_none(), "{shown}");
+    }
+}
+
+/// RAL-366: a merge's `not_on` is taken only with `--merge-checks`, which `/v1/whoami` says.
+#[test]
+fn a_merge_s_mark_is_kept_only_once_the_service_takes_it() {
+    let merge = json!({"change": "merge", "story": "RAL-13", "commit": "a".repeat(40),
+                       "unconfirmed": true, "not_on": "main"});
+    for taken in [false, true] {
+        let mut limits = GENEROUS.to_vec();
+        if taken {
+            limits.push("--merge-checks");
+        }
+        let service = start_with(&limits);
+        let a1 = service.add("a1", false);
+        let whoami = call(&a1, "GET", "/v1/whoami", None).body;
+        let whoami: Value = serde_json::from_str(&whoami).unwrap();
+        assert_eq!(whoami["merge_checks"], taken, "{whoami}");
+        assert_eq!(ready(&a1).status, 200);
+        let said = write(&a1, "rally", "declared", merge.clone());
+        assert_eq!(said.status, if taken { 200 } else { 400 }, "{}", said.body);
+        assert!(
+            taken || said.body.contains("send it without one"),
+            "{}",
+            said.body
+        );
+    }
+}
+
 /// RAL-365: what Codex did on 2026-12-31. Its commit failed, so it submitted the commit its worktree
 /// started from, with `--untested none`, and said it was done. That's recorded, and said to the agent
 /// and wherever the Watchman looks; an amendment with the work in it clears it.

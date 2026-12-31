@@ -2236,6 +2236,10 @@ fn a_submission_with_no_work_in_it_says_so_on_the_page() {
                 "evidence": format!("o/app@{sha}"),
                 "diff": {"branch": "main", "base": base, "added": 0, "deleted": 0, "files": files}}));
         }
+        // A merge that never happened (RAL-366).
+        write(
+            json!({"change": "merge", "story": "APP-3", "commit": sha, "unconfirmed": true, "not_on": "main"}),
+        );
     });
     let probe = r##"(async () => {
         const wait = async (ready) => {
@@ -2272,14 +2276,20 @@ fn a_submission_with_no_work_in_it_says_so_on_the_page() {
         .filter_map(Value::as_str)
         .collect();
     let already = "Already on main: this commit adds nothing to it";
+    let unmerged = "Not merged: this commit wasn't on main when it was recorded";
     assert_eq!(list.len(), 3, "{seen}");
     for row in list {
         assert_eq!(row.contains(words), row.contains("APP-1"), "{seen}");
         assert_eq!(row.contains(already), row.contains("APP-3"), "{seen}");
+        assert_eq!(row.contains(unmerged), row.contains("APP-3"), "{seen}");
     }
     let merged = seen["merged"].as_array().unwrap();
     assert!(
         merged.contains(&json!(format!("{already} declared"))),
+        "{seen}"
+    );
+    assert!(
+        merged.contains(&json!(format!("{unmerged} declared"))),
         "{seen}"
     );
     let flagged = seen["flagged"].as_array().unwrap();
@@ -2287,7 +2297,7 @@ fn a_submission_with_no_work_in_it_says_so_on_the_page() {
         flagged.contains(&json!(format!("{words} declared"))),
         "{seen}"
     );
-    for words in ["No work", "Already on"] {
+    for words in ["No work", "Already on", "Not merged"] {
         assert!(!seen["plain"].to_string().contains(words), "{seen}");
     }
 }

@@ -47,6 +47,7 @@ Records that end the rollback window, because a binary older than the one named 
 | a write's idempotency key (`source.request`), once `--request-keys` is on | not yet deployed | RAL-224 |
 | a submit's `diff`, once `--submit-diffs` is on | not yet deployed | RAL-226 |
 | a `merge` with `on_behalf` (`rally merge --on-behalf`) | not yet deployed | RAL-262 |
+| a `merge` with `not_on`, once `--merge-checks` is on | not yet deployed | RAL-366 |
 | an `answer` from the dashboard, once `--answers` is on | not yet deployed | RAL-284 |
 | a pairing marked `viewer` in the state folder's `machines.json`: not a record, but an older build refuses the whole file, so nobody can connect until it's revoked with the newer one | not yet deployed | RAL-284 |
 
@@ -149,6 +150,17 @@ carrying one is refused. It's off by default for the reason `--request-keys` is:
 submit with a `diff` as newer and goes read-only. Turn it on once a build from RAL-226 on is the rollback target.
 
 It's the submitter's checkout's word, so it's declared: a reader still reads the diff itself.
+
+**A merge that didn't happen** (RAL-366). On 2026-12-31 a Watchman on a small local model was refused by `rally merge`,
+added `--unconfirmed`, and closed the rally; `main` never had the commit. In a repository with no GitHub remote,
+`rally merge` now looks at the default branch whatever the evidence names, with no fetch, and with `--unconfirmed` too. A
+commit that isn't on it is still recorded with `--unconfirmed`, and the CLI warns. With `--merge-checks` (env
+`RALLY_MERGE_CHECKS`) the record keeps the branch's name as `not_on`, declared: `rally show` gives `not_on_default`, the
+digest says `NOT MERGED?`, and the dashboard says so. Recording the merge again, once the commit is on the branch, ends
+that. `rally close-rally` looks again at the merges so marked since the rally opened, names those still missing, and
+closes the rally all the same. `/v1/whoami` says `merge_checks`, and it's off by default for the reason `--submit-diffs`
+is: an older build reads such a record as newer. It isn't told for a merge recorded outside the project's repository,
+for a repository on GitHub, or for a commit that leaves the branch later.
 
 ### Who may open or close a rally (RAL-77)
 
