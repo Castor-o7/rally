@@ -268,9 +268,9 @@ Rally passes no flag that bypasses permission prompts or the review of hooks, an
 
 ## Dashboard
 
-`rally view` opens it, signed in. `/` draws the open rally, `/board` lists its stories by state, and `/details` has the
-ledger, teams, evidence and roadmaps. A Rally started by `rally` has an empty projects list, so it shows no roadmap
-progress.
+`rally view` opens it, signed in. `/` draws the open rally as a ring of its stories, or as a table with the Ring | Table
+switch, which each browser remembers. `/board` lists the stories by state, and `/details` has the ledger, teams, evidence
+and roadmaps. A Rally started by `rally` has an empty projects list, so it shows no roadmap progress.
 
 The viewer looks for new records every 3 seconds, and reads everything again every 30. It writes two things to the
 ledger: an inbox item ticked off, and an answer to a team's question. The service refuses anything else from its credential.
