@@ -1791,6 +1791,61 @@ fn the_main_screen_draws_the_open_rally() {
     assert_eq!(probe["goals"], 0, "{seen}");
     assert_eq!(probe["markup"], 0, "{seen}");
 
+    // RAL-349: the ring can be swapped for a table of the same stories, with the count and the Watchman's
+    // line kept, and back again. The browser keeps the choice.
+    let swap = r##"(async () => {
+        const until = Date.now() + 20000;
+        while (!document.querySelector(".seg") && Date.now() < until) await new Promise((r) => setTimeout(r, 50));
+        const press = (name) => [...document.querySelectorAll(".switch button")].find((b) => b.textContent === name).click();
+        const now = () => ({
+            pressed: [...document.querySelectorAll(".switch button")].filter((b) => b.getAttribute("aria-pressed") === "true").map((b) => b.textContent),
+            segments: document.querySelectorAll(".seg").length,
+            rows: [...document.querySelectorAll("#stories tbody tr")].map((row) =>
+                [row.cells[0].textContent, row.cells[1].textContent, row.cells[2].textContent, row.querySelector("small").textContent.split(" ")[0]]),
+            middle: document.getElementById("middle").textContent,
+            key: document.getElementById("key").textContent,
+            kept: localStorage.getItem("rally-lantern-view"),
+        });
+        const first = now();
+        press("Table");
+        const table = now();
+        const focus = document.activeElement.textContent;
+        const link = document.querySelector("#stories a").getAttribute("href");
+        const markup = document.querySelectorAll("#sky img, #sky script").length;
+        press("Ring");
+        return { first, table, focus, link, markup, back: now() };
+    })()"##;
+    let (ok, seen, stderr) = run_browser_env(
+        &viewer,
+        &chrome,
+        Some(swap),
+        None,
+        None,
+        &[("RALLY_BROWSER_PAGE", "/")],
+    );
+    assert!(ok, "{seen}\n{stderr}");
+    let probe = &seen["probe"];
+    let (first, table) = (&probe["first"], &probe["table"]);
+    assert_eq!(first["pressed"], json!(["Ring"]), "{seen}");
+    assert_eq!(first["segments"], 2, "{seen}");
+    assert_eq!(first["kept"], json!(null), "{seen}");
+    assert_eq!(table["pressed"], json!(["Table"]), "{seen}");
+    assert_eq!(table["segments"], 0, "{seen}");
+    assert_eq!(table["kept"], "table", "{seen}");
+    assert_eq!(
+        table["rows"],
+        json!([
+            ["APP-1", ATTACK, "team-1", "Claimed"],
+            ["APP-2", "Second", "", "Ready"]
+        ]),
+        "{seen}"
+    );
+    assert_eq!(table["middle"], first["middle"], "{seen}");
+    assert_eq!(table["key"], first["key"], "{seen}");
+    assert_eq!(probe["link"], "/details#/story/APP-1", "{seen}");
+    assert_eq!(probe["markup"], 0, "{seen}");
+    assert_eq!(probe["back"], *first, "{seen}");
+
     // RAL-283: the Board names the same stories, each in its column, and opens their details.
     let board = r##"(async () => {
         const until = Date.now() + 20000;
