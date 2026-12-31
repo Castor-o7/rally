@@ -159,7 +159,7 @@ pub fn start(home: &Home) -> Result<(), String> {
     // Before the lock: the person may take their time over the questions.
     let settings = match Settings::load(home)? {
         Some(settings) => settings,
-        None => match setup::run(home, None)? {
+        None => match setup::first(home, no_copies_yet(&here))? {
             Some(settings) => settings,
             None => return Ok(()),
         },
@@ -443,7 +443,9 @@ pub fn begin(
     if !(1..=MAX_TEAMS).contains(&count) {
         return Err(format!("the number of teams must be 1 to {MAX_TEAMS}"));
     }
-    git(&project, &["rev-parse", "--verify", "HEAD^{commit}"]).map_err(|_| no_copies(&project))?;
+    if !has_a_commit(&project) {
+        return Err(no_copies(&project));
+    }
     let names: Vec<String> = (1..=count).map(team).collect();
     let sessions = tmux.sessions()?;
     let runs = |name: &String| sessions.iter().any(|s| s.name == *name && !s.dead);
@@ -1152,18 +1154,44 @@ fn no_copies(project: &Path) -> String {
         );
     }
     // A repository made around others has only links to them, so a team's copy would hold empty folders.
-    let some = inside
-        .iter()
-        .take(8)
-        .cloned()
-        .collect::<Vec<_>>()
-        .join(", ");
-    let more = if inside.len() > 8 { " and more" } else { "" };
+    let some = some_of(&inside);
     format!(
         "Rally works in one project at a time, and {shown} holds these git repositories: \
-         {some}{more}. Don't run `git init` here. Ask the person which one to work on, and have them type \
+         {some}. Don't run `git init` here. Ask the person which one to work on, and have them type \
          `rally stop`, then `rally` in its folder."
     )
+}
+
+/// The same for the person, before setup asks them anything (RAL-375). `None`: teams can have copies.
+fn no_copies_yet(project: &Path) -> Option<String> {
+    if has_a_commit(project) {
+        return None;
+    }
+    let shown = project.display();
+    let inside = repositories_in(project);
+    Some(if inside.is_empty() {
+        format!(
+            "Rally's teams need a git repository with a commit in it, and {shown} isn't one yet.\n\
+             You can go on and ask the Watchman to make it one. Or type q, and type `rally` in your \
+             project's folder.\n\n"
+        )
+    } else {
+        format!(
+            "Rally works in one project at a time, and {shown} holds these git repositories: {}.\n\
+             Type q, then type `rally` in the folder of the one you want.\n\n",
+            some_of(&inside)
+        )
+    })
+}
+
+fn has_a_commit(project: &Path) -> bool {
+    git(project, &["rev-parse", "--verify", "HEAD^{commit}"]).is_ok()
+}
+
+/// The first few of `names`, in a sentence.
+fn some_of(names: &[String]) -> String {
+    let more = if names.len() > 8 { " and more" } else { "" };
+    format!("{}{more}", names[..names.len().min(8)].join(", "))
 }
 
 /// The folders directly in `dir` that are git repositories, by name.
@@ -1758,6 +1786,15 @@ mod tests {
             said.ends_with("Ask the person whether to make one."),
             "{said}"
         );
+        let shown = dir.path().display();
+        assert_eq!(
+            no_copies_yet(dir.path()).unwrap(),
+            format!(
+                "Rally's teams need a git repository with a commit in it, and {shown} isn't one yet.\n\
+                 You can go on and ask the Watchman to make it one. Or type q, and type `rally` in your \
+                 project's folder.\n\n"
+            )
+        );
         for name in ["web", "app"] {
             let inside = dir.path().join(name);
             std::fs::create_dir(&inside).unwrap();
@@ -1771,6 +1808,13 @@ mod tests {
         assert!(
             !said.contains("notes") && !said.contains("whether to make one"),
             "{said}"
+        );
+        assert_eq!(
+            no_copies_yet(dir.path()).unwrap(),
+            format!(
+                "Rally works in one project at a time, and {shown} holds these git repositories: app, web.\n\
+                 Type q, then type `rally` in the folder of the one you want.\n\n"
+            )
         );
     }
 

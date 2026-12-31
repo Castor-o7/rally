@@ -1126,6 +1126,29 @@ fn another_agent_runs_every_role_from_its_own_command() {
 }
 
 /// Claude Code would ask about a folder that isn't a worktree of the project, and leave it out.
+/// RAL-375: before the first question, and only where teams couldn't have copies.
+#[test]
+fn setup_says_first_that_teams_need_a_repository() {
+    let trial = Trial::new();
+    std::fs::remove_file(trial.path("h/settings.json")).unwrap();
+    for (folder, wanted) in [("other", true), ("app", false)] {
+        trial.type_rally(folder, folder);
+        let until = Instant::now() + Duration::from_secs(20);
+        let shown = loop {
+            let shown = said(&trial.outer(&["capture-pane", "-p", "-t", folder]));
+            if shown.contains("1 of 5.") {
+                break shown;
+            }
+            assert!(Instant::now() < until, "{shown}");
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        let said = shown.find("Rally's teams need a git repository with a commit in it");
+        assert_eq!(said.is_some(), wanted, "{shown}");
+        assert!(said < shown.find("Setting up Rally"), "{shown}");
+        trial.close(folder);
+    }
+}
+
 #[test]
 fn a_folder_with_no_repository_starts_without_a_checkout() {
     let trial = Trial::new();
@@ -1444,6 +1467,11 @@ fn a_start_shows_the_dashboards_code_until_a_browser_is_signed_in() {
         .to_owned();
     // The Lamplighter is there already, or the dashboard would say that it isn't running.
     trial.wait_for(&["lamplighter 0", "watchman 0"]);
+    // Rally doesn't wait for the browser, so it may write this after the code is shown.
+    while !opened().ends_with('\n') {
+        assert!(Instant::now() < until, "the browser was never opened");
+        std::thread::sleep(Duration::from_millis(50));
+    }
     let given = opened();
     let address = given.trim().strip_prefix("http://").unwrap();
     let address = address
