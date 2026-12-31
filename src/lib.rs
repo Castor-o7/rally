@@ -23,6 +23,10 @@ pub fn version() -> &'static str {
     })
 }
 
+// First, so that every module below has its macros.
+#[macro_use]
+pub mod print;
+
 pub mod access;
 pub mod agent;
 pub mod agent_file;

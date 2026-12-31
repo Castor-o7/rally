@@ -317,7 +317,6 @@ fn run_service(
         |openers| json!(openers),
     )});
     println!("{listening}");
-    std::io::Write::flush(&mut std::io::stdout())?;
     tokio::runtime::Runtime::new()?.block_on(server::serve(
         listener,
         location,

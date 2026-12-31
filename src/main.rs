@@ -27,32 +27,15 @@ use rally::web::{
 };
 use rally::window;
 
-/// The standard `println!`, but a reader that has gone, as in `rally show | head`, isn't a fault
-/// (RAL-279): what's left is dropped, and the command ends as it would have. Any other failure,
-/// such as a full disk, is said, and the command fails.
+// In the place of the standard ones, which panic when nobody is reading: see `rally::print`.
+macro_rules! print {
+    ($($arg:tt)*) => { rally::print::out(format_args!($($arg)*)) };
+}
 macro_rules! println {
-    ($($arg:tt)*) => {
-        out(format_args!($($arg)*))
-    };
+    ($($arg:tt)*) => { rally::print::line(format_args!($($arg)*)) };
 }
-
-/// The standard `eprintln!`, without its panic when nobody is reading (RAL-279).
 macro_rules! eprintln {
-    ($($arg:tt)*) => {{
-        use std::io::Write as _;
-        let _ = writeln!(std::io::stderr(), $($arg)*);
-    }};
-}
-
-fn out(text: std::fmt::Arguments) {
-    use std::io::Write as _;
-    let mut stdout = std::io::stdout().lock();
-    if let Err(error) = writeln!(stdout, "{text}").and_then(|()| stdout.flush())
-        && error.kind() != std::io::ErrorKind::BrokenPipe
-    {
-        eprintln!("rally: can't write the output: {error}");
-        std::process::exit(1);
-    }
+    ($($arg:tt)*) => { rally::print::error_line(format_args!($($arg)*)) };
 }
 
 /// Rally runs a team of coding agents on your project, and shows you how the work is going.
@@ -1698,7 +1681,7 @@ fn main() -> ExitCode {
     let mut cli = Cli::from_arg_matches(&matches).unwrap_or_else(|error| error.exit());
     // Alone, and typed by a person: anything else without a command is a mistake.
     if cli.command.is_none() && words.is_empty() && !rally::launch::at_a_terminal() {
-        eprint!("{NO_TERMINAL}");
+        eprintln!("{}", NO_TERMINAL.trim_end());
         std::process::exit(2);
     }
     if cli.command.is_none() && !words.is_empty() {
@@ -3622,7 +3605,6 @@ fn run_every(
                 return;
             }
             println!("{}", escape_for_terminal(line));
-            let _ = std::io::Write::flush(&mut std::io::stdout());
         },
         |ms| std::thread::sleep(std::time::Duration::from_millis(ms)),
     )
@@ -5398,7 +5380,6 @@ fn run_viewer(
                "projects": projects_from,
                "sign_in": format!("rally web --bind {listening} --login")})
     );
-    std::io::Write::flush(&mut std::io::stdout())?;
     let answers = match &location {
         None => inbox_answers(&config, key_file, reads.home.clone()),
         Some(_) => None,

@@ -2765,6 +2765,57 @@ fn a_reader_that_has_gone_is_not_a_fault() {
     }
 }
 
+/// RAL-379: the commands about Rally on this computer too, and help, whose text comes in one piece or several.
+#[test]
+fn every_command_ends_quietly_when_its_reader_has_gone() {
+    let home = tempfile::tempdir().unwrap();
+    let gone = || {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        writer
+    };
+    let command = |args: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_rally"));
+        command
+            .args(args)
+            .env("HOME", home.path())
+            .env("RALLY_HOME", home.path().join("rally"))
+            .stdin(std::process::Stdio::null());
+        for name in ["RALLY_CONFIG", "RALLY_AGENT", "RALLY_DB", "RALLY_NAME"] {
+            command.env_remove(name);
+        }
+        command
+    };
+    for args in [
+        &["status"][..],
+        &["status", "--json"],
+        &["stop"],
+        &["--help"],
+        &["--help", "--all"],
+        &["status", "--help"],
+        &["--version"],
+        // These fail, and say why on the other stream: alone with no terminal, and what needs one.
+        &[],
+        &["setup"],
+        &["attach"],
+        &["no-such-command"],
+    ] {
+        let read = command(args).output().unwrap();
+        let unread = command(args).stdout(gone()).output().unwrap();
+        let error = String::from_utf8_lossy(&unread.stderr);
+        assert!(!error.contains("panicked"), "{args:?}: {error}");
+        assert_eq!(
+            unread.status.code(),
+            read.status.code(),
+            "{args:?}: {error}"
+        );
+        // As with `2>&1 | head`. A panic is 101.
+        let neither = command(args).stdout(gone()).stderr(gone()).status();
+        let code = neither.unwrap().code();
+        assert_eq!(code, read.status.code(), "{args:?}, with both closed");
+    }
+}
+
 /// RAL-287: a verified story whose change moved is read again or returned with the commands a
 /// reader already knows, by nobody the ledger wouldn't already let, and never once it's merged.
 #[test]
