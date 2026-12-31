@@ -56,16 +56,6 @@ function el(tag, className, text) {
   return node;
 }
 
-// RAL-142: a panel's edge, where the ambient outlines run (app.css `.edge`). It's the panel's first
-// child, so a patch (drawPatched) keeps it in place and its motion never restarts on a poll. It holds
-// nothing a reader uses, so it's hidden from assistive technology.
-function framed(panel) {
-  const edge = el("i", "edge");
-  edge.setAttribute("aria-hidden", "true");
-  panel.append(edge);
-  return panel;
-}
-
 // An age that keeps itself current (RAL-90): the ticker below rewrites it every second from
 // its timestamp, so "12s ago" doesn't stand still until the next poll.
 function ago(ms, now, form) {
@@ -304,7 +294,7 @@ function renderLedger(ledger, backup, now, untrusted, rally, roster) {
   root.append(pastForm(check ? check.head.seq : ledger.as_of));
 }
 
-// The operator's inbox (RAL-146), like a quest log: what's waiting on the operator, urgent first and
+// The operator's inbox (RAL-146), listing what's waiting on the operator, urgent first and
 // then oldest first, each with a box the operator ticks once it's done or seen. The box is drawn
 // only when this viewer can write; a tick is sent by one listener on the document (inboxTicked),
 // since a poll patches the rows in place.
@@ -324,10 +314,10 @@ function tickedLine(closed) {
 }
 
 function inboxCount(inbox) {
-  if (!inbox || inbox.available === false) return "Your inbox: not read";
+  if (!inbox || inbox.available === false) return "Operator inbox: not read";
   const open = inbox.open || 0;
-  if (!open) return "Your inbox: empty";
-  return "Your inbox: " + counted(open, "item", "items") + " open"
+  if (!open) return "Operator inbox: empty";
+  return "Operator inbox: " + counted(open, "item", "items") + " open"
     + (inbox.urgent ? ", " + inbox.urgent + " urgent" : "");
 }
 
@@ -342,11 +332,11 @@ function holdsUp(held) {
 function renderInbox(inbox, tickInfo, now) {
   const root = drawing("inbox");
   const heading = document.getElementById("inbox-title");
-  const title = inboxCount(inbox).replace(/^Your inbox: /, "");
+  const title = inboxCount(inbox).replace(/^Operator inbox: /, "");
   if (heading) {
     // RAL-193: the text sits beside the fold arrow, inside its button, so writing it keeps the button.
     const label = document.getElementById("inbox-title-text") || heading;
-    const text = "Your inbox · " + title;
+    const text = "Operator inbox · " + title;
     if (label.textContent !== text) label.textContent = text;
     heading.dataset.urgent = inbox && inbox.urgent ? "yes" : "no";
   }
@@ -381,15 +371,15 @@ function renderInbox(inbox, tickInfo, now) {
     }
     const body = el("div", "inbox-body");
     const tags = el("p", "inbox-tags");
-    if (item.urgent && !done) tags.append(el("span", "pill urgent", "urgent"), " ");
-    tags.append(el("span", "pill", item.from === "question" ? "question" : item.item), " ");
+    if (item.urgent && !done) tags.append(el("span", "badge urgent", "urgent"), " ");
+    tags.append(el("span", "badge", item.from === "question" ? "question" : item.item), " ");
     tags.append(el("span", "label", item.kind), " ");
     tags.append("#" + item.seq);
     body.append(tags, el("p", "inbox-note", item.note));
     if (item.from === "question" && !done) {
       // RAL-150: a tick records no answer, so the box means the question was answered elsewhere.
-      body.append(el("p", "muted inbox-question", "A team's question. To answer it here, use the Lantern. Ticking it says you've answered it elsewhere; "
-        + "the ledger records no answer, and the team is told to ask the watchman if it doesn't have one."));
+      body.append(el("p", "muted inbox-question", "Answer on the Lantern. Ticking it records that it was answered elsewhere; "
+        + "the ledger then holds no answer, and the team is told to ask the Watchman."));
     }
     if (item.ask) {
       const ask = el("p", "inbox-ask");
@@ -468,7 +458,7 @@ function standingBox(standings, now) {
   }
   const rows = standings.standings || [];
   if (!rows.length) {
-    box.append(el("p", "muted", "None. A rule can hold work back, say what must come first, or allow something."));
+    box.append(el("p", "muted", "No holds, conditions or grants."));
     return box;
   }
   const order = { hold: 0, condition: 1, grant: 2 };
@@ -652,7 +642,7 @@ function readNotes(read, now) {
 // Pick a past moment by record number (RAL-28): the page for it is #/past/<record>.
 function pastForm(newest) {
   const form = el("form", "past-form");
-  const label = el("label", "", "See the ledger as it stood at record ");
+  const label = el("label", "", "Show the ledger as of record ");
   const input = el("input");
   input.type = "number";
   input.min = "1";
@@ -682,9 +672,9 @@ function when(ms) {
 function renderPast(moment, untrusted) {
   const root = document.getElementById("past-page");
   root.replaceChildren();
-  const back = el("a", "back", "← Now");
+  const back = el("a", "back", "← Details");
   back.href = "#/";
-  const title = moment.rally ? "A past rally" : "The ledger at record " + moment.seq;
+  const title = moment.rally ? "Past rally" : "The ledger at record " + moment.seq;
   const waiting = moment.rally ? "Replaying the ledger to the rally's close…"
     : "Replaying the ledger to record " + moment.seq + "…";
   root.append(back, el("h2", "", title));
@@ -755,7 +745,7 @@ function renderPast(moment, untrusted) {
     + (past.now ? " The ledger is at record " + past.now + " now. " : " ")
     + (past.untrusted_text || untrusted)));
 
-  const later = framed(el("section", "panel"));
+  const later = el("section", "panel");
   later.append(el("h3", "", "Corrected later"));
   const corrections = past.corrections || [];
   if (past.corrections_unavailable) {
@@ -782,12 +772,12 @@ function renderPast(moment, untrusted) {
     later.append(el("p", "muted", "Nothing recorded since corrects what the ledger held then."));
   }
 
-  const stories = framed(el("section", "panel"));
-  stories.append(el("h3", "", "Stories then"));
+  const stories = el("section", "panel");
+  stories.append(el("h3", "", "Stories at this record"));
   const rows = Object.entries(past.stories || {}).filter(([id]) => onBoard(id));
   if (rows.length) {
     stories.append(table(["Story", "State", "Team"], rows.map(([id, story]) => [
-      id, story.state, { text: story.team || "", className: "text" }])));
+      id, statePill(story.state), { text: story.team || "", className: "text" }])));
   } else {
     stories.append(el("p", "muted", "No stories had been recorded yet."));
   }
@@ -795,8 +785,8 @@ function renderPast(moment, untrusted) {
     stories.append(el("p", "warning", "⚠ More stories or teams than the viewer reads; only the first are shown."));
   }
 
-  const teams = framed(el("section", "panel"));
-  teams.append(el("h3", "", "Teams then"));
+  const teams = el("section", "panel");
+  teams.append(el("h3", "", "Teams at this record"));
   const teamRows = Object.entries(past.teams || {}).filter(([name]) => teamOnBoard(name));
   if (teamRows.length) {
     teams.append(table(["Team", "State", "Story", "Note", "When"], teamRows.map(([name, team]) => [
@@ -806,8 +796,8 @@ function renderPast(moment, untrusted) {
     teams.append(el("p", "muted", "No team had declared a state yet."));
   }
 
-  const blockers = framed(el("section", "panel"));
-  blockers.append(el("h3", "", "Open blockers then"));
+  const blockers = el("section", "panel");
+  blockers.append(el("h3", "", "Open blockers at this record"));
   const open = (past.blockers || []).filter((b) => !rally || teamOnBoard(b.team) || onBoard(b.story));
   if (open.length) {
     blockers.append(table(["Blocker", "Team", "Story", "Waits on", "Note"], open.map((b) => [
@@ -836,7 +826,7 @@ function renderRoadmaps(projects, now, rally, projectsFile) {
   const shown = projects.filter((p) => p.in_rally !== false);
   if (!shown.length) root.append(el("p", "muted", "No listed project is in this rally."));
   for (const project of shown) {
-    const card = framed(el("article", "roadmap"));
+    const card = el("article", "roadmap");
     const head = el("div", "roadmap-head");
     const title = el("h3");
     const link = el("a", "", project.name);
@@ -1221,7 +1211,7 @@ function storyList(stories) {
 // One roadmap's progress for planning (RAL-23). Shows what couldn't be read rather than zeros, and
 // never compares this roadmap with another.
 function progressPanel(progress, untrusted, now) {
-  const panel = framed(el("section", "panel"));
+  const panel = el("section", "panel");
   panel.append(el("h3", "", "Progress"));
   if (!progress) {
     panel.append(el("p", "muted", "Not read yet."));
@@ -1274,7 +1264,7 @@ function progressPanel(progress, untrusted, now) {
 // One project's page (RAL-43). Built only from /api/status, and only for a project the viewer lists.
 function renderProject(status, prefix, now) {
   const root = drawing("project-page");
-  const back = el("a", "back", "← All projects");
+  const back = el("a", "back", "← Details");
   back.href = "#/";
   root.append(back);
   const project = status.projects.find((p) => p.prefix === prefix);
@@ -1284,7 +1274,7 @@ function renderProject(status, prefix, now) {
   }
   root.append(el("h2", "", project.name + " · " + project.prefix));
 
-  const roadmap = framed(el("section", "panel"));
+  const roadmap = el("section", "panel");
   roadmap.append(el("h3", "", "Roadmap"));
   const stories = project.stories || [];
   if (project.boxes && project.boxes.total > 0) {
@@ -1318,23 +1308,22 @@ function renderProject(status, prefix, now) {
   root.append(roadmap);
   root.append(progressPanel(project.progress, status.untrusted_text, now));
 
-  const ledger = framed(el("section", "panel"));
+  const ledger = el("section", "panel");
   ledger.append(el("h3", "", "Ledger records"));
   const records = status.ledger.available && status.ledger.stories
     ? Object.entries(status.ledger.stories).filter(([id]) => id.startsWith(project.prefix + "-")) : [];
   if (records.length) {
     ledger.append(el("p", "muted", status.untrusted_text));
-    ledger.append(table(["Story", "State"], records.map(([id, story]) => [id, story.state])));
+    ledger.append(table(["Story", "State"], records.map(([id, story]) => [id, statePill(story.state)])));
   } else {
-    ledger.append(el("p", "muted", "Not deployed yet: the ledger service comes with RAL-27, and nothing for "
-      + project.prefix + " is recorded here."));
+    ledger.append(el("p", "muted", "No records for " + project.prefix + "."));
   }
 
-  const day = framed(el("section", "panel"));
-  day.append(el("h3", "", "The team's day"));
+  const day = el("section", "panel");
+  day.append(el("h3", "", "Day notes"));
   day.append(summaryBlock(project.summary, status.untrusted_text, now));
 
-  const facts = framed(el("section", "panel"));
+  const facts = el("section", "panel");
   facts.append(el("h3", "", "From the repository"));
   const merged = project.merged || {};
   if (merged.prs && merged.prs.length) {
@@ -1391,7 +1380,7 @@ function renderMuster(status, now) {
   const rally = status.rally;
   if (rally && rally.opened) root.append(eventList(rally.events || [], status.untrusted_text, now));
   const writeup = el("div", "group");
-  writeup.append(el("h3", "", "The watchman's writeup"));
+  writeup.append(el("h3", "", "Watchman's report"));
   const summary = status.muster_summary || {};
   // Whether it's this rally's is the server's to say, from when the file was written (RAL-104),
   // not from its name's date: a rally opened later the same day doesn't inherit the earlier one's.
@@ -1449,13 +1438,9 @@ let drafts = null;
 // Where a section's render draws: its detached copy during a patched draw, or the page's own,
 // emptied, otherwise.
 function drawing(id) {
-  if (drafts && drafts[id]) {
-    if (drafts[id].classList.contains("panel") && !drafts[id].querySelector(":scope > .edge")) framed(drafts[id]);
-    return drafts[id];
-  }
+  if (drafts && drafts[id]) return drafts[id];
   const live = document.getElementById(id);
   live.replaceChildren();
-  if (live.classList.contains("panel")) framed(live);
   return live;
 }
 
@@ -1590,31 +1575,31 @@ function markFocus() {
   }
 }
 
-// A story's states and records in plain words (RAL-312), the main screen's own for the states.
+// A story's states and records, in the ledger's own terms (RAL-312, RAL-340).
 const STORY_STATES = {
-  ready: "Not started", claimed: "Being built", in_review: "Waiting for a check",
-  verified: "Checked, not by its own team", sent_back: "Sent back to be fixed", dropped: "Dropped",
+  ready: "Ready", claimed: "Claimed", in_review: "In review",
+  verified: "Verified", sent_back: "Sent back", dropped: "Dropped",
 };
 function storyDid(change, who) {
   const by = change.team && change.team !== who ? " by " + change.team : "";
   const part = change.part ? "Part " + change.part + ": " : "";
   return part + ({
-    ready: "Planned", new_story: "Planned", claim: "Taken" + by, release: "Given up" + by,
-    submit: change.amend ? "Evidence corrected" + by : "Handed in" + by,
-    evidence_check: "Rally looked at the evidence", verify: "Checked", send_back: "Sent back",
-    merge: "Merged", read_merged: "The merged commit was read", request_read: "A read was asked for",
-    withdraw_read: "A read was no longer wanted", withdraw: change.to === "ready" ? "Put back to be started" : "Dropped",
-    assign: change.end ? "No longer assigned" : "Assigned to " + change.team,
-    story_leg: "Its goal in the rally changed", correct: "An earlier record was corrected",
-    block: "Waiting on something" + by, team_state: "The team said how it's doing", standing: "A standing decision",
+    ready: "Created", new_story: "Created", claim: "Claimed" + by, release: "Released" + by,
+    submit: change.amend ? "Evidence amended" + by : "Submitted" + by,
+    evidence_check: "Evidence check", verify: "Verified", send_back: "Sent back",
+    merge: "Merged", read_merged: "Merged commit read", request_read: "Read requested",
+    withdraw_read: "Read request withdrawn", withdraw: change.to === "ready" ? "Returned to ready" : "Dropped",
+    assign: change.end ? "Assignment ended" : "Assigned to " + change.team,
+    story_leg: "Leg changed", correct: "Correction to an earlier record",
+    block: "Blocker" + by, team_state: "Team state", standing: "Standing rule",
   }[change.change] || String(change.change).replace(/_/g, " "));
 }
 
 function checkSaid(outcome) {
-  if (!outcome || outcome.checkable === false) return outcome && outcome.reason ? String(outcome.reason) : "It couldn't be looked up.";
-  if (outcome.exists === false) return "The commit wasn't found.";
-  return "The commit is there" + (outcome.names_story === false ? ", but doesn't name this story" : "")
-    + (outcome.ci ? ". Its checks: " + String(outcome.ci).replace(/_/g, " ") + " at that time." : ".");
+  if (!outcome || outcome.checkable === false) return outcome && outcome.reason ? String(outcome.reason) : "Not checkable.";
+  if (outcome.exists === false) return "Commit not found.";
+  return "Commit exists" + (outcome.names_story === false ? ", does not name this story" : "")
+    + (outcome.ci ? ". CI at that time: " + String(outcome.ci).replace(/_/g, " ") + "." : ".");
 }
 
 // What a record says beyond its headline. All of it is agents' own words, so it's drawn as text.
@@ -1667,7 +1652,7 @@ function renderStory(status, id, now) {
     readStory(id, ledger.as_of);
   }
   const root = drawing("story-page");
-  const back = el("a", "back", "← Everything recorded");
+  const back = el("a", "back", "← Details");
   back.href = "#/";
   root.append(back);
   const read = storyRead;
@@ -1694,24 +1679,24 @@ function renderStory(status, id, now) {
 
   const sentBack = detail.state === "sent_back" && last("send_back");
   if (sentBack) {
-    const panel = framed(el("section", "panel"));
-    panel.append(el("h3", "", "What was sent back"), el("p", "story-note", sentBack.change.note));
+    const panel = el("section", "panel");
+    panel.append(el("h3", "", "Send-back note"), el("p", "story-note", sentBack.change.note));
     panel.append(el("p", "muted", ["By " + (sentBack.source.declared_name || sentBack.source.credential) + ", ", ago(sentBack.at_ms, now)]));
     root.append(panel);
   }
   const blockers = (ledger.blockers || []).filter((blocker) => blocker.story === id);
   if (blockers.length) {
-    const panel = framed(el("section", "panel"));
-    panel.append(el("h3", "", "What it waits on"));
+    const panel = el("section", "panel");
+    panel.append(el("h3", "", "Blockers"));
     for (const blocker of blockers) {
-      const on = blocker.on_team === "operator" ? "you" : blocker.on_story || blocker.on_team;
+      const on = blocker.on_team === "operator" ? "the operator" : blocker.on_story || blocker.on_team;
       panel.append(el("p", "story-note", (on ? "Waiting for " + on + ": " : "") + (blocker.note || "")));
     }
     root.append(panel);
   }
 
-  const work = framed(el("section", "panel"));
-  work.append(el("h3", "", "The work"));
+  const work = el("section", "panel");
+  work.append(el("h3", "", "Evidence"));
   const fact = (label, text, kind) => {
     if (!text) return;
     const line = el("p", "story-note", label + ": ");
@@ -1720,18 +1705,18 @@ function renderStory(status, id, now) {
   };
   const handed = last("submit");
   if (handed) {
-    fact("Handed in", handed.change.evidence, "declared");
+    fact("Submitted", handed.change.evidence, "declared");
     fact("Not tested", handed.change.untested, "declared");
     const looked = last("evidence_check");
-    if (looked && looked.seq > handed.seq) fact("Rally's look at it", checkSaid(looked.change.outcome), "observed");
+    if (looked && looked.seq > handed.seq) fact("Evidence check", checkSaid(looked.change.outcome), "observed");
   }
   if (detail.parts) fact("Parts", detail.parts, "declared");
-  fact("Checked at", detail.verified_commit, "verified");
+  fact("Verified at", detail.verified_commit, "verified");
   fact("Merged at", detail.merged_commit, "declared");
-  if (!handed && !detail.parts) work.append(el("p", "muted", "Nothing has been handed in yet."));
+  if (!handed && !detail.parts) work.append(el("p", "muted", "Nothing submitted yet."));
   root.append(work);
 
-  const panel = framed(el("section", "panel"));
+  const panel = el("section", "panel");
   panel.append(el("h3", "", "History"), el("p", "muted", status.untrusted_text));
   const list = el("ul", "events story-history");
   for (const entry of history) {
@@ -1756,7 +1741,7 @@ function renderStory(status, id, now) {
   root.append(panel);
   const prefix = id.replace(/-[0-9]+$/, "");
   if ((status.projects || []).some((project) => project.prefix === prefix)) {
-    const whole = el("a", "", "Its project, " + prefix);
+    const whole = el("a", "", "Project " + prefix);
     whole.href = "#/project/" + encodeURIComponent(prefix);
     root.append(el("p", "", [whole]));
   }
@@ -1832,7 +1817,7 @@ function showFreshness(now) {
     freshness.className = "muted freshness " + state;
     ticking = el("span", "ticking");
     ticking.setAttribute("aria-hidden", "true");
-    freshness.replaceChildren(el("span", "dot", "●"), " " + words, ticking);
+    freshness.replaceChildren(el("span", "dot"), words, ticking);
   }
   const text = " · updated " + age(drawnAt, now);
   if (ticking.textContent !== text) ticking.textContent = text;
@@ -2024,9 +2009,9 @@ function reloadForNewCode(status, reload = () => location.reload()) {
   return true;
 }
 
-// RAL-140: who's working now and what just changed, at the top of the rally's status. "Now" is the
+// RAL-140: who's working now and what just changed, at the top of the rally's status. "Active sessions" is the
 // rally's sessions that say they're busy, with what they say they're doing (declared, agent-written,
-// so drawn as text); "Just now" is the latest story changes in the ledger.
+// so drawn as text); "Recent changes" is the latest story changes in the ledger.
 const ACTIVITY_RECENT = 6;
 function activityStrip(stories, roster, rally, now) {
   const strip = el("div", "activity");
@@ -2034,10 +2019,10 @@ function activityStrip(stories, roster, rally, now) {
     // A stale row's "busy" is a leftover's, not anyone working (RAL-202).
     .filter((session) => session.activity === "busy" && !session.stale && sessionInRally(rally, session));
   const working = el("div", "activity-now");
-  working.append(el("h3", "", "Now"));
+  working.append(el("h3", "", "Active sessions"));
   if (!busy.length) {
-    working.append(el("p", "muted", roster && roster.sessions ? "No session in the rally says it's busy."
-      : "The roster isn't read yet."));
+    working.append(el("p", "muted", roster && roster.sessions ? "No busy sessions."
+      : "Roster not read yet."));
   } else {
     const list = el("ul", "activity-list");
     for (const session of busy) {
@@ -2058,7 +2043,7 @@ function activityStrip(stories, roster, rally, now) {
     .sort(([, a], [, b]) => (b.last || 0) - (a.last || 0))
     .slice(0, ACTIVITY_RECENT);
   const changed = el("div", "activity-recent");
-  changed.append(el("h3", "", "Just now"), el("p", "muted", "The latest story changes, from the ledger."));
+  changed.append(el("h3", "", "Recent changes"));
   const list = el("ul", "activity-list");
   for (const [id, story] of recent) {
     const line = el("li");
@@ -2141,18 +2126,11 @@ function cueChanges(status, legendBefore) {
   if (!before) return; // the first draw: nothing has changed yet
   if (now.seq !== before.seq) {
     cue(document.getElementById("freshness"), "arrive");
-    cue(document.querySelector(".sigil"), "arrive");
-    // The board's outline makes one bright pass when a record arrives (RAL-142).
-    cue(document.getElementById("ledger"), "sweep", "var(--good)");
   }
   for (const [id, story] of Object.entries(now.stories)) {
     const was = before.stories[id];
     if (!was || was.state !== story.state || was.check !== story.check) {
-      for (const row of storyRows(id)) {
-        cue(row, "changed", "var(--s-" + story.state + ")");
-        // And the panel around it sweeps once in the same colour (RAL-142).
-        cue(row.closest(".panel, .roadmap"), "sweep", "var(--s-" + story.state + ")");
-      }
+      for (const row of storyRows(id)) cue(row, "changed", "var(--s-" + story.state + ")");
     }
   }
   const legendNow = legendCounts();
@@ -2163,7 +2141,7 @@ function cueChanges(status, legendBefore) {
   }
   for (const [nickname, activity] of Object.entries(now.sessions)) {
     if (before.sessions[nickname] !== undefined && before.sessions[nickname] !== activity) {
-      const colour = activity === "busy" ? "var(--arc-2)" : "var(--text-2)";
+      const colour = activity === "busy" ? "var(--primary)" : "var(--text-2)";
       cue(sessionRow(nickname), "activity", colour);
       for (const line of document.querySelectorAll(".activity li")) {
         if (line.dataset.session === nickname) cue(line, "activity", colour);
@@ -2221,7 +2199,7 @@ function foldInbox(folded, remember) {
   if (!button || !body) return;
   body.hidden = folded;
   button.setAttribute("aria-expanded", String(!folded));
-  button.title = folded ? "Show your inbox" : "Hide your inbox";
+  button.title = folded ? "Show the inbox" : "Hide the inbox";
   if (!remember) return;
   try {
     if (folded) localStorage.setItem(INBOX_FOLDED, "yes");

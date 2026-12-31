@@ -10,16 +10,17 @@
 </head>
 <body>
   <header>
-    <h1 id="name">Rally</h1>
+    <strong class="brand">Rally</strong>
     <nav aria-label="Views"><a href="/">Lantern</a><a href="/board">Board</a><a href="/details">Details</a></nav>
+    <h1 id="name"></h1>
     <div id="lamplighter"></div>
     <p id="live" role="status"></p>
   </header>
+  <div id="key" class="none" role="group" aria-label="Stories by state"></div>
   <main id="main">
     <div id="sky"></div>
-    <section id="asks" aria-label="Waiting for you" hidden></section>
+    <section id="asks" aria-label="Operator inbox" hidden></section>
   </main>
-  <footer id="key" aria-label="What the marks mean"></footer>
   <script src="/lantern.js"></script>
 </body>
 </html>

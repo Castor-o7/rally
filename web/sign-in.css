@@ -1,19 +1,18 @@
 /* The page before the dashboard. Anyone who can reach the viewer can read this file: nothing private goes in it. */
-:root { color-scheme: dark; --ink: #eceaff; --dim: #a9aacb; --page: #07071a; --glow: #1b1850; --light: #c9bfff; --on: #14122f; }
-@media (prefers-color-scheme: light) {
-  :root { color-scheme: light; --ink: #1d1a3c; --dim: #5a5878; --page: #f3f1fb; --glow: #ffffff; --light: #5d48c4; --on: #ffffff; }
+body { min-height: 100vh; padding: 24px; display: flex; align-items: center; justify-content: center; }
+main {
+  width: 100%; max-width: 360px; padding: 24px; display: grid; gap: 16px;
+  background: var(--base-200); border: 1px solid var(--border); border-radius: var(--radius-lg);
 }
-body {
-  margin: 0; min-height: 100vh; box-sizing: border-box; padding: 24px; color: var(--ink);
-  background: var(--page) radial-gradient(700px 480px at 50% 45%, var(--glow), var(--page) 80%) no-repeat;
-  font: 15px/1.5 "Noto Sans", system-ui, sans-serif; text-align: center;
-  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 22px;
+h1 { font-size: 16px; }
+p { color: var(--text-2); }
+button { width: 100%; min-height: 36px; }
+.paste { display: grid; gap: 8px; }
+.paste button { margin-top: 8px; }
+label { font-size: 12px; font-weight: 500; }
+input[type="text"] {
+  width: 100%; min-height: 36px; padding: 6px 10px; border: 1px solid var(--border-strong); border-radius: var(--radius-md);
+  background: var(--base-100); color: var(--text); font: 13px var(--mono);
 }
-h1 { margin: 0; font-size: 34px; font-weight: 400; }
-p { margin: 0; max-width: 340px; color: var(--dim); }
-button { padding: 11px 24px; border: 0; border-radius: 10px; background: var(--light); color: var(--on); font: inherit; font-size: 16px; cursor: pointer; }
-button:focus-visible { outline: 2px solid var(--ink); outline-offset: 3px; }
-.paste { display: flex; flex-direction: column; align-items: center; gap: 14px; }
-label { font-size: 17px; }
-input[type="text"] { width: min(420px, 80vw); box-sizing: border-box; padding: 11px 14px; border: 1px solid var(--dim); border-radius: 10px; background: transparent; color: var(--ink); font: 15px monospace; text-align: center; }
-input[type="text"]:focus-visible { outline: 2px solid var(--light); outline-offset: 2px; }
+input[type="text"]:focus-visible { outline: 2px solid var(--primary); outline-offset: 1px; }
+[role="alert"] { color: var(--error); }

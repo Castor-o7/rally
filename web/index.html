@@ -9,27 +9,9 @@
 </head>
 <body>
   <header>
-    <div class="brand">
-      <span class="sigil" aria-hidden="true">
-        <svg class="ring-outer" viewBox="0 0 48 48" focusable="false" fill="none" stroke="currentColor" stroke-width="1">
-          <circle cx="24" cy="24" r="22" stroke-dasharray="3 5" opacity="0.7"/>
-          <path d="M24 1.5v4M24 42.5v4M1.5 24h4M42.5 24h4"/>
-        </svg>
-        <svg class="ring-inner" viewBox="0 0 48 48" focusable="false" fill="none" stroke="currentColor" stroke-width="1.2">
-          <circle cx="24" cy="24" r="15" opacity="0.85"/>
-          <path d="M24 11 35.3 30.5H12.7Z" opacity="0.9"/>
-        </svg>
-        <svg viewBox="0 0 48 48" focusable="false">
-          <path d="M24 19 29 24 24 29 19 24Z" fill="currentColor"/>
-        </svg>
-      </span>
-      <div>
-        <p class="eyebrow">Details</p>
-        <h1>Rally</h1>
-        <p class="muted">Everything Rally has recorded. The operator is you.</p>
-        <nav aria-label="Views"><a href="/">Lantern</a><a href="/board">Board</a><a href="/details" aria-current="page">Details</a></nav>
-      </div>
-    </div>
+    <strong class="brand">Rally</strong>
+    <nav aria-label="Views"><a href="/">Lantern</a><a href="/board">Board</a><a href="/details" aria-current="page">Details</a></nav>
+    <h1>Ledger, roadmaps and teams</h1>
     <p id="freshness" class="muted" role="status">Loading…</p>
   </header>
   <p id="focus-note" class="warning" role="status" hidden></p>
@@ -39,9 +21,9 @@
   <main id="overview">
     <section id="inbox-section" aria-labelledby="inbox-title">
       <!-- RAL-193: the arrow folds the panel away; the heading keeps its counts, so nothing urgent hides. -->
-      <h2 id="inbox-title"><button type="button" id="inbox-fold" class="fold" aria-expanded="true" aria-controls="inbox-body"><span class="fold-arrow" aria-hidden="true"></span><span id="inbox-title-text">Your inbox</span></button></h2>
+      <h2 id="inbox-title"><button type="button" id="inbox-fold" class="fold" aria-expanded="true" aria-controls="inbox-body"><span class="fold-arrow" aria-hidden="true"></span><span id="inbox-title-text">Operator inbox</span></button></h2>
       <div id="inbox-body">
-        <p class="muted">Everything waiting on you, urgent first, then oldest first. Tick an item off when it's done or seen.</p>
+        <p class="muted">Urgent first, then oldest. Tick an item to close it.</p>
         <div id="inbox" class="panel"></div>
       </div>
     </section>
@@ -51,12 +33,12 @@
     </section>
     <section aria-labelledby="roadmaps-title">
       <h2 id="roadmaps-title">Roadmaps</h2>
-      <p class="muted">Ticks mean different things in each project, so they're never added together. Verified comes only from the ledger, never from ticks.</p>
+      <p class="muted">A tick's meaning is set by each project. Verified comes only from the ledger, never from ticks.</p>
       <div id="roadmaps"></div>
     </section>
     <section aria-labelledby="teams-title">
       <h2 id="teams-title">Teams</h2>
-      <p class="muted">Teams and their work are what agents say about themselves, not proof.</p>
+      <p class="muted">Reported by the agents themselves, not independently checked.</p>
       <div id="teams" class="panel"></div>
     </section>
     <section aria-labelledby="muster-title">
@@ -65,12 +47,12 @@
     </section>
   </main>
   <footer id="provenance" class="muted">
-    <h2>How each fact is known</h2>
+    <h2>Provenance</h2>
     <dl class="provenance-legend">
-      <div><dt><span class="label">observed</span></dt><dd>came from a system, not from an agent's account of itself</dd></div>
-      <div><dt><span class="label">declared</span></dt><dd>an agent or person said so</dd></div>
-      <div><dt><span class="label">verified</span></dt><dd>someone other than its author checked it</dd></div>
-      <div><dt><span class="label">attested</span></dt><dd>set from the computer's own pairing with Rally, not by the session</dd></div>
+      <div><dt><span class="label">observed</span></dt><dd>read from a system, not reported by an agent</dd></div>
+      <div><dt><span class="label">declared</span></dt><dd>stated by an agent or person</dd></div>
+      <div><dt><span class="label">verified</span></dt><dd>checked by someone other than its author</dd></div>
+      <div><dt><span class="label">attested</span></dt><dd>set by the machine's pairing with Rally, not by the session</dd></div>
     </dl>
     <p>A label in a column's header covers every cell in that column. A cell carries its own only where its column mixes kinds.</p>
   </footer>
