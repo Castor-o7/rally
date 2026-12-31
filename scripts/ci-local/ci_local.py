@@ -40,6 +40,12 @@ HOME = Path.home()
 ROOT = Path(os.environ.get("CI_LOCAL_ROOT", HOME / ".cache" / "ci"))
 SLOTS_FILE = Path(os.environ.get("CI_LOCAL_SLOTS_FILE", HOME / ".config" / "ci-local.slots"))
 DEFAULT_SLOTS = 2
+# RAL-333: how many runs of a repository's job may go side by side, each in a target directory of its own (a "lane"), as
+# lines of `rally/check 2`; and which pull requests go first, in order, as lines of `rally 426`. Both are read at each
+# turn, so either can be changed while the runner works.
+LANES_FILE = Path(os.environ.get("CI_LOCAL_LANES_FILE", HOME / ".config" / "ci-local.lanes"))
+FIRST_FILE = Path(os.environ.get("CI_LOCAL_FIRST_FILE", HOME / ".config" / "ci-local.first"))
+MAX_LANES = 4
 # RAL-248: the most the cargo target directories under ROOT/target may hold together, in GB, read
 # from this file before each prune (like the slots); and how long one may go unused.
 TARGET_CAP_FILE = Path(os.environ.get("CI_LOCAL_TARGET_CAP_FILE",
@@ -541,6 +547,49 @@ def mem_available_kb(meminfo: str | None = None) -> int:
     return int(m.group(1)) if m else 0
 
 
+def mem_total_kb(meminfo: str | None = None) -> int:
+    text = meminfo if meminfo is not None else Path("/proc/meminfo").read_text()
+    m = re.search(r"^MemTotal:\s+(\d+) kB", text, re.M)
+    return int(m.group(1)) if m else 0
+
+
+def mem_kb(cap: str) -> int:
+    """A job's memory cap, as systemd reads it (`10G`), in kB; one it can't read counts as more than there is."""
+    m = re.fullmatch(r"(\d+)([KMGT])", cap.strip())
+    return int(m.group(1)) * 1024 ** "KMGT".index(m.group(2)) if m else 1 << 50
+
+
+def another_fits(mem: str) -> bool:
+    """Whether a job may start beside another of its own line (RAL-333): its whole cap fits, with a fifth of the
+    computer's memory left, and Josh isn't playing."""
+    return mem_available_kb() - mem_kb(mem) >= mem_total_kb() // 5 and not playing()
+
+
+def _lines(path: Path) -> list[list[str]]:
+    try:
+        return [w for w in (line.split("#", 1)[0].split() for line in path.read_text().splitlines()) if w]
+    except (OSError, ValueError):
+        return []
+
+
+def lane_count(name: str, job: str) -> int:
+    for words in _lines(LANES_FILE):
+        if len(words) == 2 and words[0] == f"{name}/{job}" and words[1].isdigit():
+            return min(max(1, int(words[1])), MAX_LANES)
+    return 1
+
+
+def lane_dir(job: str, lane: int) -> str:
+    """The name of a lane's target directory, and of its lock: the first is the job's own, as it always was. A `+` can't
+    be in a job's name, so no other job has it."""
+    return job if lane == 1 else f"{job}+{lane}"
+
+
+def first_refs(name: str) -> list[str]:
+    """The pull requests of a repository that go first, in order, as refs."""
+    return [f"pull/{w[1]}" for w in _lines(FIRST_FILE) if len(w) == 2 and w[0] == name]
+
+
 def playing(cmdlines: list[str] | None = None) -> bool:
     """Josh's DiscoSim window is open (a godot on his play or dev checkout that isn't headless)."""
     if cmdlines is None:
@@ -772,7 +821,7 @@ ENV_SECRET = re.compile(r"TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|_KEY$|^SSH_|^G
 
 
 def job_env(name: str, job: Job, tmp: Path, base: dict[str, str] | None = None,
-            sha: str = "") -> dict[str, str]:
+            sha: str = "", lane: int = 1) -> dict[str, str]:
     base = dict(os.environ) if base is None else base
     env = {k: v for k, v in base.items()
            if (k in ENV_ALLOW or k.startswith("LC_")) and not ENV_SECRET.search(k)}
@@ -780,7 +829,7 @@ def job_env(name: str, job: Job, tmp: Path, base: dict[str, str] | None = None,
         "CI": "true",
         "CI_LOCAL": "1",
         "CARGO_TERM_COLOR": "never",
-        "CARGO_TARGET_DIR": str(ROOT / "target" / name / job.name),
+        "CARGO_TARGET_DIR": str(ROOT / "target" / name / lane_dir(job.name, lane)),
         "TMPDIR": str(tmp),
     })
     if sha:
@@ -1134,26 +1183,37 @@ class Stopped(Superseded):
 
 class TargetQueue:
     """Who runs next in each (repository, job) target directory (RAL-247). Each job name has one
-    target directory (`TargetLock`), so a repository's `check` runs one at a time whatever the
-    slots; the order it was taken in used to be whichever waiter's five-second poll came first, so
+    target directory (`TargetLock`), or one for each lane LANES_FILE gives it (RAL-333), so a
+    repository's `check` runs one at a time in each, whatever the slots; the order it was taken in used to be whichever waiter's five-second poll came first, so
     a head queued early could wait behind later ones indefinitely (pull/162's check, 12-18).
 
-    Here the waiters for a directory are served in order: main's heads first, then pull requests,
-    each class first-come by when its head was found, so nothing starves. A waiter whose head is
+    Here the waiters for a job are served in order: the pull requests FIRST_FILE names, then main's
+    heads, then the other pull requests, each class first-come by when its head was found, so nothing starves. A waiter whose head is
     dropped (its pull request moved on, or closed) leaves the queue with `Superseded`. Each change
     in how many jobs are waiting is logged once. The file lock (`TargetLock`) is still taken after
     a turn is given, for runs outside this process."""
 
     def __init__(self):
         self.cond = threading.Condition()
-        self.waiting: dict[tuple[str, str], list[tuple[int, int, int]]] = {}
-        self.busy: set[tuple[str, str]] = set()
+        self.waiting: dict[tuple[str, str], list[tuple[str, int, int]]] = {}     # (ref, order, seq)
+        self.busy: dict[tuple[str, str], set[int]] = {}                          # the lanes taken
         self.seq = itertools.count()
         self.said = 0
 
     def depth(self) -> int:
         with self.cond:
             return sum(len(w) for w in self.waiting.values())
+
+    def _lane(self, key: tuple[str, str], mem: str) -> int | None:
+        """The lane a job may start in now, or None. One beside another run waits until it fits."""
+        busy = self.busy.get(key, set())
+        free = [n for n in range(1, lane_count(*key) + 1) if n not in busy]
+        return free[0] if free and (not busy or another_fits(mem)) else None
+
+    def _next(self, key: tuple[str, str]) -> tuple[str, int, int]:
+        first = first_refs(key[0])
+        return min(self.waiting[key], key=lambda w: (
+            first.index(w[0]) if w[0] in first else len(first), 0 if w[0] == "main" else 1, w[1], w[2]))
 
     def _say(self) -> None:
         depth = sum(len(w) for w in self.waiting.values())
@@ -1165,21 +1225,22 @@ class TargetQueue:
             self.said = depth
 
     def turn(self, name: str, job: str, ref: str = "main", drop: Drop | None = None,
-             stop: threading.Event | None = None, order: int | None = None):
-        """A context manager: waits for this job's turn at its target directory, then holds it."""
+             stop: threading.Event | None = None, order: int | None = None, mem: str = "6G"):
+        """A context manager: waits for this job's turn at a target directory, then holds it. Its `lane`
+        says which; `mem` is the job's memory cap."""
         queue = self
 
         class _Turn:
             def __enter__(self_inner):
                 key = (name, job)
-                me = (0 if ref == "main" else 1,
-                      next(queue.seq) if order is None else order, next(queue.seq))
+                me = (ref, next(queue.seq) if order is None else order, next(queue.seq))
+                self_inner.key = key
                 with queue.cond:
-                    if key not in queue.busy and not queue.waiting.get(key) and not (
-                            drop is not None and drop.is_set()):
+                    lane = None if queue.waiting.get(key) else queue._lane(key, mem)
+                    if lane is not None and not (drop is not None and drop.is_set()):
                         # Free, and nobody waiting: it doesn't queue, so nothing is logged.
-                        queue.busy.add(key)
-                        self_inner.key = key
+                        queue.busy.setdefault(key, set()).add(lane)
+                        self_inner.lane = lane
                         return self_inner
                     queue.waiting.setdefault(key, []).append(me)
                     queue._say()
@@ -1189,21 +1250,23 @@ class TargetQueue:
                                 raise Superseded(drop.reason)
                             if stop is not None and stop.is_set():
                                 raise InterruptedError("stopping")
-                            if key not in queue.busy and min(queue.waiting[key]) == me:
+                            lane = queue._lane(key, mem) if queue._next(key) == me else None
+                            if lane is not None:
                                 break
-                            # A drop or a stop doesn't notify: look again each second.
+                            # A drop, a stop, memory freed or a changed file doesn't notify: look
+                            # again each second.
                             queue.cond.wait(1)
                     finally:
                         queue.waiting[key].remove(me)
                         queue._say()
                         queue.cond.notify_all()
-                    queue.busy.add(key)
-                self_inner.key = key
+                    queue.busy.setdefault(key, set()).add(lane)
+                self_inner.lane = lane
                 return self_inner
 
             def __exit__(self_inner, *exc):
                 with queue.cond:
-                    queue.busy.discard(self_inner.key)
+                    queue.busy[self_inner.key].discard(self_inner.lane)
                     queue.cond.notify_all()
 
         return _Turn()
@@ -1238,11 +1301,11 @@ def run_job(name: str, sha: str, job: Job, src: Path, stop: threading.Event, ref
     # Its turn at the directory first, in order (RAL-247), so a run waiting for the directory holds
     # no slot meanwhile; then a slot in order, then the directory's file lock (RAL-260).
     with RunLock(name, sha, job.name, stop) as run_lock, \
-            TARGETS.turn(name, job.name, ref, drop, stop, order), \
-            slot_then_target(name, job.name, stop, ref, drop) as (slot, target_fd):
+            TARGETS.turn(name, job.name, ref, drop, stop, order, job.mem) as turn, \
+            slot_then_target(name, lane_dir(job.name, turn.lane), stop, ref, drop) as (slot, target_fd):
         if started is not None:     # its turn and a slot: it's running now, not queued
             started()
-        mark_target_used(name, job.name)
+        mark_target_used(name, lane_dir(job.name, turn.lane))
         play = playing()
         for d in (work, tmp):
             if d.exists():
@@ -1257,12 +1320,12 @@ def run_job(name: str, sha: str, job: Job, src: Path, stop: threading.Event, ref
         cmd = job_command(run_spec, play, unit)
         started = time.time()
         with open(logfile, "w") as out:
-            out.write(f"# ci-local {name}@{sha} job {job.name}, slot {slot.number}"
+            out.write(f"# ci-local {name}@{sha} job {job.name}, slot {slot.number}, lane {turn.lane}"
                       f"{', throttled (play window open)' if play else ''}\n"
                       f"# MemoryMax={job.mem} CPUQuota={job.cpu} timeout={job.timeout_min}m\n"
                       f"# {shlex.join(cmd[:cmd.index('--')])}\n\n")
             out.flush()
-            proc = subprocess.Popen(cmd, cwd=work, env=job_env(name, job, tmp, sha=sha), stdout=out,
+            proc = subprocess.Popen(cmd, cwd=work, env=job_env(name, job, tmp, sha=sha, lane=turn.lane), stdout=out,
                                     stderr=subprocess.STDOUT, pass_fds=(run_lock.fd, target_fd))
             try:
                 rc = wait_or_stop(proc, unit, drop)
@@ -1468,7 +1531,7 @@ def stalled_line(queued: dict[tuple[str, str], tuple[str, float]],
                  working: dict[tuple[str, str], tuple[str, float, int]],
                  progress: dict[tuple[str, str], float]) -> dict | None:
     """The line that has gone longest without moving (RAL-300), or None when every line moves. A line
-    is one repository's one job, since those run one at a time. It isn't moving when jobs wait in it
+    is one repository's one job, since those take turns. It isn't moving when jobs wait in it
     and none is running; it last moved when a job in it started or ended, or when the oldest one
     waiting was found, whichever is later. A long line that moves isn't here, however long one job has
     waited; one that starves while other lines run is. A head whose jobs aren't listed yet waits in no

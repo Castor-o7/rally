@@ -227,7 +227,7 @@ nothing it can't lock, so the cost is only that the space waits for a quiet hour
 ## The queue
 
 Each job name has one target directory per repository, so a repository's `check` runs one at a time
-whatever the slots. On 12-18, 15 heads queued in under an hour with 8 still waiting, superseded heads
+whatever the slots, unless it's given lanes (below). On 12-18, 15 heads queued in under an hour with 8 still waiting, superseded heads
 weren't dropped, and the order was whichever waiter's poll came first, so an early head could wait behind
 later ones (RAL-247). Now:
 
@@ -238,6 +238,14 @@ later ones (RAL-247). Now:
   20 s to end before it's killed (RAL-288). Each such job's status is closed as `error`, "not run:" or
   "stopped: superseded by <head>" (or "... is no longer open"), never left pending, and so is an aggregate
   that needed it. A commit that is still some head (main's, or another pull request's) is kept.
+- **Two of a repository's checks can run side by side** (RAL-333). A line `rally/check 2` in `~/.config/ci-local.lanes` gives
+  that job two lanes, up to 4. Each has a target directory of its own, `check` and `check+2`, so two commits never build in
+  one. A second run starts only when its whole memory cap fits with a fifth of the computer's memory left, and never while
+  Josh's DiscoSim window is open. Until then the lane stays empty. Without the file, every job has one lane. A new lane's
+  first run builds everything, and its folder takes as much disk as the first's.
+- **The queue can be given an order** (RAL-333). Lines such as `rally 426` in `~/.config/ci-local.first` put those pull requests
+  ahead of main's runs and the others, in the file's order. It changes who's next, never a run that's going, and skips none.
+- Both files are read at each turn, so a change needs no restart.
 - **Slots go in order too** (RAL-260): main's runs first, then pull requests, each first-come by when it
   began to wait for a slot, and a slot given back wakes the waiters at once. Before, a waiter looked every
   5 s, and the next job of the directory whose job had just ended took the freed slot in the same second:
