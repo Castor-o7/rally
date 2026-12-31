@@ -1,9 +1,11 @@
 //! The person's choices, in `settings.json` in Rally's home (RAL-273). The wizard writes them
 //! (RAL-275); everything else only reads them.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
-use crate::agent::Agent;
+use crate::agent::{Agent, Own};
 use crate::home::Home;
 
 pub const MAX_TEAMS: u8 = 12;
@@ -54,30 +56,69 @@ pub enum Place {
     Background,
 }
 
-/// Which agent program the sessions run.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// The roles, each of which can have an agent program of its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-pub enum AgentChoice {
-    #[default]
-    Claude,
-    /// Not yet: nobody has run Rally with it.
-    Codex,
-    /// The one [`Settings::agent_command`] starts.
-    Other,
+pub enum Role {
+    Watchman,
+    Lamplighter,
+    Teams,
 }
+
+impl Role {
+    pub const ALL: [Self; 3] = [Self::Watchman, Self::Lamplighter, Self::Teams];
+
+    /// The role of the agent called `who`.
+    pub fn of(who: &str) -> Self {
+        match who {
+            crate::launch::WATCHMAN => Self::Watchman,
+            crate::launch::LAMPLIGHTER => Self::Lamplighter,
+            _ => Self::Teams,
+        }
+    }
+
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Watchman => "watchman",
+            Self::Lamplighter => "lamplighter",
+            Self::Teams => "teams",
+        }
+    }
+}
+
+/// A role's own agent program: as [`Settings::agent`], [`Settings::agent_command`] and
+/// [`Settings::agent_key_variable`] are for the rest.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Choice {
+    pub agent: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub command: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key_variable: Option<String>,
+}
+
+/// The [`Settings::agent`] that [`Settings::agent_command`] starts.
+pub const OWN_COMMAND: &str = "other";
+/// Not yet: nobody has run Rally with it.
+const NOT_YET: &str = "codex";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub version: u32,
-    pub agent: AgentChoice,
-    /// For [`AgentChoice::Other`]: its command, one word each, with `{start}` where it takes its first
+    /// Which agent program the sessions run, but those of a role in [`Settings::agents`]: the name of its data file, or [`OWN_COMMAND`].
+    pub agent: String,
+    /// For [`OWN_COMMAND`]: its command, one word each, with `{start}` where it takes its first
     /// message. Never a key.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub agent_command: Vec<String>,
-    /// For [`AgentChoice::Other`]: the variable it reads its API key from. Never the key itself.
+    /// For [`OWN_COMMAND`]: the variable it reads its API key from. Never the key itself.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agent_key_variable: Option<String>,
+    /// The roles whose agent is another than that.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub agents: BTreeMap<Role, Choice>,
     pub lamplighter: Place,
     pub teams: u8,
     /// `None`: never asked, as with 0.1.0, which opened a window for each (RAL-330).
@@ -96,9 +137,10 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             version: 1,
-            agent: AgentChoice::default(),
+            agent: Agent::default().key_name().to_owned(),
             agent_command: Vec::new(),
             agent_key_variable: None,
+            agents: BTreeMap::new(),
             lamplighter: Place::default(),
             teams: 4,
             teams_in: None,
@@ -128,14 +170,40 @@ impl Place {
 }
 
 impl Settings {
+    /// The agent of every role that has none of its own.
     pub fn agent(&self) -> Result<Agent, String> {
-        match self.agent {
-            AgentChoice::Claude => Ok(Agent::Claude),
-            AgentChoice::Codex => Err("Rally doesn't work with Codex yet. Type `rally setup` to \
-                                       choose another agent."
-                .to_owned()),
-            AgentChoice::Other => Ok(Agent::Other(self.agent_command.clone())),
+        let (command, variable) = (&self.agent_command, &self.agent_key_variable);
+        agent_called(&self.agent, command, variable, OWN_COMMAND.to_owned())
+    }
+
+    /// The agent that `who` runs.
+    pub fn agent_of(&self, who: &str) -> Result<Agent, String> {
+        self.agent_in(Role::of(who))
+    }
+
+    fn agent_in(&self, role: Role) -> Result<Agent, String> {
+        match self.agents.get(&role) {
+            Some(own) => agent_called(
+                &own.agent,
+                &own.command,
+                &own.key_variable,
+                // Two commands can need two keys.
+                format!("{OWN_COMMAND}-{}", role.word()),
+            ),
+            None => self.agent(),
         }
+    }
+
+    /// Every agent that some role runs, once each.
+    pub fn agents_used(&self) -> Result<Vec<Agent>, String> {
+        let mut used = Vec::new();
+        for role in Role::ALL {
+            let agent = self.agent_in(role)?;
+            if !used.contains(&agent) {
+                used.push(agent);
+            }
+        }
+        Ok(used)
     }
 
     /// The saved settings, or `None` when Rally isn't set up yet.
@@ -172,18 +240,48 @@ impl Settings {
         if !(1..=MAX_TEAMS).contains(&self.teams) {
             return Err(format!("the number of teams must be 1 to {MAX_TEAMS}"));
         }
-        let command = self.agent_command.first();
-        if self.agent == AgentChoice::Other && command.is_none_or(|program| program.is_empty()) {
-            return Err("they don't say which command starts the agent".to_owned());
+        let choices = self.agents.values().map(|own| (&own.agent, &own.command));
+        for (agent, command) in choices.chain([(&self.agent, &self.agent_command)]) {
+            let none = || command.first().is_none_or(|program| program.is_empty());
+            if agent == OWN_COMMAND && none() {
+                return Err("they don't say which command starts the agent".to_owned());
+            }
+            if ![OWN_COMMAND, NOT_YET].contains(&agent.as_str()) && Agent::known(agent).is_none() {
+                return Err(format!("there's no agent called {agent:?}"));
+            }
         }
         Ok(())
+    }
+}
+
+/// The agent that settings call `name`.
+fn agent_called(
+    name: &str,
+    command: &[String],
+    key_variable: &Option<String>,
+    key_name: String,
+) -> Result<Agent, String> {
+    match name {
+        OWN_COMMAND => Ok(Agent::Own(Own {
+            command: command.to_owned(),
+            key_variable: key_variable.clone(),
+            key_name,
+        })),
+        NOT_YET => Err(
+            "Rally doesn't work with Codex yet. Type `rally setup` to choose another agent."
+                .to_owned(),
+        ),
+        id => Agent::known(id).ok_or_else(|| format!("there's no agent called {id:?}")),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent::claude_rules as allowed_rules;
+
+    fn allowed_rules(who: &str) -> Vec<String> {
+        Agent::default().allowed_rules(who)
+    }
 
     #[test]
     fn settings_come_back_as_saved_with_a_newer_rally_s_fields_kept() {
@@ -204,12 +302,49 @@ mod tests {
     #[test]
     fn the_agent_is_claude_code_unless_the_person_chose_another() {
         let agent = |text: &str| serde_json::from_str::<Settings>(text).unwrap().agent();
-        assert_eq!(agent("{}"), Ok(Agent::Claude));
+        assert_eq!(agent("{}"), Ok(Agent::default()));
         assert_eq!(
             agent(r#"{"agent": "other", "agent_command": ["my-agent", "{start}"]}"#),
-            Ok(Agent::Other(vec!["my-agent".into(), "{start}".into()]))
+            Ok(Agent::Own(Own {
+                command: vec!["my-agent".into(), "{start}".into()],
+                key_variable: None,
+                key_name: "other".into(),
+            }))
         );
         assert!(agent(r#"{"agent": "codex"}"#).is_err());
+        let unknown: Settings = serde_json::from_str(r#"{"agent": "nobody-s"}"#).unwrap();
+        assert!(unknown.check().unwrap_err().contains("nobody-s"));
+    }
+
+    #[test]
+    fn each_role_can_have_an_agent_of_its_own() {
+        let one: Settings = serde_json::from_str(r#"{"agent": "claude"}"#).unwrap();
+        for who in ["watchman", "lamplighter", "team-1"] {
+            assert_eq!(one.agent_of(who), one.agent());
+        }
+        assert_eq!(one.agents_used().unwrap(), [Agent::default()]);
+        assert!(!serde_json::to_string(&one).unwrap().contains("agents"));
+
+        let text = r#"{"agents": {"watchman": {"agent": "other", "command": ["w"], "key_variable": "W_KEY"},
+                       "teams": {"agent": "other", "command": ["t"]}}}"#;
+        let each: Settings = serde_json::from_str(text).unwrap();
+        each.check().unwrap();
+        let of = |who: &str| each.agent_of(who).unwrap();
+        assert_eq!(
+            ["watchman", "lamplighter", "team-1", "team-2"].map(|who| of(who).program().to_owned()),
+            ["w", "claude", "t", "t"]
+        );
+        // Neither is given the other's key.
+        assert_ne!(of("watchman").key_name(), of("team-1").key_name());
+        assert_eq!(each.agents_used().unwrap().len(), 3);
+        let again = serde_json::from_str::<Settings>(&serde_json::to_string(&each).unwrap());
+        assert_eq!(again.unwrap(), each);
+
+        for bad in [r#"{"agent": "other"}"#, r#"{"agent": "nobody-s"}"#, "{}"] {
+            let text = format!(r#"{{"agents": {{"teams": {bad}}}}}"#);
+            let bad: Settings = serde_json::from_str(&text).unwrap();
+            assert!(bad.check().is_err(), "{text}");
+        }
     }
 
     #[test]

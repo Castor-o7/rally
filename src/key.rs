@@ -9,9 +9,9 @@ use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::PathBuf;
 
-use crate::home::{HOME_ENV, Home};
+use crate::home::Home;
 
-/// The hidden command that prints the key, for Claude Code's `apiKeyHelper`.
+/// The hidden command that prints the key, for an agent whose settings can name one that does.
 pub const READ_COMMAND: &str = "read-key";
 
 /// The longest key taken. The ones we know of are under 200 characters.
@@ -43,7 +43,7 @@ impl Key {
     }
 }
 
-fn folder(home: &Home) -> PathBuf {
+pub(crate) fn folder(home: &Home) -> PathBuf {
     home.root().join("keys")
 }
 
@@ -149,24 +149,6 @@ pub fn become_with_key(
     format!("couldn't start {}: {why}", program.display())
 }
 
-/// The command line an agent's own settings name, which prints the key kept for `agent`. It holds
-/// where the key is, never the key.
-pub fn helper(home: &Home, rally: &std::path::Path, agent: &str) -> String {
-    let quoted = |text: String| format!("'{}'", text.replace('\'', r"'\''"));
-    format!(
-        "{HOME_ENV}={} {} {READ_COMMAND} {agent}",
-        quoted(home.root().display().to_string()),
-        quoted(rally.display().to_string()),
-    )
-}
-
-/// Claude Code's rules against an agent printing the key by the way.
-pub fn denied_rules(home: &Home) -> Vec<String> {
-    // Two slashes make a path from the root of the disk.
-    let files = format!("Read(/{}/**)", folder(home).display());
-    vec![format!("Bash(*rally* {READ_COMMAND}*)"), files]
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -238,16 +220,5 @@ mod tests {
             let why = read(&home, name).err().unwrap();
             assert!(name.is_empty() || !why.contains(name), "{why}");
         }
-    }
-
-    #[test]
-    fn the_helper_line_survives_the_shell_and_holds_no_key() {
-        let home = Home::at("/tmp/it's a home");
-        let line = helper(&home, std::path::Path::new("/bin/echo"), "claude");
-        let out = std::process::Command::new("sh")
-            .args(["-c", &line])
-            .output()
-            .unwrap();
-        assert_eq!(String::from_utf8_lossy(&out.stdout), "read-key claude\n");
     }
 }

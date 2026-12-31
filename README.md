@@ -262,6 +262,11 @@ Watchman runs `rally begin`.
 | `rally` commands without a prompt | Set at setup | Up to that agent's own settings |
 | API key | Through `apiKeyHelper`, not in the environment | In the variable named at setup, so its child processes inherit it |
 
+What Rally knows about Claude Code is in one data file, [`agents/claude.toml`](agents/claude.toml), in the format of
+[docs/agent-files.md](docs/agent-files.md). Each role can run a different agent, set as `agents` in
+[`settings.json`](#configuration). A role whose agent is changed starts a new conversation: nothing is handed over yet but its role and what
+the ledger holds. `rally key` is for the agent in `agent` only.
+
 The first time in a folder, Claude Code asks whether to trust it. A No closes the Watchman's session, and `rally` starts it
 again.
 
@@ -303,9 +308,10 @@ answers when they start, so `rally stop` and then `rally` puts either change in 
 
 | `settings.json` | Values | Default |
 |---|---|---|
-| `agent` | `claude`, `other` | `claude` |
+| `agent` | `claude`, `other`: the agent of every role that isn't in `agents` | `claude` |
 | `agent_command` | For `other`: the command, as an array of words | – |
 | `agent_key_variable` | For `other`: the variable it reads its API key from | – |
+| `agents` | Another agent for a role: `watchman`, `lamplighter` or `teams`, each with its own `agent`, `command` and `key_variable`. Setup doesn't ask for it yet | – |
 | `lamplighter` | `window`, `background` | `window` |
 | `teams` | 1 to 12 | 4 |
 | `teams_in` | `window`, `background` | `window` when absent. Setup offers `background` |

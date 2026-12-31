@@ -846,6 +846,41 @@ fn a_team_that_never_begins_says_so() {
     assert!(!status.contains("team-1 hasn't begun"), "{status}");
 }
 
+/// RAL-346: each role runs the agent chosen for it, and is told only what's true of that one.
+#[test]
+fn each_role_runs_its_own_agent() {
+    let trial = Trial::new();
+    std::fs::copy(trial.path("bin/claude"), trial.path("bin/my-agent")).unwrap();
+    std::fs::write(
+        trial.path("h/settings.json"),
+        r#"{"teams": 1, "terminal": "none", "agents":
+            {"lamplighter": {"agent": "other", "command": ["my-agent", "--say", "{start}"]}}}"#,
+    )
+    .unwrap();
+    trial.type_rally("one", "app");
+    trial.wait_for(&["lamplighter 0", "watchman 1"]);
+    let begun = trial.rally(&["begin", "--teams-only"]);
+    assert!(begun.status.success(), "{}", said(&begun));
+    trial.wait_for(&["lamplighter 0", "team-1 0", "watchman 1"]);
+    for start in trial.starts(3) {
+        let own = start[0] == "lamplighter";
+        assert_eq!(start[2].starts_with("--say Read "), own, "{start:?}");
+        assert_eq!(start[2].contains("--session-id"), !own, "{start:?}");
+    }
+    let status = said(&trial.rally(&["status", "--json"]));
+    let status: serde_json::Value = serde_json::from_str(&status).unwrap();
+    for agent in status["agents"].as_array().unwrap() {
+        let own = agent["name"] == "lamplighter";
+        assert_eq!(agent["address"].is_null(), own, "{agent}");
+    }
+    let parts = status["parts"].as_array().unwrap();
+    let digest = parts.iter().find(|part| part["name"] == "digest").unwrap();
+    assert!(
+        digest["unsent"].is_null(),
+        "the Watchman is sent it: {digest}"
+    );
+}
+
 /// An agent Rally knows nothing about, started by the person's own command.
 #[test]
 fn another_agent_runs_every_role_from_its_own_command() {

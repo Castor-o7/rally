@@ -1,8 +1,8 @@
 //! An agent stopped at a prompt only the person can answer (RAL-330), such as Claude Code's question before it runs
 //! a command. Its session may be hidden, so Rally says it on the dashboard, in `rally status` and to the Watchman.
 //!
-//! Claude Code's `Notification` hook tells of the prompt, about six seconds after the last key, and can't answer it.
-//! It leaves a mark. The end of a turn, a new message, and a session's start and end take it away; a tool that
+//! A hook of the agent's tells of the prompt, and can't answer it. Its data file has the hooks (RAL-346). It leaves a
+//! mark. The end of a turn, a new message, and a session's start and end take it away; a tool that
 //! finishes doesn't, since another may still be asking. After a Yes nothing says so until then, so a mark counts only
 //! while the agent's screen is still: one at work redraws it every second. Looking at a session redraws it too, and
 //! the mark counts again once that's over.
@@ -14,17 +14,10 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::home::Home;
 
-/// The notifications that a person has to act on, as Claude Code names them.
-pub const KINDS: [&str; 4] = [
-    "permission_prompt",
-    "elicitation_dialog",
-    "elicitation_url_dialog",
-    "agent_needs_input",
-];
 /// Rally's own kind: started, and its session hasn't begun.
 pub const NOT_BEGUN: &str = "not_begun";
 /// How long a session may take to begin before that counts.
@@ -59,34 +52,9 @@ fn file(home: &Home, who: &str) -> PathBuf {
     file_in(&home.root().join("parts/agents"), who)
 }
 
-fn file_in(dir: &Path, who: &str) -> PathBuf {
+/// The file whose being there says that `who` is stopped, which the agent's own hooks make and remove.
+pub(crate) fn file_in(dir: &Path, who: &str) -> PathBuf {
     dir.join(format!("{who}.waiting.json"))
-}
-
-/// The hooks that keep `who`'s mark in `dir`. Each says nothing, never fails and is never waited for, so that nothing
-/// wrong here can disturb the agent.
-pub fn hooks(rally: &Path, dir: &Path, who: &str) -> Vec<(&'static str, Value)> {
-    let quiet = |command: String| {
-        json!({"type": "command", "async": true, "timeout": 10,
-               "command": format!("{command} >/dev/null 2>&1 || true")})
-    };
-    let quoted = |path: &Path| crate::agent::quoted(&path.display().to_string());
-    let saw = quiet(format!("{} saw-prompt", quoted(rally)));
-    let over = || json!({"hooks": [quiet(format!("rm -f {}", quoted(&file_in(dir, who))))]});
-    let mut hooks = vec![(
-        "Notification",
-        json!({"matcher": KINDS.join("|"), "hooks": [saw]}),
-    )];
-    for event in [
-        "SessionStart",
-        "UserPromptSubmit",
-        "Stop",
-        "StopFailure",
-        "SessionEnd",
-    ] {
-        hooks.push((event, over()));
-    }
-    hooks
 }
 
 /// `rally saw-prompt`, which that hook runs: leaves a mark for the agent it runs in.
@@ -96,15 +64,12 @@ pub fn saw(home: &Home, who: &str, told: impl Read, now_ms: i64) -> Result<(), S
         .read_to_string(&mut text)
         .map_err(|why| why.to_string())?;
     let told: Value = serde_json::from_str(&text).map_err(|why| why.to_string())?;
-    // Only a word this file knows is kept.
-    let Some(kind) = KINDS
-        .iter()
-        .find(|kind| told["notification_type"] == **kind)
-    else {
+    // Only a word an agent's data file has is kept.
+    let Some(kind) = crate::agent::waiting_kind(&told) else {
         return Ok(());
     };
     let mark = Mark {
-        kind: (*kind).to_owned(),
+        kind: kind.to_owned(),
         at_ms: now_ms,
     };
     crate::parts::write_whole(&file(home, who), &mark)

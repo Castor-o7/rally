@@ -324,7 +324,7 @@ pub fn keep_backups(home: &Home) -> Result<(), String> {
 pub fn wiring(home: &Home, who: &str) -> Result<Wiring, String> {
     let settings = Settings::load(home)?.unwrap_or_default();
     Set::new(home, &Programs::find()?).wiring(
-        &settings.agent()?,
+        &settings.agent_of(who)?,
         who,
         settings.allow_rally_commands,
     )
