@@ -44,13 +44,13 @@ pub fn allowed_commands(who: &str) -> Vec<&'static str> {
     EVERY_AGENT.iter().chain(own).copied().collect()
 }
 
-/// Where the Lamplighter's session is.
+/// Where an agent's session is.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-pub enum Lamplighter {
+pub enum Place {
     #[default]
     Window,
-    /// Running, with no window opened. `rally attach lamplighter` shows it.
+    /// Running, with no window opened. `rally attach` shows it.
     Background,
 }
 
@@ -78,8 +78,11 @@ pub struct Settings {
     /// For [`AgentChoice::Other`]: the variable it reads its API key from. Never the key itself.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agent_key_variable: Option<String>,
-    pub lamplighter: Lamplighter,
+    pub lamplighter: Place,
     pub teams: u8,
+    /// `None`: never asked, as with 0.1.0, which opened a window for each (RAL-330).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub teams_in: Option<Place>,
     /// `auto`, `none`, or a terminal app's name: see `terminal.rs`.
     pub terminal: String,
     /// The person's own yes to agents running the commands in [`allowed_commands`] without asking.
@@ -96,11 +99,30 @@ impl Default for Settings {
             agent: AgentChoice::default(),
             agent_command: Vec::new(),
             agent_key_variable: None,
-            lamplighter: Lamplighter::default(),
+            lamplighter: Place::default(),
             teams: 4,
+            teams_in: None,
             terminal: "auto".to_owned(),
             allow_rally_commands: false,
             other: serde_json::Map::new(),
+        }
+    }
+}
+
+/// The word setup shows and takes for each.
+impl Place {
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Window => "window",
+            Self::Background => "background",
+        }
+    }
+
+    pub fn typed(word: &str) -> Option<Self> {
+        match word {
+            "window" | "windows" | "w" => Some(Self::Window),
+            "background" | "b" => Some(Self::Background),
+            _ => None,
         }
     }
 }

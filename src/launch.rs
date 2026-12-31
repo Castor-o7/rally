@@ -17,7 +17,7 @@ use sha2::{Digest as _, Sha256};
 use crate::agent::{self, Agent, Start};
 use crate::digest_loop::now_ms;
 use crate::home::{HOME_ENV, Home};
-use crate::settings::{Lamplighter, MAX_TEAMS, Settings};
+use crate::settings::{MAX_TEAMS, Place, Settings};
 use crate::terminal::{self, Desktop};
 use crate::{parts, setup, view};
 
@@ -159,7 +159,7 @@ pub fn start(home: &Home) -> Result<(), String> {
     if !(new && app.is_some() && open_dashboard(home)) {
         println!("`rally view` opens the dashboard.");
     }
-    if settings.lamplighter == Lamplighter::Background || app.is_none() {
+    if settings.lamplighter == Place::Background || app.is_none() {
         println!("The Lamplighter runs out of sight: `rally attach lamplighter` shows it.");
     }
     let first = !light(home, &settings, &project)?;
@@ -255,7 +255,7 @@ fn light(home: &Home, settings: &Settings, project: &Path) -> Result<bool, Strin
         return Ok(true); // Stopped meanwhile.
     }
     ensure(home, &tmux, project, LAMPLIGHTER)?;
-    if settings.lamplighter == Lamplighter::Window {
+    if settings.lamplighter == Place::Window {
         show(home, &tmux, settings, &[LAMPLIGHTER.to_owned()])?;
     }
     Ok(true)
@@ -386,7 +386,10 @@ pub fn begin(
             started.push(name.clone());
         }
     }
-    let windows = show(home, &tmux, &settings, &names)?;
+    let windows = match settings.teams_in {
+        Some(Place::Background) => Vec::new(),
+        Some(Place::Window) | None => show(home, &tmux, &settings, &names)?,
+    };
     Ok(json!({
         "rally": opened,
         "teams": names
@@ -395,7 +398,7 @@ pub fn begin(
             .collect::<Vec<_>>(),
         "started": started,
         "windows_opened": windows,
-        "to_see_one": "the person types `rally attach <team>` in a terminal",
+        "to_see_one": "the person types `rally attach <team>` in a terminal. Tell them so for those with no window",
     }))
 }
 
