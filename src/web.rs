@@ -1137,7 +1137,7 @@ pub type PastReader = Box<dyn Fn(u64) -> Result<Value, String> + Send>;
 struct Snapshot {
     /// Each project's latest roadmap reading, kept after a failed read so that its age shows.
     roadmaps: Vec<Value>,
-    /// The watchman's day writeup for the whole swarm/flock/fleet etc of agents, from Rally's own repository (RAL-43).
+    /// The watchman's day writeup for all the agents, from Rally's own repository (RAL-43).
     muster_summary: Option<Value>,
     ledger: Option<Value>,
     roster: Option<Value>,
@@ -2196,7 +2196,7 @@ pub struct LocalReads {
 pub struct LocalSummaries {
     /// A team's summaries, by its project's prefix.
     pub by_prefix: std::collections::BTreeMap<String, std::path::PathBuf>,
-    /// The watchman's writeups for the whole swarm/flock/fleet etc of agents.
+    /// The watchman's writeups for all the agents.
     pub watchman: Option<std::path::PathBuf>,
 }
 

@@ -1,8 +1,7 @@
 /target
 .claude/
 
-# The day summaries of a swarm/flock/fleet etc of agents, and the watchman's writeups, are the team's own notes, kept locally,
-# never committed.
+# The agents' day summaries and the watchman's writeups are the team's own notes, kept locally, never committed.
 docs/muster/
 
 # Python bytecode (scripts/ci-local)

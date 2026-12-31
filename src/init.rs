@@ -112,7 +112,7 @@ Where you use Rally:
   `rally view --window [--at inbox/<record>|team/<name>|story/<ID>]` opens it in a window of its own instead.
 - **Open and close a rally**: `rally open-rally --name \"...\" --project <PREFIX>... --team <team>...` starts a
   clean board for the viewer, and `rally close-rally --note \"...\"` keeps it as a past rally. `rally rallies` lists them.
-- **Record a major event** of the open rally, such as an incident that cost the swarm/flock/fleet etc of agents time:
+- **Record a major event** of the open rally, such as an incident that cost the agents time:
   `rally event --headline \"...\" --severity notice|incident [--backing <record, PR, commit or file>]...`.
   The viewer's report box lists them, newest first.
   Only the operator or the watchman opens or closes a rally; the service enforces it with `--rally-openers`,

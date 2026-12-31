@@ -1355,8 +1355,7 @@ function ledgerFigure(part) {
     stateBar(part, part.tracked), null, stateLegend(part));
 }
 
-// The end of the overview: totals across projects, then the watchman's writeup of the whole
-// swarm/flock/fleet etc of agents.
+// The end of the overview: totals across projects, then the watchman's writeup of all the agents.
 function renderMuster(status, now) {
   const root = drawing("muster");
   const current = status.projects.filter((p) => p.in_rally !== false);
