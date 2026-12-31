@@ -2494,8 +2494,15 @@ fn a_repository_not_on_github_submits_and_verifies_its_own_commits() {
     };
     let (done, _, error) = submit(&format!("local:my-app@{missing}"));
     assert!(!done && error.contains("has no commit"), "{error}");
-    let (done, _, error) = submit(&head);
+    let (done, text, error) = submit(&head);
     assert!(done, "{error}");
+    // An empty commit has no work in it (RAL-365). This service keeps no diff, so the Watchman won't see.
+    let said: Value = serde_json::from_str(&text).unwrap();
+    let warning = said["diff"]["warning"].as_str().unwrap_or_default();
+    assert!(
+        warning.contains("no file against main. It's recorded. If your"),
+        "{said}"
+    );
 
     // Rally's own check says what it couldn't check.
     let mut outcome = Value::Null;
@@ -2544,6 +2551,232 @@ fn a_repository_not_on_github_submits_and_verifies_its_own_commits() {
     );
     let shown: Value = serde_json::from_str(&ok("me", &["show", "APP-1"])).unwrap();
     assert_eq!(shown["detail"]["state"], "verified");
+}
+
+/// RAL-365: what Codex did on 2026-12-31. Its commit failed, so it submitted the commit its worktree
+/// started from, with `--untested none`, and said it was done. That's recorded, and said to the agent
+/// and wherever the Watchman looks; an amendment with the work in it clears it.
+#[test]
+fn a_submission_with_no_work_in_it_is_recorded_and_flagged() {
+    let mut limits = GENEROUS.to_vec();
+    limits.push("--submit-diffs");
+    let service = start_with(&limits);
+    let pairing = service.add("a1", false);
+    let config = service.dir.path().join("client/config.json");
+    assert!(pair(&config, &pairing.code()).status.success());
+    let home = service.dir.path().join("home");
+    let project = service.dir.path().join("app");
+    let team = home.join("worktrees/app/team-1");
+    std::fs::create_dir_all(&project).unwrap();
+    let git = |dir: &Path, args: &[&str]| -> (bool, String) {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        (out.status.success(), text)
+    };
+    let done = |dir: &Path, args: &[&str]| {
+        let (ok, text) = git(dir, args);
+        assert!(ok, "git {args:?}");
+        text
+    };
+    let tried = |dir: &Path, name: &str, args: &[&str]| {
+        rally()
+            .current_dir(dir)
+            .env("RALLY_HOME", &home)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            // Nothing is ever sent from a test.
+            .env("RALLY_ROSTER_FROM", "no-such-shim-for-tests")
+            .arg("--config")
+            .arg(&config)
+            .args(["--as", name])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let run = |dir: &Path, name: &str, args: &[&str]| {
+        let out = tried(dir, name, args);
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+    let read = |dir: &Path, name: &str, args: &[&str]| -> Value {
+        serde_json::from_str(&run(dir, name, args)).unwrap()
+    };
+
+    // One commit, and the team's worktree as `rally begin` makes it.
+    done(&project, &["init", "-q", "-b", "main"]);
+    std::fs::write(project.join("README"), "app\n").unwrap();
+    done(&project, &["add", "."]);
+    done(&project, &["commit", "-q", "-m", "one"]);
+    let start = done(&project, &["rev-parse", "HEAD"]);
+    std::fs::create_dir_all(team.parent().unwrap()).unwrap();
+    let at = team.to_str().unwrap();
+    done(
+        &project,
+        &["worktree", "add", "-q", "--force", "--detach", at, "HEAD"],
+    );
+
+    let title = "Add hello.txt. Done when: it is committed";
+    run(
+        &project,
+        "watchman",
+        &["new-story", "ABC", "--title", title],
+    );
+    run(&team, "team-1", &["claim", "ABC-1", "--team", "team-1"]);
+    done(&team, &["switch", "-q", "-c", "team-1/ABC-1"]);
+    std::fs::write(team.join("hello.txt"), "hello from team-1\n").unwrap();
+    // Its sandbox kept Git from making this file; here it's there already, and the commit fails too.
+    let lock = project.join(".git/worktrees/team-1/index.lock");
+    std::fs::write(&lock, "").unwrap();
+    assert!(!git(&team, &["add", "hello.txt"]).0);
+    assert!(!git(&team, &["commit", "-q", "-m", "ABC-1: hello"]).0);
+
+    let head = run(&team, "team-1", &["head", "--local"]);
+    assert_eq!(head, format!("local:app@{start}"));
+    let submit = |change: &str, evidence: &str| {
+        let args = [
+            change,
+            "ABC-1",
+            "--team",
+            "team-1",
+            "--evidence",
+            evidence,
+            "--untested",
+            "none",
+        ];
+        read(&team, "team-1", &args)
+    };
+    let said = submit("submit", &head);
+    assert_eq!(said["diff_recorded"], true, "{said}");
+    assert_eq!(
+        said["diff"]["warning"],
+        "this commit has no work in it: it changes no file against its worktree's start. \
+         It's recorded, and the Watchman will see this. If your commit failed, commit your work and run `rally amend`. \
+         1 file in this folder isn't committed."
+    );
+
+    let flag = "this commit changes no file against its worktree's start";
+    let waiting = read(&project, "watchman", &["waiting"]);
+    assert_eq!(waiting["waiting"][0]["no_work"], flag, "{waiting}");
+    let shown = read(&project, "watchman", &["show", "ABC-1"]);
+    assert_eq!(shown["detail"]["state"], "in_review");
+    assert_eq!(shown["detail"]["no_work"], flag, "{shown}");
+    let list = read(&project, "watchman", &["show"]);
+    assert_eq!(
+        list["stories"]["ABC-1"]["evidence"]["no_work"], flag,
+        "{list}"
+    );
+    // A pass that has had something to tell since long ago.
+    let state = service.dir.path().join("digest.json");
+    let kept =
+        json!({"watchman": {"head": 0, "seen_to": 0, "first_seen_ms": 1, "last_change_ms": 1}});
+    std::fs::write(&state, kept.to_string()).unwrap();
+    let digest = |name: &str| {
+        let state = state.to_str().unwrap();
+        let args = [
+            "digest",
+            "--quiet",
+            "1s",
+            "--max",
+            "1s",
+            "--watchman",
+            name,
+            "--state-file",
+            state,
+            "--report-only",
+        ];
+        run(&project, name, &args)
+    };
+    let sent = digest("watchman");
+    assert!(sent.contains(&format!("NO WORK? {flag}")), "{sent}");
+
+    // The work is committed at last, and the amendment has nothing said of it.
+    std::fs::remove_file(&lock).unwrap();
+    done(&team, &["add", "hello.txt"]);
+    done(&team, &["commit", "-q", "-m", "ABC-1: hello"]);
+    let head = run(&team, "team-1", &["head", "--local"]);
+    let said = submit("amend", &head);
+    assert_eq!(said["diff"]["files"], 1, "{said}");
+    assert!(said["diff"].get("warning").is_none(), "{said}");
+    let waiting = read(&project, "watchman", &["waiting"]);
+    assert!(waiting["waiting"][0].get("no_work").is_none(), "{waiting}");
+    let shown = read(&project, "watchman", &["show", "ABC-1"]);
+    assert!(shown["detail"].get("no_work").is_none(), "{shown}");
+    assert!(!digest("watchman").contains("NO WORK?"));
+
+    // Work that's merged before it's submitted isn't called no work.
+    std::fs::write(team.join("more.txt"), "more\n").unwrap();
+    done(&team, &["add", "more.txt"]);
+    done(&team, &["commit", "-q", "-m", "ABC-1: more"]);
+    let head = run(&team, "team-1", &["head", "--local"]);
+    done(&project, &["merge", "-q", "--ff-only", "team-1/ABC-1"]);
+    let said = submit("amend", &head);
+    let already = "this commit is already on main: it adds nothing to it";
+    let warning = said["diff"]["warning"].as_str().unwrap_or_default();
+    assert!(
+        warning.starts_with(&format!("{already}. It's recorded")),
+        "{said}"
+    );
+    let waiting = read(&project, "watchman", &["waiting"]);
+    assert_eq!(waiting["waiting"][0]["already_on"], already, "{waiting}");
+    let shown = read(&project, "watchman", &["show", "ABC-1"]);
+    assert_eq!(shown["detail"]["already_on"], already, "{shown}");
+    assert!(shown["detail"].get("no_work").is_none(), "{shown}");
+    let sent = digest("watchman");
+    assert!(sent.contains(&format!("NOTHING NEW? {already}")), "{sent}");
+
+    // The example a refusal gives is this project's own.
+    let args = ["amend", "ABC-1", "--team", "team-1", "--evidence", "done"];
+    let out = tried(&team, "team-1", &args);
+    assert!(!out.status.success());
+    let refusal = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        refusal
+            .trim()
+            .ends_with("give what `rally head` prints, which is local:app@<full commit> here"),
+        "{refusal}"
+    );
+
+    // Another team's way to it: it commits in a worktree of its own making, then submits the head of
+    // its first one, where nothing is left uncommitted.
+    let (first, second) = (
+        home.join("worktrees/app/team-2"),
+        project.with_file_name("second"),
+    );
+    for dir in [&first, &second] {
+        let at = dir.to_str().unwrap();
+        done(&project, &["worktree", "add", "-q", "--detach", at, "main"]);
+    }
+    let start = done(&project, &["rev-parse", "main"]);
+    run(
+        &project,
+        "watchman",
+        &["new-story", "ABC", "--title", title],
+    );
+    run(&first, "team-2", &["claim", "ABC-2", "--team", "team-2"]);
+    std::fs::write(second.join("hello.txt"), "hello from team-2\n").unwrap();
+    done(&second, &["add", "hello.txt"]);
+    done(&second, &["commit", "-q", "-m", "ABC-2: hello"]);
+    let head = run(&first, "team-2", &["head", "--local"]);
+    assert_eq!(head, format!("local:app@{start}"));
+    let args = ["submit", "ABC-2", "--team", "team-2", "--evidence", &head];
+    let said = read(&first, "team-2", &args);
+    let warning = said["diff"]["warning"].as_str().unwrap_or_default();
+    assert!(warning.contains(&flag["this commit ".len()..]), "{said}");
+    assert!(!warning.contains("in this folder"), "{said}");
+    let shown = read(&project, "watchman", &["show", "ABC-2"]);
+    assert_eq!(shown["detail"]["no_work"], flag, "{shown}");
 }
 
 /// RAL-277: in a project with no roadmap file, `rally next` picks from the ledger's own stories,

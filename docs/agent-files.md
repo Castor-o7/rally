@@ -24,7 +24,7 @@ is refused.
 
 - **In `arguments`:** `{who}`, `{role}` (the role file), `{read_role}` (a line that says to read it, at a fresh start), `{line}` (what the
   agent is told first), `{file:<slot>}` (a file written for the session), `{setting:<slot>}`, and some that are there only at
-  times: `{other_folder}`, `{network}` (`true`) and `{git_folder}` (its group once for each of git's folders it may write to) with the person's yes, `{new_id}` at a fresh start, and `{resumed_id}` and `{resumed_line}` (`{line}`, then) when a
+  times: `{other_folder}`, `{network}` (`true`) with the person's yes, `{new_other_folder}`, `{new_id}` and, with that yes, `{new_git_folder}` (its group once for each of git's folders it may write to) at a fresh start, and `{resumed_id}` and `{resumed_line}` (`{line}`, then) when a
   conversation goes on.
 - **In files:** `{who}`, `{home}`, `{keys}` (the folder of API keys), `{rally}`, `{shim}` and `{hooks}` (Marshal's program
   and address), `{mark}` (the file that says the agent is waiting for the person), `{waiting_kinds}`, and the file's own
@@ -40,7 +40,7 @@ is refused.
 | `[sign_in]` | `check`: its arguments. `field`: the one that's `true` in the JSON it prints when signed in. Without `field`, it exits with 0 then |
 | `[sign_in.not_needed]` | Asked only when `[sign_in]` says it's signed out: whether what it's set up to use, such as a model on this computer, needs a sign-in. `check`: its arguments, which print JSON. In that, as [JSON pointers](https://www.rfc-editor.org/rfc/rfc6901): `field` is `false` when no sign-in is needed, `status` is `ok` when nothing else is missing, and `missing` is what to do otherwise, which Rally passes on. If there's no `status`, Rally can't tell and starts |
 | `[other_folder]` | For an agent that closes when it can't have `{other_folder}`. `check`: arguments that make it say, in the project's folder, whether it would. It would if what it prints has one of `taken` in it. Otherwise, or if it can't say, the group with `{other_folder}` is left out of that start |
-| `[limits]` | For an agent that keeps its sessions off the network and out of git's folders. Setup then asks whether Rally may give both, by `{network}` and `{git_folder}` in `arguments`. `file` and `lines`: how the person allows them by hand, shown after a no, with `{folders}` for the folders. A read-only `[other_folder]` answer leaves the folders out |
+| `[limits]` | For an agent that keeps its sessions off the network and out of git's folders. Setup then asks whether Rally may give both, by `{network}` and `{new_git_folder}` in `arguments`. A conversation goes on only while its git folders would be the same, since it keeps those it began with. `file` and `lines`: how the person allows them by hand, shown after a no, with `{folders}` for the folders. A read-only `[other_folder]` answer leaves the folders out |
 | `[key]` | `variable`: the one whose key it uses before any other |
 | `[conversations]` | `folder`, `folder_variable`, and `saved`, the file of the conversation `{id}`. A `*` is any part of one name. `names_its_own`: it chooses the id, and its hook gives `rally saw-session` a `session_id` |
 | `[waiting]` | What its hook gives `rally saw-prompt`: `kinds` are the values of `field` that wait for the person |

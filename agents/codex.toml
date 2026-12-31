@@ -23,10 +23,11 @@ arguments = [
   ["--no-daemon"], # A server shared with the person's own sessions wouldn't have this one's variables.
   ["-c", "{setting:marshal}"],
   ["-c", "{setting:hooks}"],
-  ["--add-dir", "{other_folder}"],
+  # `resume` refuses it, whatever else is given, and goes on with the folders the conversation began with (0.180.0).
+  ["--add-dir", "{new_other_folder}"],
   # Only with the person's yes. `writable_roots` by `-c` would take the place of their own, and this adds to them.
   ["-c", "sandbox_workspace_write.network_access={network}"],
-  ["--add-dir", "{git_folder}"],
+  ["--add-dir", "{new_git_folder}"],
   ["{read_role}"],
   ["{resumed_line}"],
 ]

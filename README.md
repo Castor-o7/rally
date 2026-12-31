@@ -35,7 +35,8 @@ With Rally, agents have a method of reporting their current working state, and w
 
 This describes `main`. The release that the install line gives, 0.1.1, lacks the dashboard's present look, its Ring |
 Table switch and its keeping of choices after a restart, agent files, an agent for each role, Codex (setup lists it, and
-refuses it), the `NOT SENT` mark, and `rally wait-green` waiting for `local/*` checks.
+refuses it), the `NOT SENT` mark, `rally wait-green` waiting for `local/*` checks,
+and the mark on a submission that changes no file.
 
 | | |
 |---|---|
@@ -229,6 +230,10 @@ Some CLI commands read GitHub themselves, through the user's own `gh`: `rally me
 commit.
 
 For a `local:` commit, the CLI checks that it exists in the repository the command runs in. The service doesn't repeat that.
+
+`rally submit` also reads the commit's diff against the default branch. One that changes no file is recorded, with a warning
+to the agent, and marked for the Watchman (`no_work`, or `NO WORK?` in the digest; `already_on` and `NOTHING NEW?` when the commit is on that branch already) and on the dashboard. Rally can't tell
+whether a commit that does change files does what the story asks.
 
 ## Identity and authority
 

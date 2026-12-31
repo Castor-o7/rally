@@ -817,7 +817,9 @@ fn ensure(home: &Home, tmux: &Tmux, project: &Path, who: &str) -> Result<bool, S
     let earlier = std::fs::read_to_string(&id_file)
         .ok()
         .map(|id| id.trim().to_owned())
-        .filter(|id| agent.has_conversation(id));
+        .filter(|id| agent.has_conversation(id))
+        // It keeps the folders it began with, so one begun by another answer isn't gone on with (RAL-368).
+        .filter(|_| started_as(home, who).git == !git_folders.is_empty());
     let resume = earlier.is_some();
     // One that names its own tells us once it has begun: see `saw_session`.
     let ours_to_choose = !agent.names_its_own();
@@ -924,6 +926,7 @@ fn ensure(home: &Home, tmux: &Tmux, project: &Path, who: &str) -> Result<bool, S
             at_ms,
             given,
             has_token: true,
+            git: !git_folders.is_empty(),
         };
         write(
             &ours.join(format!("{who}.json")),
@@ -1085,6 +1088,9 @@ struct Started {
     /// Whether it gives Marshal our token. One that 0.1.0 opened doesn't.
     #[serde(default)]
     has_token: bool,
+    /// Whether its conversation began with git's folders: see [`Agent::has_limits`].
+    #[serde(default)]
+    git: bool,
 }
 
 impl Started {
@@ -1118,6 +1124,7 @@ fn started_as(home: &Home, who: &str) -> Started {
         at_ms: 0,
         given: None,
         has_token: false,
+        git: false,
     })
 }
 

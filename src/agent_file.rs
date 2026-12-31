@@ -131,7 +131,7 @@ pub struct OtherFolder {
 }
 
 /// It keeps its sessions off the network and out of git's folders, both of which a session of Rally's needs. Setup asks
-/// whether Rally may give them, by `{network}` and `{git_folder}` in [`AgentFile::arguments`].
+/// whether Rally may give them, by `{network}` and `{new_git_folder}` in [`AgentFile::arguments`].
 #[derive(Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Limits {
@@ -253,7 +253,8 @@ const IN_ARGUMENTS: &[&str] = &[
     "line",
     "other_folder",
     "network",
-    "git_folder",
+    "new_other_folder",
+    "new_git_folder",
     "new_id",
     "resumed_id",
 ];
@@ -304,9 +305,10 @@ impl AgentFile {
             only(word, &argument)?;
         }
         let mut given = self.arguments.iter().flatten().flat_map(|word| slots(word));
-        if given.any(|name| ["network", "git_folder"].contains(&name)) != self.limits.is_some() {
+        if given.any(|name| ["network", "new_git_folder"].contains(&name)) != self.limits.is_some()
+        {
             return Err(
-                "{network} and {git_folder} go with [limits], which has the person asked"
+                "{network} and {new_git_folder} go with [limits], which has the person asked"
                     .to_owned(),
             );
         }

@@ -240,12 +240,6 @@ fn conforms(agent: &Agent) {
         std::fs::remove_file(trial.path("stand-in/signed-out")).unwrap();
     }
 
-    // RAL-364: in a folder it has yet to be told to trust, one may refuse the Watchman's other folder, and close.
-    let read_only = trial.path("stand-in/read-only");
-    let can_refuse = agent.folder_check(&read_only).is_some();
-    if can_refuse {
-        std::fs::write(&read_only, "").unwrap();
-    }
     trial.type_rally("one");
     let began = trial.event("watchman", "began", 1);
     trial.event("lamplighter", "began", 1);
@@ -365,48 +359,8 @@ fn conforms(agent: &Agent) {
     if needs_none {
         std::fs::write(trial.path("stand-in/provider"), "ollama").unwrap();
     }
-    if can_refuse {
-        std::fs::remove_file(&read_only).unwrap();
-    }
-    // RAL-368: nobody has said it may have the network and git's folders. From here on, someone has.
-    let limited = agent.has_limits();
-    if limited {
-        for began in [&began, &team] {
-            assert_eq!(began["network"], false, "{name}: {began}");
-            assert!(!began["folders"].to_string().contains(".git"), "{began}");
-        }
-        let file = trial.path("h/settings.json");
-        let settings = std::fs::read_to_string(&file).unwrap();
-        let mut settings: Value = serde_json::from_str(&settings).unwrap();
-        settings["allow_network_and_git"] = json!(true);
-        std::fs::write(&file, settings.to_string()).unwrap();
-    }
     trial.type_rally("two");
     let again = trial.event("watchman", "began", 2);
-    if can_refuse {
-        let other = |start: &Value| start["folders"].to_string().contains("/worktrees/app");
-        assert!(!other(&began) && other(&again), "{name}: once it's taken");
-    }
-    if limited {
-        trial.event("lamplighter", "began", 2);
-        let begun = trial.rally(&["begin", "--teams-only"]);
-        assert!(begun.status.success(), "{name}: {}", said(&begun));
-        for (who, own) in [("watchman", true), ("team-1", true), ("lamplighter", false)] {
-            let start = trial.event(who, "began", 2);
-            assert_eq!(start["network"], true, "{name}: {start}");
-            let git = trial.path("app/.git");
-            let folders = start["folders"].as_array().unwrap().iter();
-            let folders = folders.map(|one| PathBuf::from(one.as_str().unwrap()));
-            let folders: Vec<_> = folders.filter(|one| one.starts_with(&git)).collect();
-            let own_folder = format!("worktrees/{who}");
-            let wanted = ["objects", "refs", "logs", &own_folder].map(|one| git.join(one));
-            let wanted = if own { wanted.to_vec() } else { Vec::new() };
-            assert_eq!(
-                folders, wanted,
-                "{name}: {who}, and no settings, hooks or other copies"
-            );
-        }
-    }
     assert_eq!(again["resumed"], can.resume, "{name}");
     assert_eq!(again["id"] == began["id"], can.resume, "{name}");
     assert_eq!(
@@ -414,4 +368,96 @@ fn conforms(agent: &Agent) {
         !can.resume,
         "{name}: {again}"
     );
+}
+
+/// RAL-364 and RAL-370: one that refuses the Watchman's other folder, in a folder it has yet to be told to trust or
+/// when it goes on with a conversation, isn't given it then. One whose hooks nobody trusted never tells its
+/// conversation's id, so it starts afresh, and not with any conversation there is.
+#[test]
+fn a_session_opens_again_whatever_the_first_one_was_allowed() {
+    for agent in Agent::all().filter(Agent::names_its_own) {
+        let (trial, name) = (Trial::new(&agent), agent.name());
+        let [read_only, untrusted] =
+            ["stand-in/read-only", "stand-in/untrusted"].map(|file| trial.path(file));
+        for file in [&read_only, &untrusted] {
+            std::fs::write(file, "").unwrap();
+        }
+        let other = |start: &Value| start["folders"].to_string().contains("/worktrees/app");
+        let git = trial.path("app/.git");
+        let git_folders = |start: &Value| -> Vec<PathBuf> {
+            let folders = start["folders"].as_array().unwrap().iter();
+            let folders = folders.map(|one| PathBuf::from(one.as_str().unwrap()));
+            folders.filter(|one| one.starts_with(&git)).collect()
+        };
+        let begins = |times: usize| {
+            trial.type_rally(&format!("start-{times}"));
+            trial.event("watchman", "began", times)
+        };
+        let stop = || assert!(trial.rally(&["stop"]).status.success(), "{name}");
+        let start = |times: usize| {
+            let began = begins(times);
+            stop();
+            let limited = began["network"] == true || !git_folders(&began).is_empty();
+            assert!(!limited, "{name}: nobody said it may: {began}");
+            [began["resumed"] == true, other(&began)]
+        };
+        assert_eq!(start(1), [false, false], "{name}: nothing trusted yet");
+        for file in [&read_only, &untrusted] {
+            std::fs::remove_file(file).unwrap();
+        }
+        assert_eq!(start(2), [false, true], "{name}: it had told no id");
+        assert_eq!(start(3), [true, false], "{name}: it goes on, as it began");
+
+        // RAL-368: the person's answer on its limits. Its conversation keeps what it began with, so another answer
+        // begins another.
+        let answer = |yes: bool| {
+            let file = trial.path("h/settings.json");
+            let settings = std::fs::read_to_string(&file).unwrap();
+            let mut settings: Value = serde_json::from_str(&settings).unwrap();
+            settings["allow_network_and_git"] = json!(yes);
+            std::fs::write(&file, settings.to_string()).unwrap();
+        };
+        assert!(
+            agent.has_limits(),
+            "{name}: or the rest needs an agent that has"
+        );
+        answer(true);
+        // It starts after the Watchman has begun, and a stop may have come first above.
+        let log = std::fs::read_to_string(trial.path("stand-in/log")).unwrap();
+        let before = log
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|one| one["who"] == "lamplighter" && one["event"] == "began")
+            .count();
+        let watchman = begins(4);
+        let lamplighter = trial.event("lamplighter", "began", before + 1);
+        let begun = trial.rally(&["begin", "--teams-only"]);
+        assert!(begun.status.success(), "{name}: {}", said(&begun));
+        let team = trial.event("team-1", "began", 1);
+        for (start, own) in [
+            (&watchman, Some("worktrees/watchman")),
+            (&team, Some("worktrees/team-1")),
+            (&lamplighter, None),
+        ] {
+            assert_eq!(start["network"], true, "{name}: {start}");
+            let wanted = own.map(|own| ["objects", "refs", "logs", own].map(|one| git.join(one)));
+            let wanted: Vec<PathBuf> = wanted.into_iter().flatten().collect();
+            assert_eq!(
+                git_folders(start),
+                wanted,
+                "{name}: and no settings, hooks or other copies"
+            );
+        }
+        assert_eq!(watchman["resumed"], false, "{name}: it began without them");
+        stop();
+        let again = begins(5);
+        assert_eq!(
+            [&again["resumed"], &again["network"]],
+            [true, true],
+            "{name}: {again}"
+        );
+        stop();
+        answer(false);
+        assert_eq!(start(6), [false, true], "{name}: the yes was taken back");
+    }
 }
