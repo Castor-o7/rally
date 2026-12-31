@@ -96,7 +96,7 @@ import json, os, subprocess, sys, time
 mcp, settings, session = sys.argv[1:]
 server = json.load(open(mcp))["mcpServers"]["marshal"]
 env = {**os.environ, "CLAUDE_CODE_SESSION_ID": session}
-shim = subprocess.Popen([server["command"]], env={**env, **server["env"]}, stdin=subprocess.PIPE,
+shim = subprocess.Popen([server["command"], *server["args"]], env={**env, **server["env"]}, stdin=subprocess.PIPE,
                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, text=True)
 for line in ({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18",
               "capabilities": {}, "clientInfo": {"name": "stand-in", "version": "0"}}},

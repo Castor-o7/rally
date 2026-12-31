@@ -17,6 +17,7 @@ use serde_json::Value;
 use crate::home::Home;
 use crate::launch::{self, LAMPLIGHTER, WATCHMAN};
 use crate::marshal::{self, Sent};
+use crate::own_marshal::OwnMarshal;
 use crate::prompts::Mark;
 use crate::room::{self, Room};
 use crate::{client, parts, view};
@@ -246,16 +247,17 @@ pub fn starting(home: &Home, now_ms: i64) -> Result<(), String> {
     parts::write_whole(&file(home), &kept)
 }
 
-/// One look, through Rally's Marshal at `marshal`.
-pub fn look(home: &Home, marshal: &str, now_ms: i64) -> Result<Kept, String> {
-    let send = |to: &str, body: &str| marshal::send_from(marshal, "checks", to, body);
+/// One look, through Rally's own Marshal.
+pub fn look(home: &Home, now_ms: i64) -> Result<Kept, String> {
+    let own = OwnMarshal::of(home);
+    let send = |to: &str, body: &str| marshal::send_by(&own, "checks", to, body);
     let mut kept = look_with(
         read(home),
         now_ms,
         || rallies(&parts::person_pairing(home)),
         |who| launch::address(home, who),
         |last| match &last.message {
-            Some(message) => marshal::unread_at(marshal, message, &last.to, LIMIT),
+            Some(message) => marshal::unread(&own, message, &last.to, LIMIT),
             None => Ok(false),
         },
         send,
@@ -294,10 +296,9 @@ fn rallies(pairing: &Path) -> Result<Value, String> {
 
 /// Looks every minute until it's stopped. Not slept through, so a laptop that was closed catches up.
 pub fn keep(home: &Home) -> Result<(), String> {
-    let marshal = marshal::daemon_address();
     let mut before = None;
     loop {
-        let kept = look(home, &marshal, parts::now_ms())?;
+        let kept = look(home, parts::now_ms())?;
         let trouble = (kept.failed, kept.unreached);
         if before.as_ref() != Some(&trouble) {
             let (failed, unreached) = &trouble;

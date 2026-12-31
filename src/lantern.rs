@@ -350,7 +350,13 @@ fn parts(local: &Value) -> Value {
     if starting && !stopped.is_empty() {
         return json!({"ok": null, "stopped": []});
     }
-    json!({"ok": stopped.is_empty(), "stopped": stopped})
+    // It runs, and can't be used: "stopped" would send the person the wrong way.
+    let shown = parts.iter().find_map(|part| {
+        part["shown"]
+            .as_array()
+            .filter(|_| part["ok"] != json!(true))
+    });
+    json!({"ok": stopped.is_empty(), "stopped": stopped, "shown": shown})
 }
 
 /// What waits on the person, in the inbox's own order: urgent first, then oldest.
@@ -539,7 +545,19 @@ mod tests {
             "last_check": {"at_ms": 0, "parts": [{"name": "ledger", "ok": true}]},
         });
         let got = drawn(&ledger(), &local, MINUTE);
-        assert_eq!(got["parts"], json!({"ok": false, "stopped": ["ledger"]}));
+        assert_eq!(
+            got["parts"],
+            json!({"ok": false, "stopped": ["ledger"], "shown": null})
+        );
+        let words = json!([
+            "Rally's key for messages isn't accepted",
+            "Type rally stop, then rally, in a terminal"
+        ]);
+        let refused = json!({"agents": [], "parts": [
+            {"name": "messages", "ok": false, "detail": "secret path", "shown": words}]});
+        let shown = drawn(&ledger(), &refused, 0);
+        assert_eq!(shown["parts"]["shown"], words);
+        assert!(!shown.to_string().contains("secret path"));
         assert_eq!(got["lamplighter"]["check"], "fresh");
         assert_eq!(team(&got, "team-1")["running"], true);
         assert_eq!(team(&got, "team-2")["running"], false);

@@ -189,6 +189,13 @@ enum Command {
     /// Note that this agent is stopped at a prompt for the person. Its own hook runs this (RAL-330).
     #[command(hide = true)]
     SawPrompt,
+    /// Become Marshal's shim, on the Marshal Rally started. The agents' sessions run this themselves.
+    #[command(hide = true)]
+    MarshalShim {
+        shim: PathBuf,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<std::ffi::OsString>,
+    },
     /// Show one agent's session in this terminal.
     Attach {
         /// Which one: watchman, lamplighter, team-1 and so on. Without it, says which are running.
@@ -1605,6 +1612,9 @@ fn launcher(command: Option<&Command>, with_db: bool) -> Option<Result<(), Strin
             variable,
             command,
         }) => run(&|home| Err(key::become_with_key(home, agent, variable, command))),
+        Some(Command::MarshalShim { shim, args }) => {
+            run(&|home| Err(rally::own_marshal::OwnMarshal::of(home).become_shim(shim, args)))
+        }
         Some(Command::ReadKey { agent }) => run(&|home| {
             let key = key::read(home, agent)?
                 .ok_or("Rally has no API key for this agent. Type `rally key` to add one")?;
@@ -1645,7 +1655,7 @@ fn launcher(command: Option<&Command>, with_db: bool) -> Option<Result<(), Strin
             println!("{}", launch::stop(home, *teams)?);
             Ok(())
         }),
-        Some(Command::Restart { part }) => run(&|home| parts::restart(home, part.as_deref())),
+        Some(Command::Restart { part }) => run(&|home| launch::restart(home, part.as_deref())),
         Some(Command::Restore { from }) if !with_db => run(&|home| {
             let from = from.as_deref().map(|from| from.to_string_lossy());
             println!("{}", parts::restore(home, from.as_deref())?);
@@ -5393,6 +5403,7 @@ fn run(cli: Cli, command: Command) -> Result<String, Box<dyn std::error::Error>>
         | Command::WithKey { .. }
         | Command::ReadKey { .. }
         | Command::SawPrompt
+        | Command::MarshalShim { .. }
         | Command::Attach { .. }
         | Command::Status { .. }
         | Command::Stop { .. }

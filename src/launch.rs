@@ -179,6 +179,7 @@ pub fn start(home: &Home) -> Result<(), String> {
             // Before the viewer, whose first look comes before any session is there.
             write(&start_file(home)?, &now_ms().to_string())?;
         }
+        no_older_sessions(home, &tmux)?;
         let found = parts::start(home)?;
         save_running(home, &project)?;
         ensure(home, &tmux, &project, WATCHMAN)?;
@@ -416,6 +417,7 @@ pub fn begin(
         Some(project) if !tmux.sessions()?.is_empty() => project,
         _ => return Err("Rally isn't running. The person starts it by typing `rally`.".to_owned()),
     };
+    no_older_sessions(home, &tmux)?;
     let count = teams.unwrap_or(settings.teams);
     if !(1..=MAX_TEAMS).contains(&count) {
         return Err(format!("the number of teams must be 1 to {MAX_TEAMS}"));
@@ -490,6 +492,39 @@ pub fn all_stopped_at(home: &Home) -> Result<Vec<(String, prompts::Mark)>, Strin
         .collect())
 }
 
+/// `rally restart`.
+pub fn restart(home: &Home, part: Option<&str>) -> Result<(), String> {
+    // A name it doesn't know is said first, and that Rally isn't running last.
+    if part.is_some_and(|part| parts::NAMES.contains(&part)) {
+        no_older_sessions(home, &Tmux::new(home)?)?;
+    }
+    parts::restart(home, part)
+}
+
+/// Refuses while a session that 0.1.0 opened still runs. It has no token, so from a Marshal that asks for one it
+/// would hear nothing, and never be told why.
+fn no_older_sessions(home: &Home, tmux: &Tmux) -> Result<(), String> {
+    parts::no_open_marshal(home)?;
+    let older: Vec<String> = tmux
+        .sessions()?
+        .into_iter()
+        .filter(|session| !session.dead)
+        .map(|session| session.name)
+        .filter(|who| {
+            let started = started_as(home, who);
+            started.hears && !started.has_token
+        })
+        .collect();
+    if older.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "{} started with an older Rally, and can't get messages from this one. Nothing was changed. `rally stop`, \
+         then `rally`, starts them again, and each carries on with its conversation",
+        older.join(", ")
+    ))
+}
+
 /// What is running, for `rally status`.
 pub fn status(home: &Home) -> Result<Value, String> {
     let sessions = Tmux::new(home)?.sessions()?;
@@ -508,7 +543,7 @@ pub fn status(home: &Home) -> Result<Value, String> {
         .collect();
     let parts: Vec<Value> = parts::health(home)
         .into_iter()
-        .map(|part| json!({"name": part.name, "ok": part.ok, "detail": part.detail}))
+        .map(|part| json!({"name": part.name, "ok": part.ok, "detail": part.detail, "shown": part.shown}))
         .collect();
     let mut not_started = serde_json::Map::new();
     for who in [WATCHMAN, LAMPLIGHTER] {
@@ -815,6 +850,7 @@ fn ensure(home: &Home, tmux: &Tmux, project: &Path, who: &str) -> Result<bool, S
             to_paste: agent.to_paste(&role),
             at_ms,
             given,
+            has_token: true,
         };
         write(
             &ours.join(format!("{who}.json")),
@@ -949,6 +985,9 @@ struct Started {
     /// The role its conversation was last given. 0.1.0 didn't keep it.
     #[serde(default)]
     given: Option<Given>,
+    /// Whether it gives Marshal our token. One that 0.1.0 opened doesn't.
+    #[serde(default)]
+    has_token: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -973,6 +1012,7 @@ fn started_as(home: &Home, who: &str) -> Started {
         to_paste: None,
         at_ms: 0,
         given: None,
+        has_token: false,
     })
 }
 

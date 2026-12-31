@@ -6,8 +6,9 @@ use std::path::{Path, PathBuf};
 
 use serde_json::json;
 
-use crate::home::Home;
+use crate::home::{HOME_ENV, Home};
 use crate::key;
+use crate::own_marshal;
 use crate::parts::write_whole;
 use crate::settings::allowed_commands;
 use crate::terminal;
@@ -26,10 +27,8 @@ pub enum Agent {
 /// Rally's own Marshal, as an agent's session reaches it.
 pub struct Marshal<'a> {
     pub shim: &'a str,
-    /// The folder whose `marshal/daemon-address` the shim reads first.
-    pub config: &'a Path,
-    pub daemon: &'a str,
-    pub token: &'a str,
+    /// Where its hooks go.
+    pub hooks: &'a str,
 }
 
 /// The files written for one agent's session, which it is started with.
@@ -234,18 +233,25 @@ impl Agent {
     ) -> Result<Files, String> {
         match self {
             Self::Claude => {
-                // The shim's settings are set for the shim alone: the agent's git and gh keep the
-                // person's.
+                // This reads the token and becomes the shim: in this file, or in the session, more could
+                // read it. The shim's settings are set for the shim alone, so the agent's git and gh keep
+                // the person's.
                 let mcp = json!({"mcpServers": {"marshal": {
-                    "command": marshal.shim,
-                    "env": {
-                        "XDG_CONFIG_HOME": marshal.config,
-                        "MARSHAL_DAEMON_ADDRESS": marshal.daemon,
-                        "MARSHAL_TOKEN": marshal.token,
-                    },
+                    "command": rally,
+                    "args": [own_marshal::SHIM_COMMAND, marshal.shim],
+                    "env": {HOME_ENV: home.root(), "MARSHAL_BASE_URL": marshal.hooks},
                 }}});
                 // The same hooks as Marshal's own plugin, run by the shim we brought.
-                let command = |what: &str| format!("{} claude-hook {what}", quoted(marshal.shim));
+                let command = |what: &str| {
+                    format!(
+                        "{HOME_ENV}={} MARSHAL_BASE_URL={} {} {} {} claude-hook {what}",
+                        quoted(&home.root().display().to_string()),
+                        quoted(marshal.hooks),
+                        quoted(&rally.display().to_string()),
+                        own_marshal::SHIM_COMMAND,
+                        quoted(marshal.shim),
+                    )
+                };
                 let hook = |what: &str| json!({"type": "command", "timeout": 10, "command": command(what)});
                 let wait = json!({"type": "command", "asyncRewake": true, "timeout": 2_592_000,
                                   "command": command("wait")});

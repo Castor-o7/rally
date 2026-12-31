@@ -25,15 +25,7 @@ exec sleep 300
 "#;
 
 /// Listens where Marshal would. tests/parts.rs tries the real one.
-const MARSHAL: &str = r#"#!/usr/bin/env python3
-import os, socket, time
-def listen(name):
-    host, port = os.environ[name].rsplit(":", 1)
-    return socket.create_server((host, int(port)))
-a, b = listen("MARSHAL_BIND"), listen("MARSHAL_HOOK_BIND")
-print("marshal-daemon listening on", os.environ["MARSHAL_BIND"], flush=True)
-time.sleep(600)
-"#;
+const MARSHAL: &str = include_str!("stand_in_marshal.py");
 
 struct Trial {
     dir: tempfile::TempDir,
@@ -1152,6 +1144,53 @@ fn an_agent_never_falls_back_to_the_person_s_own_pairing() {
         said(&refused)
     );
     assert!(!said(&show(false)).contains("no pairing with its ledger"));
+}
+
+/// Whatever this account runs, tmux and the agents included, except Marshal's own shim, has no token to show.
+#[test]
+fn no_session_holds_marshal_s_token_and_an_older_one_isn_t_left_unheard() {
+    let trial = Trial::new();
+    trial.type_rally("one", "app");
+    trial.wait_for(&["lamplighter 0", "watchman 1"]);
+    let begin = || trial.rally(&["begin", "--teams-only", "--teams", "1"]);
+    assert!(begin().status.success(), "{}", said(&begin()));
+    trial.starts(3);
+    let own = rally::own_marshal::OwnMarshal::of(&rally::home::Home::at(trial.path("h")));
+    let token = own.token().unwrap();
+    let mut agents = 0;
+    for entry in std::fs::read_dir("/proc").unwrap().flatten() {
+        for of in ["cmdline", "environ"] {
+            // Another account's, or one that's gone.
+            let Ok(text) = std::fs::read(entry.path().join(of)) else {
+                continue;
+            };
+            let text = String::from_utf8_lossy(&text);
+            assert!(!text.contains(&token), "{}/{of}", entry.path().display());
+            agents += usize::from(of == "environ" && text.contains(own.config().to_str().unwrap()));
+        }
+    }
+    assert!(agents >= 3, "it looked at {agents} of Rally's processes");
+
+    // As if 0.1.0 had opened the Watchman, and its Marshal has gone since.
+    let found = Command::new("find")
+        .arg(trial.path("h/sessions"))
+        .args(["-name", "watchman.json"])
+        .output()
+        .unwrap();
+    let file = said(&found).trim().to_owned();
+    let mut started: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    started.as_object_mut().unwrap().remove("has_token");
+    std::fs::write(&file, started.to_string()).unwrap();
+    for refused in [begin(), trial.rally(&["restart", "messages"])] {
+        let words = said(&refused);
+        assert!(!refused.status.success(), "{words}");
+        assert!(
+            words.contains("watchman started with an older Rally"),
+            "{words}"
+        );
+        assert!(words.contains("`rally stop`, then `rally`"), "{words}");
+    }
 }
 
 #[test]
