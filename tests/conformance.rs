@@ -438,6 +438,137 @@ fn hands_over(from: &Agent, to: &Agent) {
     assert_eq!(lamp["resumed"], false, "{name}");
 }
 
+/// RAL-354: a new agent that doesn't stay open leaves the person with the one they had, in its own conversation. If that
+/// one doesn't open either, they're told that nobody has the role and what to type.
+#[test]
+fn an_agent_that_won_t_stay_open_never_takes_the_role() {
+    std::thread::scope(|scope| {
+        for ends in ["echo 'no such option' >&2; exit 3", "exit 0"] {
+            scope.spawn(move || puts_the_old_one_back(ends));
+        }
+    });
+}
+
+fn puts_the_old_one_back(ends: &str) {
+    let trial = Trial::new(&Agent::default());
+    let breaks = |program: &str| {
+        // It still says it's there and signed in.
+        let program = trial.path("bin").join(program);
+        let right = program.with_extension("right");
+        std::fs::rename(&program, &right).unwrap();
+        let text = format!(
+            "#!/bin/sh\ncase \"$*\" in --version|*status*) exec '{}' \"$@\";; esac\n{ends}\n",
+            right.display()
+        );
+        std::fs::write(&program, text).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    let change = |terminal: &str, role: &str, wanted: &str| {
+        let line = format!(
+            "'{}' agent {role} codex; sleep 300",
+            env!("CARGO_BIN_EXE_rally")
+        );
+        let new = [
+            "new-session",
+            "-d",
+            "-s",
+            terminal,
+            "-x",
+            "200",
+            "-y",
+            "50",
+            "sh",
+            "-c",
+            &line,
+        ];
+        assert!(trial.outer(&new).status.success());
+        let asked = std::cell::Cell::new(false);
+        trial.until(&format!("{ends}: {wanted}"), || {
+            let screen = trial.screen(terminal);
+            if screen.contains("Go on? y/N") && !asked.replace(true) {
+                trial.outer(&["send-keys", "-t", terminal, "y", "Enter"]);
+            }
+            screen.contains(wanted).then_some(screen)
+        })
+    };
+    trial.type_rally("one");
+    let first = trial.event("watchman", "began", 1);
+    trial.event("lamplighter", "began", 1);
+    if ends == "exit 0" {
+        // The Watchman is then tmux's only session, and its server ends with it.
+        let mut tmux = trial.command("tmux");
+        tmux.arg("-S").arg(trial.path("h/sessions/tmux.sock"));
+        let closed = tmux.args(["kill-session", "-t", "=lamplighter"]).output();
+        assert!(closed.unwrap().status.success());
+    }
+    let settings = || std::fs::read_to_string(trial.path("h/settings.json")).unwrap();
+    let before: Value = settings().parse().unwrap();
+    breaks("codex");
+    let screen = change(
+        "a",
+        "watchman",
+        "The Watchman runs Claude Code again, in the conversation it had.",
+    );
+    assert!(
+        screen.contains("Codex closed as soon as it started"),
+        "{screen}"
+    );
+    assert_eq!(
+        screen.contains("no such option"),
+        ends.contains("no such option"),
+        "{screen}"
+    );
+    assert!(!screen.contains("now uses"), "{screen}");
+    let again = trial.event("watchman", "began", 2);
+    assert_eq!(
+        (&again["resumed"], &again["id"]),
+        (&json!(true), &first["id"])
+    );
+    assert!(
+        !again["line"].as_str().unwrap().contains("Your role's text"),
+        "{again}"
+    );
+    let after: Value = settings().parse().unwrap();
+    assert_eq!(after["agent"], before["agent"]);
+    assert!(
+        after["agents"]
+            .as_object()
+            .is_none_or(|agents| agents.is_empty()),
+        "{after}"
+    );
+
+    // A team's the same.
+    let begun = trial.rally(&["begin", "--teams-only"]);
+    assert!(begun.status.success(), "{}", said(&begun));
+    let team = trial.event("team-1", "began", 1);
+    change(
+        "t",
+        "teams",
+        "The teams run Claude Code again, in the conversations they had.",
+    );
+    let again = trial.event("team-1", "began", 2);
+    assert_eq!(
+        (&again["resumed"], &again["id"]),
+        (&json!(true), &team["id"])
+    );
+
+    breaks("claude");
+    let screen = change("b", "watchman", "Nobody is the Watchman now.");
+    assert!(
+        screen.contains("The old one didn't start either: Claude Code closed"),
+        "{screen}"
+    );
+    assert!(screen.contains("type `rally`"), "{screen}");
+    // What it says to do works once the agent does.
+    std::fs::rename(trial.path("bin/claude.right"), trial.path("bin/claude")).unwrap();
+    trial.type_rally("two");
+    let back = trial.event("watchman", "began", 3);
+    assert_eq!(
+        (&back["resumed"], &back["id"]),
+        (&json!(true), &first["id"])
+    );
+}
+
 fn conforms(agent: &Agent) {
     let (can, name) = (agent.can(), agent.name());
     let trial = Trial::new(agent);

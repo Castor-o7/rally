@@ -9,6 +9,7 @@
 use std::io::{IsTerminal as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -249,7 +250,7 @@ pub fn start(home: &Home) -> Result<(), String> {
         let (home, settings, project) = (home.clone(), settings.clone(), project.clone());
         std::thread::spawn(move || {
             loop {
-                std::thread::sleep(std::time::Duration::from_millis(500));
+                std::thread::sleep(Duration::from_millis(500));
                 match light(&home, &settings, &project) {
                     // Its last screen says little, and takes no key: back to this terminal (RAL-317).
                     Ok(false) => leave_a_dead_watchman(&home),
@@ -930,24 +931,77 @@ pub fn change_agent(home: &Home, role: &str, id: &str) -> Result<(), String> {
     let sessions = theirs(tmux.sessions()?);
     let old = settings.clone();
     settings.choose(role, id);
-    settings.save(home)?;
     // In every project, since the role's agent is one for all: the next start is a new conversation, and is told.
-    begin_afresh(home, role, before.name())?;
-    let Some(project) = running.filter(|_| !sessions.is_empty()) else {
+    let kept = role_files(home, role)?;
+    let names: Vec<&str> = sessions.iter().map(|s| s.name.as_str()).collect();
+    let changed = settings
+        .save(home)
+        .and_then(|()| begin_afresh(&kept, before.name()))
+        .and_then(|()| match &running {
+            Some(project) => open_again(home, &tmux, project, &names, &agent),
+            None => Ok(()),
+        });
+    if let Err(why) = changed {
+        // Whatever came of it, the person has the agent they had, or is told that nobody has the role.
+        let back = old.save(home).and_then(|()| put_back(&kept));
+        let Some(project) = running.filter(|_| !names.is_empty()) else {
+            return Err(match back {
+                Ok(()) => format!("{why}. Nothing was changed."),
+                Err(more) => format!("{why}. The old choice couldn't be put back either: {more}"),
+            });
+        };
+        let goes_on = back.is_ok()
+            && names.iter().all(|who| {
+                let id = home
+                    .sessions()
+                    .map(|all| all.join(slug(&project)).join(format!("{who}.id")));
+                id.ok()
+                    .and_then(|file| std::fs::read_to_string(file).ok())
+                    .is_some_and(|id| before.has_conversation(id.trim()))
+            });
+        let back = back.and_then(|()| open_again(home, &tmux, &project, &names, &before));
+        return Err(match back {
+            Ok(()) => {
+                let (runs, conversation) = match (many, goes_on) {
+                    (false, true) => ("runs", "the conversation it had"),
+                    (false, false) => ("runs", "a new conversation"),
+                    (true, true) => ("run", "the conversations they had"),
+                    (true, false) => ("run", "new conversations"),
+                };
+                format!(
+                    "{why}.\n{said} {runs} {} again, in {conversation}.",
+                    before.name()
+                )
+            }
+            Err(more) => {
+                let (nobody, again) = match role {
+                    Role::Teams => (
+                        "Not every team is running now".to_owned(),
+                        format!(
+                            "rally begin --teams-only --teams {}",
+                            sessions
+                                .iter()
+                                .filter_map(|s| team_number(&s.name))
+                                .max()
+                                .unwrap_or(1)
+                        ),
+                    ),
+                    _ => (
+                        format!("Nobody is {} now", said.replace("The", "the")),
+                        "rally".to_owned(),
+                    ),
+                };
+                format!(
+                    "{why}.\nThe old one didn't start either: {more}.\n{nobody}. What's on record is kept: type `{again}` \
+                     to try {} again.",
+                    before.name()
+                )
+            }
+        });
+    }
+    if running.is_none() || names.is_empty() {
         println!("{said} {uses} {} from the next start.", agent.name());
         return Ok(());
-    };
-    for session in &sessions {
-        let who = &session.name;
-        tmux.run(&["kill-session", "-t", &format!("={who}")])?;
-        if let Err(why) = ensure(home, &tmux, &project, who) {
-            old.save(home)?;
-            let back = match ensure(home, &tmux, &project, who) {
-                Ok(_) => format!("{who} runs {} again, in a new conversation", before.name()),
-                Err(why) => format!("{who} isn't running now: {why}"),
-            };
-            return Err(format!("{why}. {back}"));
-        }
     }
     println!(
         "{said} now {uses} {}. {it} {has} your instructions and {shows} them to you first. `rally attach {}` opens {}.",
@@ -958,29 +1012,151 @@ pub fn change_agent(home: &Home, role: &str, id: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Forgets the conversations of `role`, and notes whose role its next ones take over.
-fn begin_afresh(home: &Home, role: Role, before: &str) -> Result<(), String> {
-    let before = before.to_owned();
-    let told = serde_json::to_string(&TakingOver { before }).map_err(|why| why.to_string())?;
+/// How long a new agent is watched before it counts as open. One that refuses its settings or its account closes within
+/// a second or two; one that asks the person something stays.
+const STAYS: Duration = Duration::from_secs(5);
+
+/// Closes `names` and starts them with the agent the settings now give them. An error: one of them didn't stay open.
+fn open_again(
+    home: &Home,
+    tmux: &Tmux,
+    project: &Path,
+    names: &[&str],
+    agent: &Agent,
+) -> Result<(), String> {
+    for who in names {
+        // One that closed by itself is gone already.
+        if tmux.sessions()?.iter().any(|session| session.name == *who) {
+            tmux.run(&["kill-session", "-t", &format!("={who}")])?;
+        }
+        ensure(home, tmux, project, who)?;
+    }
+    // tmux says it started whatever became of the program, so each is watched.
+    let until = Instant::now() + STAYS;
+    loop {
+        let sessions = tmux.sessions()?;
+        for who in names {
+            match sessions.iter().find(|session| session.name == *who) {
+                Some(session) if !session.dead => {}
+                left => {
+                    let words = left.map(|_| last_words(tmux, who)).unwrap_or_default();
+                    let words = match words.is_empty() {
+                        true => String::new(),
+                        false => format!(". Its last words: {words}"),
+                    };
+                    return Err(format!(
+                        "{} closed as soon as it started{words}",
+                        agent.name()
+                    ));
+                }
+            }
+        }
+        if Instant::now() >= until {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// The last line that a session's program left on its screen.
+fn last_words(tmux: &Tmux, who: &str) -> String {
+    let screen = tmux
+        // From the start of its history: tmux's own line pushes one-line screens up there.
+        .run(&[
+            "capture-pane",
+            "-p",
+            "-J",
+            "-S",
+            "-",
+            "-t",
+            &format!("={who}:"),
+        ])
+        .unwrap_or_default();
+    let line = screen
+        .lines()
+        .map(str::trim)
+        // The other is ours, from `TMUX_CONF`.
+        .rfind(|line| !line.is_empty() && !line.starts_with("This agent has stopped."))
+        .unwrap_or_default();
+    let line: String = line.chars().filter(|c| !c.is_control()).take(300).collect();
+    line.trim_end_matches('.').to_owned()
+}
+
+/// One session's files of the kind that a change of agent rewrites, as they were.
+struct RoleFiles {
+    ours: PathBuf,
+    who: String,
+    before: Vec<(PathBuf, Option<String>)>,
+}
+
+/// Those of every session of `role`, in every project.
+fn role_files(home: &Home, role: Role) -> Result<Vec<RoleFiles>, String> {
     let said = |why: std::io::Error| format!("can't look at the conversations: {why}");
+    let mut found = Vec::new();
     for project in std::fs::read_dir(home.sessions()?).map_err(said)?.flatten() {
+        let ours = project.path();
         // What isn't a project's folder has none.
-        for file in std::fs::read_dir(project.path())
-            .into_iter()
-            .flatten()
-            .flatten()
-        {
+        for file in std::fs::read_dir(&ours).into_iter().flatten().flatten() {
             let name = file.file_name().to_string_lossy().into_owned();
             let Some(who) = name.strip_suffix(".json").filter(|who| is_ours(who)) else {
                 continue;
             };
-            if Role::of(who) == role {
-                write(&taking_over_file(&project.path(), who), &told)?;
-                let _ = std::fs::remove_file(project.path().join(format!("{who}.id")));
+            if Role::of(who) != role {
+                continue;
             }
+            let paths = [
+                ours.join(format!("{who}.id")),
+                ours.join(&name),
+                taking_over_file(&ours, who),
+            ];
+            let mut before = Vec::new();
+            for path in paths {
+                let text = match std::fs::read_to_string(&path) {
+                    Ok(text) => Some(text),
+                    Err(why) if why.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(why) => return Err(said(why)),
+                };
+                before.push((path, text));
+            }
+            found.push(RoleFiles {
+                who: who.to_owned(),
+                ours: ours.clone(),
+                before,
+            });
+        }
+    }
+    Ok(found)
+}
+
+/// Forgets the conversations of those sessions, and notes whose role their next ones take over.
+fn begin_afresh(files: &[RoleFiles], before: &str) -> Result<(), String> {
+    let before = before.to_owned();
+    let told = serde_json::to_string(&TakingOver { before }).map_err(|why| why.to_string())?;
+    for RoleFiles { ours, who, .. } in files {
+        write(&taking_over_file(ours, who), &told)?;
+        remove(&ours.join(format!("{who}.id")))?;
+    }
+    Ok(())
+}
+
+/// Undoes [`begin_afresh`], and what a start wrote since.
+fn put_back(files: &[RoleFiles]) -> Result<(), String> {
+    for (path, text) in files.iter().flat_map(|one| &one.before) {
+        match text {
+            Some(text) => write(path, text)?,
+            None => remove(path)?,
         }
     }
     Ok(())
+}
+
+fn remove(path: &Path) -> Result<(), String> {
+    match std::fs::remove_file(path) {
+        Err(why) if why.kind() != std::io::ErrorKind::NotFound => {
+            Err(format!("can't remove {}: {why}", path.display()))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Asked before an agent that works is stopped. No, unless they type a yes.
@@ -1843,7 +2019,7 @@ mod tests {
         let until = read_running(&home).unwrap().unwrap().before[0].1;
         assert_eq!(found(until - 1), None, "the other project's team asked");
         assert_eq!(found(until).as_deref(), Some("id-two"));
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        std::thread::sleep(Duration::from_millis(5));
         save_running(&home, one).unwrap();
         assert_eq!(found(until - 1).as_deref(), Some("id-one"), "back to it");
         assert_eq!(found(until), None);
