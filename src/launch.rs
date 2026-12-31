@@ -162,7 +162,8 @@ pub fn start(home: &Home) -> Result<(), String> {
     if settings.lamplighter == Lamplighter::Background || app.is_none() {
         println!("The Lamplighter runs out of sight: `rally attach lamplighter` shows it.");
     }
-    if !light(home, &settings, &project)? {
+    let first = !light(home, &settings, &project)?;
+    if first {
         // The first time in a folder, Claude Code asks whether to trust it. One yes, to the
         // Watchman, covers every session after it; asked in a hidden one, no one would see it.
         let (home, settings, project) = (home.clone(), settings.clone(), project.clone());
@@ -170,7 +171,8 @@ pub fn start(home: &Home) -> Result<(), String> {
             loop {
                 std::thread::sleep(std::time::Duration::from_millis(500));
                 match light(&home, &settings, &project) {
-                    Ok(false) => {}
+                    // Its last screen says little, and takes no key: back to this terminal (RAL-317).
+                    Ok(false) => leave_a_dead_watchman(&home),
                     Ok(true) => break,
                     Err(why) => {
                         // The Watchman is on this screen, so it goes to a file.
@@ -183,7 +185,51 @@ pub fn start(home: &Home) -> Result<(), String> {
             }
         });
     }
-    attach(home, WATCHMAN)
+    let shown = attach(home, WATCHMAN);
+    if first && ended_before_it_began(home)? {
+        println!("\n{NOT_BEGUN}");
+        return Ok(());
+    }
+    shown
+}
+
+/// Rally can't see what was chosen, or whether anything was asked.
+const NOT_BEGUN: &str = "The Watchman closed before it began. If Claude Code asked whether you trust this folder, its \
+                         first choice is No, which closes it.\n\
+                         Type `rally` to be asked again, and choose Yes if you trust it.\n\
+                         If it closed for another reason, `rally attach watchman` may still show its last screen. \
+                         `rally stop` ends what Rally left running.";
+
+/// Whether the Watchman's agent, which may ask to trust the folder first, has yet to begin its conversation.
+fn yet_to_begin(home: &Home) -> bool {
+    let agent = Settings::load(home).map(Option::unwrap_or_default);
+    agent
+        .and_then(|settings| settings.agent())
+        .is_ok_and(|agent| {
+            agent.asks_to_trust()
+                && !address(home, WATCHMAN).is_some_and(|id| agent.has_conversation(&id))
+        })
+}
+
+fn leave_a_dead_watchman(home: &Home) {
+    if let Ok(tmux) = Tmux::new(home)
+        && let Ok(sessions) = tmux.sessions()
+        && sessions.iter().any(|s| s.name == WATCHMAN && s.dead)
+    {
+        // Again at the next look if this terminal wasn't showing it yet.
+        let _ = tmux.run(&["detach-client", "-s", &format!("={WATCHMAN}")]);
+    }
+}
+
+/// Whether the Watchman is gone without having begun, and not because of a `rally stop`.
+fn ended_before_it_began(home: &Home) -> Result<bool, String> {
+    let alive = |s: &Session| s.name == WATCHMAN && !s.dead;
+    if !yet_to_begin(home) || Tmux::new(home)?.sessions()?.iter().any(alive) {
+        return Ok(false);
+    }
+    // A `rally stop` under way removes the file before it lets go.
+    let _lock = Lock::take(home)?;
+    Ok(start_file(home)?.exists())
 }
 
 /// Starts the Lamplighter, and its window, once the Watchman's conversation has begun. `false`: it
@@ -253,15 +299,7 @@ fn not_yet(home: &Home, who: &str, sessions: &[Session], now_ms: i64) -> Option<
         return Some("starting");
     }
     let watchman = sessions.iter().any(|s| s.name == WATCHMAN && !s.dead);
-    let agent = Settings::load(home)
-        .ok()?
-        .unwrap_or_default()
-        .agent()
-        .ok()?;
-    let held = who == LAMPLIGHTER
-        && watchman
-        && agent.asks_to_trust()
-        && !address(home, WATCHMAN).is_some_and(|id| agent.has_conversation(&id));
+    let held = who == LAMPLIGHTER && watchman && yet_to_begin(home);
     held.then_some("waiting")
 }
 
@@ -290,7 +328,7 @@ pub fn attach(home: &Home, who: &str) -> Result<(), String> {
     if !status.success() {
         return Err(format!("couldn't show {who} here"));
     }
-    if tmux.sessions()?.iter().any(|session| session.name == who) {
+    if tmux.sessions()?.iter().any(|s| s.name == who && !s.dead) {
         println!("{who} is still running. `rally` shows Rally again; `rally stop` stops it.");
     }
     Ok(())
@@ -367,7 +405,9 @@ pub fn status(home: &Home) -> Result<Value, String> {
     let agents: Vec<Value> = sessions
         .iter()
         .map(|s| {
-            json!({"name": s.name, "ok": !s.dead, "on_a_screen": s.shown,
+            json!({"name": s.name, "ok": !s.dead,
+                   "never_began": s.dead && s.name == WATCHMAN && yet_to_begin(home),
+                   "on_a_screen": s.shown,
                    "last_active_ms": s.active,
                    "to_paste": started_as(home, &s.name).to_paste,
                    "address": address(home, &s.name)})
@@ -427,6 +467,10 @@ pub fn status_words(status: &Value) -> String {
             (false, _) if team_number(&text(&agent["name"])).is_some() => format!(
                 "stopped with an error; `rally begin --teams-only --teams {teams}` starts it again"
             ),
+            (false, _) if agent["never_began"] == json!(true) => {
+                "closed before it began; type `rally`, and choose Yes if Claude Code asks and you trust the folder"
+                    .to_owned()
+            }
             (false, _) => "stopped with an error; `rally` starts it again".to_owned(),
             (true, true) => "running, on a screen".to_owned(),
             (true, false) => "running, hidden".to_owned(),

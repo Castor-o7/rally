@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 /// Writes down who it is, where it runs, and its arguments, then waits as a session would.
 const CLAUDE: &str = r#"#!/bin/sh
 [ "$1" = auth ] && { echo '{"loggedIn": true}'; exit; }
+[ -e "$CLAUDE_CONFIG_DIR/no" ] && { sleep 1; exit "$(cat "$CLAUDE_CONFIG_DIR/no")"; }
 echo "$RALLY_AGENT|$PWD|$*|${CLAUDE_CODE_SESSION_ID:-}${RALLY_DB:-}|${MY_AGENT_KEY:-}" >> "$STAND_IN_LOG"
 last=
 for word in "$@"; do
@@ -464,6 +465,66 @@ fn the_lamplighter_waits_until_the_folder_is_trusted() {
         + 1];
     std::fs::remove_file(trial.path("cc/untrusted")).unwrap();
     std::fs::write(trial.path(&format!("cc/projects/p/{id}.jsonl")), "").unwrap();
+    trial.wait_for(&["lamplighter 0", "watchman 1"]);
+}
+
+/// RAL-317: after a No the person is back in their own terminal, told what to do, and the next `rally` asks again.
+#[test]
+fn a_no_to_the_trust_question_says_what_to_do() {
+    let trial = Trial::new();
+    trial.outer(&[
+        "new-session",
+        "-d",
+        "-s",
+        "own",
+        "-x",
+        "120",
+        "-y",
+        "50",
+        "sh",
+    ]);
+    let typed = |line: &str| trial.outer(&["send-keys", "-t", "own", line, "Enter"]);
+    let screen = |wanted: &str| {
+        let until = Instant::now() + Duration::from_secs(60);
+        loop {
+            let out = trial.outer(&["capture-pane", "-p", "-J", "-t", "own"]);
+            let text = String::from_utf8_lossy(&out.stdout).into_owned();
+            if text.contains(wanted) {
+                return text;
+            }
+            assert!(Instant::now() < until, "never said {wanted:?}:\n{text}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let rally = format!("{}; echo LEFT=$?", env!("CARGO_BIN_EXE_rally"));
+    // Whether or not it calls a No an error.
+    for status in ["1", "0"] {
+        std::fs::write(trial.path("cc/no"), status).unwrap();
+        typed(&format!("clear; {rally}"));
+        let text = screen("LEFT=0");
+        assert!(text.contains("choose Yes if you trust it"), "{text}");
+        assert!(!text.contains("still running"), "{text}");
+        let said = said(&trial.rally(&["status"]));
+        let wanted = match status {
+            "1" => "closed before it began; type `rally`, and choose Yes",
+            _ => "none of its agents. `rally` starts the agents",
+        };
+        assert!(said.contains(wanted), "{said}");
+        assert!(!said.contains("lamplighter   running"), "{said}");
+    }
+
+    // Asked again, and stopped from elsewhere with the question still open: that isn't a No.
+    std::fs::remove_file(trial.path("cc/no")).unwrap();
+    std::fs::write(trial.path("cc/untrusted"), "").unwrap();
+    typed(&format!("clear; {rally}"));
+    trial.wait_for(&["watchman 1"]);
+    assert!(trial.rally(&["stop"]).status.success());
+    let text = screen("LEFT=0");
+    assert!(!text.contains("before it began"), "{text}");
+
+    // And a Yes.
+    std::fs::remove_file(trial.path("cc/untrusted")).unwrap();
+    typed(&format!("clear; {rally}"));
     trial.wait_for(&["lamplighter 0", "watchman 1"]);
 }
 
