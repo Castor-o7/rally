@@ -5441,6 +5441,7 @@ fn run(cli: Cli, command: Command) -> Result<String, Box<dyn std::error::Error>>
     let mut also_said: Option<String> = None;
     // A submission's diff against the default branch, read here (RAL-226).
     let mut submit_diff: Option<Result<rally::ledger::SubmitDiff, String>> = None;
+    let mut submit_local = false;
     let (kind, body) = match command {
         Command::Setup { .. }
         | Command::Key { .. }
@@ -6298,6 +6299,7 @@ fn run(cli: Cli, command: Command) -> Result<String, Box<dyn std::error::Error>>
                 )?;
             }
             submit_diff = read_submit_diff(&evidence);
+            submit_local = rally::evidence::parse_local(&evidence).is_some();
             submission(&story, &team, &evidence, untested, false, part, of)
         }
         Command::Amend {
@@ -6319,6 +6321,7 @@ fn run(cli: Cli, command: Command) -> Result<String, Box<dyn std::error::Error>>
                 )?;
             }
             submit_diff = read_submit_diff(&evidence);
+            submit_local = rally::evidence::parse_local(&evidence).is_some();
             submission(&story, &team, &evidence, untested, true, part, of)
         }
         Command::Verify {
@@ -7162,7 +7165,7 @@ fn run(cli: Cli, command: Command) -> Result<String, Box<dyn std::error::Error>>
         out["did"] = json!(said);
     }
     if let Some(diff) = &submit_diff {
-        out["diff"] = submit_diff_note(diff);
+        out["diff"] = submit_diff_note(diff, submit_local, out["diff_recorded"] == true);
     }
     // RAL-171: at a merge, the conditions in force that name the story, and what the merged
     // commit's CI says, read now and printed, recorded nowhere.
@@ -7309,19 +7312,51 @@ fn whoami_says(pairing: &Pairing, setting: &str) -> bool {
 }
 
 /// The evidence commit's diff against its repository's default branch, read in this folder's
-/// checkout (RAL-226); none for evidence that names no repository and commit.
+/// checkout (RAL-226, RAL-365); none for evidence that names no commit.
 fn read_submit_diff(evidence: &str) -> Option<Result<rally::ledger::SubmitDiff, String>> {
-    let (repo, commit) = rally::evidence::parse(evidence).ok()?;
     let here = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    Some(rally::merge_check::submit_diff(&here, &repo, &commit))
+    let home = rally::home::Home::from_env().ok();
+    let worktrees = home.map(|home| home.root().join("worktrees"));
+    rally::merge_check::submission_diff(&here, evidence, worktrees.as_deref())
+}
+
+/// The warning for a submission with no work in it (RAL-365), with how many files in the folder
+/// aren't committed: a commit that failed leaves them.
+fn no_work_warning(said: &str, kept: bool, uncommitted: usize) -> String {
+    // The Watchman is told from the record's diff, which not every service takes.
+    let seen = if kept {
+        ", and the Watchman will see this"
+    } else {
+        ""
+    };
+    let left = match uncommitted {
+        0 => String::new(),
+        1 => " 1 file in this folder isn't committed.".to_owned(),
+        n => format!(" {n} files in this folder aren't committed."),
+    };
+    let it = said.replacen("this commit", "it", 1);
+    format!(
+        "this commit has no work in it: {it}. It's recorded{seen}. If your commit failed, \
+         commit your work and run `rally amend`.{left}"
+    )
 }
 
 /// What `rally submit` prints about its diff (RAL-226): the totals, and a warning naming each file
-/// that mostly deletes what the default branch added lately, or why it couldn't be read.
-fn submit_diff_note(diff: &Result<rally::ledger::SubmitDiff, String>) -> Value {
+/// that mostly deletes what the default branch added lately, or that there's no work in it, or why
+/// it couldn't be read.
+fn submit_diff_note(
+    diff: &Result<rally::ledger::SubmitDiff, String>,
+    local: bool,
+    kept: bool,
+) -> Value {
+    let read_with = if local {
+        "git, in this local repository"
+    } else {
+        "git, after a fetch"
+    };
     match diff {
         Ok(diff) => {
-            let mut note = json!({"kind": "observed", "read_with": "git, after a fetch",
+            let mut note = json!({"kind": "observed", "read_with": read_with,
                 "against": diff.branch, "base": diff.base,
                 "files": diff.files.len() as u64 + diff.more_files,
                 "added": diff.added, "deleted": diff.deleted});
@@ -7338,6 +7373,11 @@ fn submit_diff_note(diff: &Result<rally::ledger::SubmitDiff, String>) -> Value {
                     diff.branch,
                     &diff.base[..12.min(diff.base.len())]
                 ));
+            }
+            if let Some(said) = diff.no_work() {
+                let here = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+                let left = rally::merge_check::uncommitted(&here);
+                note["warning"] = json!(no_work_warning(&said, kept, left));
             }
             note
         }

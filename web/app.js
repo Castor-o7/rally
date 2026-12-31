@@ -575,6 +575,11 @@ function checkWords(check) {
   return parts.join(" · ");
 }
 
+// What the server says of a commit with no work in it (RAL-365), to follow "No work in this commit: ".
+function noWork(said) {
+  return said.replace(/^this commit/, "it");
+}
+
 // Evidence for stories in review or verified (RAL-27): what the team submitted, declared, beside
 // Rally's own check of it, observed, each with how old it is. Newest submission first.
 function evidenceGroup(stories, untrusted, now) {
@@ -605,7 +610,9 @@ function evidenceGroup(stories, untrusted, now) {
         { text: statePill(story.state), label: story.state === "verified" ? undefined : "declared",
           className: "nowrap" },
         { text: ago(evidence.at_ms, now), className: "nowrap" },
-        short ? { text: short, label: "declared", className: "nowrap" }
+        evidence.no_work ? { text: [short || evidence.text, " · No work in this commit: " + noWork(evidence.no_work)],
+          label: "declared", className: "text" }
+          : short ? { text: short, label: "declared", className: "nowrap" }
           : { text: evidence.text, label: "declared", className: "text" },
         check
           ? { text: checkText(check, now), label: "observed", className: "text" }
@@ -1706,6 +1713,7 @@ function renderStory(status, id, now) {
   const handed = last("submit");
   if (handed) {
     fact("Submitted", handed.change.evidence, "declared");
+    if (detail.no_work) fact("No work in this commit", noWork(detail.no_work), "declared");
     fact("Not tested", handed.change.untested, "declared");
     const looked = last("evidence_check");
     if (looked && looked.seq > handed.seq) fact("Evidence check", checkSaid(looked.change.outcome), "observed");

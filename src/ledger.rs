@@ -1838,6 +1838,13 @@ impl SubmitDiff {
     pub fn flagged(&self) -> impl Iterator<Item = &FileDiff> {
         self.files.iter().filter(|f| !f.reverts.is_empty())
     }
+
+    /// What's said of a commit with no work in it (RAL-365): it's on the default branch already, or
+    /// nothing in it differs. Worked out from what's recorded, so it's no field of its own.
+    pub fn no_work(&self) -> Option<String> {
+        (self.files.is_empty() && self.more_files == 0)
+            .then(|| format!("this commit changes no file against {}", self.branch))
+    }
 }
 
 /// At most this many files are listed in a [`SubmitDiff`] (RAL-226).

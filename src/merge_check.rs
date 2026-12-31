@@ -239,6 +239,72 @@ pub const RECENT: &str = "14.days";
 /// At most this many mostly-deleting files are read line by line (RAL-226).
 const CANDIDATES: usize = 50;
 
+/// What a diff says it was read against when the commit is the one a team's worktree was made at
+/// (RAL-365). No branch's name has a space in it.
+const START: &str = "its worktree's start";
+
+/// The diff of the commit `evidence` names, for a submission (RAL-226, RAL-365): on GitHub, against
+/// the default branch there; in a local repository, against its own. `None` when it names no commit.
+/// `worktrees` is where Rally keeps its teams' worktrees.
+pub fn submission_diff(
+    dir: &Path,
+    evidence: &str,
+    worktrees: Option<&Path>,
+) -> Option<Result<SubmitDiff, String>> {
+    let (read, commit) = match crate::evidence::parse(evidence) {
+        Ok((repo, commit)) => (submit_diff(dir, &repo, &commit), commit),
+        Err(_) => {
+            let (_, commit) = crate::evidence::parse_local(evidence)?;
+            (local_submit_diff(dir, &commit), commit)
+        }
+    };
+    let empty = read.as_ref().is_ok_and(|diff| diff.no_work().is_some());
+    // The project may be on a branch other than the default one, so the diff alone can't tell.
+    if !empty && worktrees.is_some_and(|all| team_start(dir, all).as_ref() == Some(&commit)) {
+        return Some(Ok(SubmitDiff {
+            branch: START.to_owned(),
+            base: commit,
+            added: 0,
+            deleted: 0,
+            files: Vec::new(),
+            more_files: 0,
+        }));
+    }
+    Some(read)
+}
+
+/// The commit the team's worktree at `dir` was made at, from the first line of its own log of HEAD.
+/// Only of a worktree under `worktrees`: one a person makes may start at a branch that has the work.
+fn team_start(dir: &Path, worktrees: &Path) -> Option<String> {
+    let top = git_text(dir, &["rev-parse", "--show-toplevel"])?;
+    let top = Path::new(&top).canonicalize().ok()?;
+    if !top.starts_with(worktrees.canonicalize().ok()?) {
+        return None;
+    }
+    let own = git_text(dir, &["rev-parse", "--absolute-git-dir"])?;
+    let log = std::fs::read_to_string(Path::new(&own).join("logs/HEAD")).ok()?;
+    let mut first = log.lines().next()?.split(' ');
+    // Git drops old lines in time. The one that made it comes from no commit.
+    let made = first.next()?.bytes().all(|b| b == b'0');
+    first.next().filter(|_| made).map(str::to_owned)
+}
+
+/// How many files in the checkout at `dir` aren't committed, those Git ignores left out.
+pub fn uncommitted(dir: &Path) -> usize {
+    git_text(dir, &["status", "--porcelain", "--untracked-files=all"])
+        .map_or(0, |out| out.lines().count())
+}
+
+/// [`submit_diff`] for a commit in a local repository (RAL-365), against [`own_default`], with no
+/// remote read.
+fn local_submit_diff(dir: &Path, commit: &str) -> Result<SubmitDiff, String> {
+    if !has_commit(dir, commit) {
+        return Err(format!("this checkout doesn't have {commit}"));
+    }
+    let branch = own_default(dir).ok_or("this repository's default branch can't be told")?;
+    diff_against(dir, &format!("refs/heads/{branch}"), branch, commit)
+}
+
 /// The evidence commit's diff against its merge base with the default branch, read in the checkout
 /// at `dir` after a fetch (RAL-226). A file whose change is mostly deletions, most of them of lines
 /// the default branch's own commits added within [`RECENT`], names those commits: a branch rebuilt
@@ -250,7 +316,17 @@ pub fn submit_diff(dir: &Path, repo: &str, commit: &str) -> Result<SubmitDiff, S
         return Err(format!("this checkout doesn't have {commit}"));
     }
     let (head, branch) = fetched_default(dir, Some(repo))?;
-    let base = git_text(dir, &["merge-base", &head, commit])
+    diff_against(dir, &head, branch, commit)
+}
+
+/// [`submit_diff`]'s reading, against `head`, called `branch`.
+fn diff_against(
+    dir: &Path,
+    head: &str,
+    branch: String,
+    commit: &str,
+) -> Result<SubmitDiff, String> {
+    let base = git_text(dir, &["merge-base", head, commit])
         .ok_or_else(|| format!("{commit} shares no history with {head}"))?;
     let numstat = git_text(dir, &["diff", "--numstat", "--no-renames", &base, commit])
         .ok_or("git diff failed")?;
@@ -619,6 +695,99 @@ mod tests {
         );
         let other = local(&work, Some("o/r"), &pushed).unwrap_err();
         assert_eq!(other, "no remote of this checkout is o/r");
+    }
+
+    /// RAL-365: a commit with no work in it is told by its diff: one on the default branch already, an
+    /// empty one, and, in a project on another branch, the one a team's worktree was made at. A
+    /// worktree a person makes at a branch that has the work isn't taken for one.
+    #[test]
+    fn a_commit_with_no_work_in_it_is_told() {
+        let top = tempfile::tempdir().unwrap();
+        let work = top.path().join("app");
+        let run = |at: &Path, args: &[&str]| -> String {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(at)
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        let commit = |at: &Path, name: &str| {
+            std::fs::write(at.join(name), "text\n").unwrap();
+            run(at, &["add", "."]);
+            run(at, &["commit", "-q", "-m", name]);
+            run(at, &["rev-parse", "HEAD"])
+        };
+        let all = top.path().join("home/worktrees");
+        std::fs::create_dir_all(all.join("app")).unwrap();
+        run(
+            top.path(),
+            &["init", "-q", "-b", "main", work.to_str().unwrap()],
+        );
+        commit(&work, "one");
+        let on_main = commit(&work, "two");
+        let said = |at: &Path, evidence: &str| {
+            let read = submission_diff(at, evidence, Some(&all)).expect("it names a commit");
+            read.unwrap().no_work()
+        };
+        let local = |commit: &str| format!("local:app@{commit}");
+        let main = Some("this commit changes no file against main".to_owned());
+        assert_eq!(said(&work, &local(&on_main)), main);
+
+        run(&work, &["switch", "-q", "-c", "develop"]);
+        run(&work, &["commit", "-q", "--allow-empty", "-m", "nothing"]);
+        let empty = run(&work, &["rev-parse", "HEAD"]);
+        assert_eq!(said(&work, &local(&empty)), main);
+
+        // The team's worktree starts at a commit that main hasn't got.
+        let start = commit(&work, "three");
+        let add = |at: &Path, from: &[&str]| {
+            let args = ["worktree", "add", "-q", "--detach", at.to_str().unwrap()];
+            run(&work, &[&args[..], from].concat());
+        };
+        let team = all.join("app/team-1");
+        add(&team, &["HEAD"]);
+        let its_start = Some("this commit changes no file against its worktree's start".to_owned());
+        assert_eq!(said(&team, &local(&start)), its_start);
+        run(&team, &["switch", "-q", "-c", "team-1/APP-1"]);
+        let done = commit(&team, "four");
+        assert_eq!(said(&team, &local(&done)), None);
+        assert_eq!(uncommitted(&team), 0);
+        std::fs::write(team.join("five"), "").unwrap();
+        assert_eq!(uncommitted(&team), 1);
+
+        // Someone's own worktree, made where the work already is.
+        let theirs = top.path().join("theirs");
+        add(&theirs, &["team-1/APP-1"]);
+        assert_eq!(said(&theirs, &local(&done)), None);
+
+        // On GitHub, a commit already on main.
+        let bare = top.path().join("hub.git");
+        let url = "https://github.com/o/app.git";
+        run(
+            top.path(),
+            &["init", "-q", "--bare", bare.to_str().unwrap()],
+        );
+        run(&work, &["remote", "add", "origin", url]);
+        let instead = format!("url.{}.insteadOf", bare.display());
+        run(&work, &["config", &instead, url]);
+        run(&work, &["push", "-q", "origin", "main"]);
+        run(&work, &["remote", "set-head", "origin", "main"]);
+        assert_eq!(said(&work, &format!("o/app@{on_main}")), main);
+        assert_eq!(said(&work, &format!("o/app@{done}")), None);
+
+        assert!(submission_diff(&work, "a file on my desk", Some(&all)).is_none());
+        let missing = submission_diff(&work, &local(&"f".repeat(40)), None).unwrap();
+        assert!(missing.unwrap_err().contains("doesn't have"));
     }
 
     /// RAL-226: a branch rebuilt on a newer main by a soft reset deletes what landed meanwhile,

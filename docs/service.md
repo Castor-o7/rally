@@ -128,9 +128,21 @@ lines were added by the default branch's own commits (first parent) in the last 
 squashed onto a newer main by a soft reset looks: it quietly reverts what landed meanwhile (0xF W11, issue 1.26).
 The CLI prints it, with a warning naming the files and the commits, whatever the service does.
 
+For `local:` evidence (RAL-365) the same diff is read against the repository's own default branch, with no fetch: the
+one its `init.defaultBranch` names, else `main`, else `master`, else the one checked out in the project's folder.
+
+**A commit with no work in it** (RAL-365). An agent whose commit fails can submit the commit it started from and say the
+work is done, as Codex did on 2026-12-31. When the diff changes no file, the CLI warns, and says how many files in the
+folder aren't committed. That covers a commit already on the default branch, and an empty one. A commit that one of
+Rally's own team worktrees was made at counts too, whatever branch the project is on. Nothing is refused: a story can
+rightly need no change, or its work can be merged already. It isn't told for a submission made outside the project's
+repository, or for evidence that names no commit, and an unmerged commit from an earlier story isn't noticed, since it
+does change files.
+
 With `--submit-diffs` (env `RALLY_SUBMIT_DIFFS`), the service also takes it into the submit's record, as
 `diff`, declared, at most 100 files; `rally waiting` carries it, and the digest's "Waiting for you" line gives it
-and flags a revert. `/v1/whoami` says `submit_diffs`, and the CLI sends it only then; without the flag, a submit
+and flags a revert. From a diff that changes no file, `rally waiting` and `rally show` give `no_work`, the digest says
+`NO WORK?`, and the dashboard says so beside the evidence. It's worked out from the diff, and has no field in the record. `/v1/whoami` says `submit_diffs`, and the CLI sends it only then; without the flag, a submit
 carrying one is refused. It's off by default for the reason `--request-keys` is: a build before RAL-226 reads a
 submit with a `diff` as newer and goes read-only. Turn it on once a build from RAL-226 on is the rollback target.
 

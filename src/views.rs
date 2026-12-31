@@ -192,6 +192,16 @@ pub fn stories(ledger: &Ledger, story: Option<&str>, page: &Page) -> Result<Valu
         if let Some((verified, merged)) = detail.commit_mismatch() {
             shown["commit_differs"] = commit_differs(verified, merged);
         }
+        // Of the newest submission, a part's too (RAL-365).
+        let submitted = detail.history.iter().rev();
+        if let Some(said) = submitted
+            .filter(|entry| matches!(entry.change, Change::Submit { .. }))
+            .map(no_work)
+            .next()
+            .flatten()
+        {
+            shown["no_work"] = json!(said);
+        }
         if !detail.requested_reads.is_empty() {
             shown["requested_reads"] = json!(detail.requested_reads);
         }
@@ -497,6 +507,15 @@ fn state_since(story: &crate::ledger::Story) -> Option<i64> {
     Some(last.at_ms)
 }
 
+/// What's said of a submission whose commit has no work in it (RAL-365), from the diff its
+/// submitter's checkout read.
+fn no_work(entry: &crate::ledger::HistoryEntry) -> Option<String> {
+    match &entry.change {
+        Change::Submit { diff, .. } => diff.as_ref()?.no_work(),
+        _ => None,
+    }
+}
+
 fn latest_evidence(story: &crate::ledger::Story) -> Option<Value> {
     // The story's own submission, not a part's (RAL-79).
     let submit = story
@@ -509,6 +528,9 @@ fn latest_evidence(story: &crate::ledger::Story) -> Option<Value> {
     };
     let mut shown = json!({"kind": "declared", "seq": submit.seq, "at_ms": submit.at_ms,
                            "text": clip(evidence)});
+    if let Some(said) = no_work(submit) {
+        shown["no_work"] = json!(said);
+    }
     let check = story.history.iter().find(|entry| {
         matches!(&entry.change, Change::EvidenceCheck { submit: s, .. } if *s == submit.seq)
     });
@@ -1168,6 +1190,9 @@ pub fn waiting_scoped(ledger: &Ledger, readers: &Readers, all: bool) -> Value {
             // Its diff against the default branch, as the submitter's checkout read it (RAL-226).
             if let Some(diff) = diff {
                 row["diff"] = json!({"kind": "declared", "diff": diff});
+                if let Some(said) = diff.no_work() {
+                    row["no_work"] = json!(said);
+                }
             }
             if let Some(k) = part {
                 row["part"] = json!(k);

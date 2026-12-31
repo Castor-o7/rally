@@ -1307,6 +1307,10 @@ pub fn render(
                 if let Some(diff) = w["diff"]["diff"].as_object() {
                     line.push_str(&diff_words(diff));
                 }
+                // Loudly too: an agent whose commit failed can submit the one it started from (RAL-365).
+                if let Some(said) = w["no_work"].as_str() {
+                    line.push_str(&format!("; NO WORK? {}", clean(said)));
+                }
                 let reads = w["requested_reads"].as_array().map_or(0, Vec::len);
                 if reads > 0 {
                     line.push_str(&format!("; {reads} read requested [declared]"));

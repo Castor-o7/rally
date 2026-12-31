@@ -2196,6 +2196,93 @@ fn a_story_opens_on_a_page_of_its_own() {
     assert!(missing.contains("APP-2 isn't in the ledger"), "{missing}");
 }
 
+/// RAL-365: a submission with no work in it says so in both places its evidence is shown, declared,
+/// since its submitter's checkout read it; one with work in it says nothing.
+#[test]
+fn a_submission_with_no_work_in_it_says_so_on_the_page() {
+    let Some(chrome) = browser() else { return };
+    let sha = "0123456789abcdef0123456789abcdef01234567";
+    let viewer = start_after("[]", None, 60, |db, dir| {
+        // Written straight to the ledger: only a submission through a service carries its diff.
+        let location = rally::store::Location {
+            url: db.url.clone(),
+            head_file: dir.join("ledger.head"),
+            password_file: None,
+        };
+        let store = rally::store::Store::open(&location).unwrap();
+        let write = |body: Value| {
+            let source = rally::record::Source {
+                credential: "a1".to_owned(),
+                declared_name: Some("team-1".to_owned()),
+                request: None,
+            };
+            let kind = rally::record::Kind::Declared;
+            let record = rally::record::Record::new(kind, source, 1_000, body).unwrap();
+            store.append(&record).unwrap();
+        };
+        write(
+            json!({"change": "open_rally", "name": "test", "projects": ["APP"], "teams": ["team-1"]}),
+        );
+        for (story, files) in [
+            ("APP-1", json!([])),
+            (
+                "APP-2",
+                json!([{"path": "hello.txt", "added": 1, "deleted": 0}]),
+            ),
+        ] {
+            write(json!({"change": "ready", "story": story}));
+            write(json!({"change": "claim", "story": story, "team": "team-1"}));
+            write(json!({"change": "submit", "story": story, "team": "team-1",
+                "evidence": format!("o/app@{sha}"),
+                "diff": {"branch": "main", "base": sha, "added": 0, "deleted": 0, "files": files}}));
+        }
+    });
+    let probe = r##"(async () => {
+        const wait = async (ready) => {
+            const until = Date.now() + 20000;
+            while (!ready() && Date.now() < until) await new Promise((r) => setTimeout(r, 50));
+        };
+        const rows = () => [...document.querySelectorAll("#ledger tbody tr")].map((row) => row.textContent)
+            .filter((text) => text.includes("o/app@"));
+        await wait(() => rows().length > 1);
+        const list = rows();
+        const page = document.getElementById("story-page");
+        const story = async (id) => {
+            location.hash = "#/story/" + id;
+            await wait(() => page.querySelector(".story-history li") && page.textContent.includes(id));
+            return [...page.querySelectorAll(".story-note")].map((node) => node.textContent);
+        };
+        return { list, flagged: await story("APP-1"), plain: await story("APP-2") };
+    })()"##;
+    let (ok, seen, stderr) = run_browser_env(
+        &viewer,
+        &chrome,
+        Some(probe),
+        None,
+        None,
+        &[("RALLY_BROWSER_PAGE", "/details")],
+    );
+    assert!(ok, "{seen}\n{stderr}");
+    let seen = &seen["probe"];
+    let words = "No work in this commit: it changes no file against main";
+    let list: Vec<&str> = seen["list"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(list.len(), 2, "{seen}");
+    for row in list {
+        assert_eq!(row.contains(words), row.contains("APP-1"), "{seen}");
+    }
+    let flagged = seen["flagged"].as_array().unwrap();
+    assert!(
+        flagged.contains(&json!(format!("{words} declared"))),
+        "{seen}"
+    );
+    assert!(!seen["plain"].to_string().contains("No work"), "{seen}");
+}
+
 /// "All services running" is said only when it is, and Rally can be reached (RAL-312).
 #[test]
 fn everything_is_running_is_said_only_when_it_is() {
