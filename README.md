@@ -33,8 +33,6 @@ teams use it up faster.
 
 ## Install
 
-**The first download, 0.1.0, isn't out yet.** Once it is, this line installs it.
-
 **For now, use Rally only on a computer where nobody else has an account.** Another account on it could read Rally's
 messages, send your agents messages of its own, and answer in your name. The next version is meant to fix that.
 
