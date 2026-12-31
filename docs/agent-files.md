@@ -13,7 +13,7 @@ The file's name, without `.toml`, is what `settings.json` calls the agent and wh
 | `name`, `program` | What the person calls it, and the command that starts it |
 | `tried`, `first_time` | `false` until someone has run Rally with the real program, which setup says; and what the person has to do the first time |
 | `install_from` | Where to get it, said when it isn't there |
-| `plan` | What it's paid with when the person is signed in |
+| `plan` | What it's paid with when it isn't by a key: the person's plan, or whatever it's set up with |
 | `session_variables` | Variables that tie a program to a session of this agent. Rally starts sessions without them. A `*` at the end is every name starting so |
 | `arguments` | The words after the program's name, in groups. A group with a slot this start has nothing for is left out |
 
@@ -38,6 +38,8 @@ is refused.
 | `[can]` | What Rally may rely on: `receive` messages, `wake` for one while idle, `resume` a conversation, `say_begun`, `say_waiting`. One left out is `false`, and `rally status` and the role say what that means |
 | `[trust]` | It asks whether the folder is trusted. `to_refuse` and `to_accept` are the words for how |
 | `[sign_in]` | `check`: its arguments. `field`: the one that's `true` in the JSON it prints when signed in. Without `field`, it exits with 0 then |
+| `[sign_in.not_needed]` | Asked only when `[sign_in]` says it's signed out: whether what it's set up to use, such as a model on this computer, needs a sign-in. `check`: its arguments, which print JSON. In that, as [JSON pointers](https://www.rfc-editor.org/rfc/rfc6901): `field` is `false` when no sign-in is needed, `status` is `ok` when nothing else is missing, and `missing` is what to do otherwise, which Rally passes on. If there's no `status`, Rally can't tell and starts |
+| `[other_folder]` | For an agent that closes when it can't have `{other_folder}`. `check`: arguments that make it say, in the project's folder, whether it would. It would if what it prints has one of `taken` in it. Otherwise, or if it can't say, the group with `{other_folder}` is left out of that start |
 | `[key]` | `variable`: the one whose key it uses before any other |
 | `[conversations]` | `folder`, `folder_variable`, and `saved`, the file of the conversation `{id}`. A `*` is any part of one name. `names_its_own`: it chooses the id, and its hook gives `rally saw-session` a `session_id` |
 | `[waiting]` | What its hook gives `rally saw-prompt`: `kinds` are the values of `field` that wait for the person |

@@ -218,15 +218,34 @@ fn conforms(agent: &Agent) {
                 .then_some(())
         });
     }
-    // The key is its way in from here on, or a sign-in for one that Rally can't give a key.
+    // RAL-363: signed out still, and set up with a provider that needs no sign-in, but a key of its own.
+    let needs_none = agent.not_needed_check().is_some();
+    if needs_none {
+        std::fs::write(trial.path("stand-in/provider"), "keyless").unwrap();
+        trial.type_rally("keyless");
+        trial.until("what its provider lacks", || {
+            let screen = trial.screen("keyless");
+            let says = format!("{name} says: Set MINE_KEY for the active model provider.");
+            screen.contains(&says).then_some(())
+        });
+        // A report Rally can't read doesn't stop it.
+        std::fs::write(trial.path("stand-in/provider"), "changed").unwrap();
+    }
+    // The way in from here on is a key, that provider, or a sign-in for one that has neither.
     if agent.takes_key() {
         let key = trial.path("h/keys").join(agent.key_name());
         std::fs::write(&key, KEY).unwrap();
         std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
-    } else {
+    } else if !needs_none {
         std::fs::remove_file(trial.path("stand-in/signed-out")).unwrap();
     }
 
+    // RAL-364: in a folder it has yet to be told to trust, one may refuse the Watchman's other folder, and close.
+    let read_only = trial.path("stand-in/read-only");
+    let can_refuse = agent.folder_check(&read_only).is_some();
+    if can_refuse {
+        std::fs::write(&read_only, "").unwrap();
+    }
     trial.type_rally("one");
     let began = trial.event("watchman", "began", 1);
     trial.event("lamplighter", "began", 1);
@@ -374,8 +393,18 @@ fn conforms(agent: &Agent) {
 
     // After a stop it goes on where it was, or starts afresh with the first words again.
     assert!(trial.rally(&["stop"]).status.success());
+    if needs_none {
+        std::fs::write(trial.path("stand-in/provider"), "ollama").unwrap();
+    }
+    if can_refuse {
+        std::fs::remove_file(&read_only).unwrap();
+    }
     trial.type_rally("two");
     let again = trial.event("watchman", "began", 2);
+    if can_refuse {
+        let given = [&began, &again].map(|start| start["other_folder"].as_bool());
+        assert_eq!(given, [Some(false), Some(true)], "{name}: once it's taken");
+    }
     assert_eq!(again["resumed"], can.resume, "{name}");
     assert_eq!(again["id"] == began["id"], can.resume, "{name}");
     assert_eq!(
