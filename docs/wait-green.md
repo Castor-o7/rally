@@ -3,7 +3,7 @@
 ```sh
 rally wait-green <PR> --repo <owner/repo>            # a pull request: its head is pinned at the start
 rally wait-green <full sha> --repo <owner/repo>      # a commit
-    [--head <full sha>] [--base main] [--check <name>]... [--timeout 1h] [--every 30s]
+    [--head <full sha>] [--base main] [--check <name>]... [--timeout 3h] [--every 30s]
 ```
 
 It waits until every check on the head has finished, then prints what each ended as and exits:
@@ -36,7 +36,9 @@ to its timeout, and left watchers polling for an hour (issue 1.39, 12-17). If su
 the head, it's still waited for.
 
 **Says when it gives up.** At the start it writes on standard error what it waits for and when it will
-give up ("gives up at HH:MM UTC, in N min"), so a watcher left running says how long it will hold.
+give up ("gives up at HH:MM UTC, in N min"), so a watcher left running says how long it will hold. That's 3 hours
+unless `--timeout` says otherwise (RAL-357): it was one, and on 2026-12-31 a wait on Rally's pull request 445 ran out behind
+six others in the local queue.
 
 **Observed, recording nothing.** It reads GitHub through `gh` and writes nothing to the ledger. A read that
 fails is tried again until the timeout, and the last failure is said as `last_read_failed`.

@@ -13,9 +13,9 @@ those machines are out of scope for now.
 Stories and their states, teams' declared states, evidence links, verifier notes, blockers, track
 records and session names, with their history.
 
-None of this should be secret, but it shows what the muster is working on and where it's weak, and the
-watchman acts on it. So the main concern is **integrity**: a false "Verified" or a hidden blocker does
-more harm than a leak. The repositories it refers to may be private, so confidentiality still matters.
+None of this should be secret, but it shows what the agents are working on and where they're weak, and the watchman
+acts on it. So the main concern is **integrity**: a false "Verified" or a hidden blocker does more harm than a leak.
+The repositories it refers to may be private, so confidentiality still matters.
 
 **Must never be recorded:** tokens, keys, passwords, pairing codes, the contents of private files, or
 personal details. An append-only ledger can't simply forget a mistake (RAL-17).

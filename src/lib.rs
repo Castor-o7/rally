@@ -1,4 +1,4 @@
-//! Rally: a ledger of progress for a muster of agents. See `docs/roadmap.md`.
+//! Rally: a ledger of progress for a swarm/flock/fleet etc of agents. See `docs/roadmap.md`.
 
 /// The commit this build was made from, when it was made from a clean git checkout (RAL-100), or
 /// empty otherwise: two builds of one commit aren't byte-identical, so the commit is what says

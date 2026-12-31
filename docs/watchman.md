@@ -24,7 +24,7 @@ A service older than RAL-157 can't give it, and the CLI says so rather than show
 Then, as you need them:
 
 ```sh
-rally brief                # the whole muster: teams, claims, waiting, blockers, questions to the operator
+rally brief                # all the agents: teams, claims, waiting, blockers, questions to the operator
 rally handover             # work a peer verified since the last designation, awaiting your re-read (RAL-52)
 rally inbox                # everything waiting on the operator, urgent first (RAL-146)
 ```
