@@ -281,7 +281,8 @@ enum Command {
     // With the Rally that `rally` starts, it opens that Rally's own viewer, and starts none of its own
     // (RAL-306). With a pairing of its own, it starts one when none runs, and again when the build or
     // the settings differ (RAL-82).
-    #[command(after_help = "\
+    // `viewer` and `dashboard` are what people try first (RAL-334): they work, and no help lists them.
+    #[command(aliases = ["viewer", "dashboard"], after_help = "\
 The advanced options are remembered, so next time `rally view` alone is enough. The dashboard keeps \
 running after this command ends.")]
     View {

@@ -276,6 +276,10 @@ async function startOnce() {
       pending.delete(message.id);
     } else if (message.method === "Page.loadEventFired") {
       loads.splice(0).forEach((resolve) => resolve());
+    } else if (message.method === "Runtime.bindingCalled" && message.params.name === "sendInput") {
+      // RAL-334: a probe presses real keys: sendInput(JSON of [method, params]), then `inputDone` is called.
+      const [method, params] = JSON.parse(message.params.payload);
+      if (method.startsWith("Input.")) send(method, params).then(() => evaluate("inputDone()"));
     }
   };
   const send = (method, params = {}) => new Promise((resolve) => {
@@ -290,6 +294,8 @@ async function startOnce() {
   };
 
   await guard(send("Page.enable"));
+  await guard(send("Runtime.enable"));
+  await guard(send("Runtime.addBinding", { name: "sendInput" }));
   // Chrome won't make a window narrower than 500 pixels, so a phone's width, such as 390, is
   // emulated as a mobile viewport instead (RAL-125).
   const [windowWidth, windowHeight] = windowSize.split(",").map(Number);
