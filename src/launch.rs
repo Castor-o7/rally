@@ -796,7 +796,8 @@ fn ensure(home: &Home, tmux: &Tmux, project: &Path, who: &str) -> Result<bool, S
     // Agents take a worktree of a trusted project without a word, and ask about any other folder. So it's named only once it is one: with no commit yet, from the next start on.
     let has_checkout = who == WATCHMAN
         && git(project, &["rev-parse", "--verify", "--quiet", "HEAD"]).is_ok()
-        && worktree(home, project, WATCHMAN)? == check;
+        && worktree(home, project, WATCHMAN)? == check
+        && setup::takes_folder(&agent, project, &check);
     let wiring = parts::wiring(home, who)?;
 
     let id_file = ours.join(format!("{who}.id"));

@@ -19,7 +19,27 @@ if words == ["--version"]:
     sys.exit(print("codex 0 (stand-in)"))
 if words == ["login", "status"]:
     sys.exit("Not logged in" if os.path.exists(os.path.join(HERE, "signed-out")) else 0)
+if words == ["doctor", "--json"]:
+    # What the real one, 0.180.0, prints of its sign-in. The file `provider` says what it's set up to use.
+    try:
+        provider = open(os.path.join(HERE, "provider")).read()
+    except FileNotFoundError:
+        provider = "openai"
+    if provider == "changed":
+        sys.exit(print("a report nobody here can read"))
+    auth = {"openai": {"status": "fail", "details": {}, "remediation": "Run codex login."},
+            "keyless": {"status": "fail", "details": {"model provider requires OpenAI auth": "false"},
+                        "remediation": "Set MINE_KEY for the active model provider."},
+            "ollama": {"status": "ok", "details": {"model provider requires OpenAI auth": "false"},
+                       "remediation": None}}[provider]
+    print(json.dumps({"schemaVersion": 1, "checks": {"auth.credentials": auth}}))
+    sys.exit(auth["status"] != "ok")
+sandbox = "read-only" if os.path.exists(os.path.join(HERE, "read-only")) else "workspace-write"
+if words[:1] == ["--add-dir"] and words[2:4] == ["debug", "prompt-input"]:
+    # It takes the option here and only says what the sandbox would be, as the real one does.
+    sys.exit(print(json.dumps([{"text": f"`sandbox_mode` is `{sandbox}`: ..."}])))
 
+other_folder = False
 resumed = words[:1] == ["resume"]
 session = str(uuid.uuid4())
 if resumed:
@@ -36,6 +56,9 @@ while words:
         into[last] = tomllib.loads("value = " + value)["value"]
     elif word == "--add-dir":
         words.pop(0)
+        other_folder = True
+        if sandbox == "read-only":
+            sys.exit("Error adding directories: Ignoring --add-dir because the effective permissions do not allow additional writable roots.")
     elif word == "--no-daemon":
         pass
     elif word.startswith("-"):
@@ -81,7 +104,7 @@ open(saved, "a").write("{}\n")
 start, end = "Read ", " and do what it says."
 line = rest[0]
 role = open(line[len(start):-len(end)]).read() if line.startswith(start) and line.endswith(end) else ""
-log("began", role=role, line=line, id=session, resumed=resumed, key=None, allowed=[])
+log("began", role=role, line=line, id=session, resumed=resumed, key=None, allowed=[], other_folder=other_folder)
 fire("Stop")
 
 to_do = os.path.join(HERE, f"{who}.do")
