@@ -79,7 +79,7 @@ an address works for one minute.
 | `rally status` | see what's running |
 | `rally view` | open the dashboard, while Rally is running |
 | `rally attach team-1` | show one agent's session in this terminal |
-| `rally setup` | change your answers. Sessions already open keep the old ones until `rally stop` and `rally` |
+| `rally setup` | change your answers, such as running the teams in the background. Sessions already open keep the old ones until `rally stop` and `rally` |
 | `rally key` | add, replace or remove an API key, from the next `rally stop` and `rally` |
 | `rally stop` | stop everything |
 | `rally restore` | list the ledger's backups |
