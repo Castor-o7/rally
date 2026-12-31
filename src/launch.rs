@@ -312,6 +312,12 @@ pub fn attach_named(home: &Home, who: Option<&str>) -> Result<(), String> {
     })
 }
 
+/// Whether any agent is running. Not being able to tell counts as none.
+pub fn agents_run(home: &Home) -> bool {
+    let sessions = Tmux::new(home).and_then(|tmux| tmux.sessions());
+    sessions.is_ok_and(|sessions| sessions.iter().any(|session| !session.dead))
+}
+
 /// The Watchman's `rally begin`: the rally in the ledger, then a terminal for each team.
 pub fn begin(
     home: &Home,
