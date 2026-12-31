@@ -266,7 +266,8 @@ fn teams(
                 })),
                 "running": running(&folded, local, roster),
                 "not_started": local["not_started"][&folded],
-                "waiting_for_you": waiting_for_you(&folded, local),
+                "waiting_for_you": waiting_for_you(&folded, local)["at_ms"],
+                "not_begun": waiting_for_you(&folded, local)["kind"] == crate::prompts::NOT_BEGUN,
             })
         })
         .collect()
@@ -301,7 +302,7 @@ fn running(name: &str, local: &Value, roster: &Value) -> Value {
     if there { json!(true) } else { Value::Null }
 }
 
-/// Since when `name` is stopped at a prompt for the person, or `null` when it isn't or nobody can say (RAL-330).
+/// The mark of `name`, stopped at a prompt for the person or not begun, or `null` when it isn't or nobody can say (RAL-330).
 fn waiting_for_you(name: &str, local: &Value) -> Value {
     local["agents"]
         .as_array()
@@ -312,9 +313,7 @@ fn waiting_for_you(name: &str, local: &Value) -> Value {
                 .as_str()
                 .is_some_and(|n| n.eq_ignore_ascii_case(name))
         })
-        .map_or(Value::Null, |agent| {
-            agent["waiting_for_you"]["at_ms"].clone()
-        })
+        .map_or(Value::Null, |agent| agent["waiting_for_you"].clone())
 }
 
 /// `check`: `fresh`, `late` while a rally is open, or `unknown`. After a rally closes nobody is asked
@@ -329,7 +328,8 @@ fn lamplighter(local: &Value, open: bool, now_ms: i64) -> Value {
     };
     json!({"running": running(LAMPLIGHTER, local, &Value::Null), "check": check, "at_ms": at_ms,
            "not_started": local["not_started"][LAMPLIGHTER],
-           "waiting_for_you": waiting_for_you(LAMPLIGHTER, local)})
+           "waiting_for_you": waiting_for_you(LAMPLIGHTER, local)["at_ms"],
+           "not_begun": waiting_for_you(LAMPLIGHTER, local)["kind"] == crate::prompts::NOT_BEGUN})
 }
 
 /// Rally's background parts by their own health now: `ok` is `null` when nobody can say, or when
@@ -582,6 +582,12 @@ mod tests {
                                       {"name": "team-2", "ok": true, "waiting_for_you": null}]});
         let got = drawn(&ledger(), &local, 0);
         assert_eq!(team(&got, "team-1")["waiting_for_you"], 5);
+        assert_eq!(team(&got, "team-1")["not_begun"], false);
+        let begins = json!({"agents": [{"name": "team-1", "ok": true,
+                                        "waiting_for_you": {"kind": "not_begun", "at_ms": 6}}]});
+        let begins = drawn(&ledger(), &begins, 0);
+        assert_eq!(team(&begins, "team-1")["not_begun"], true);
+        assert_eq!(team(&begins, "team-1")["waiting_for_you"], 6);
         assert_eq!(team(&got, "team-2")["waiting_for_you"], Value::Null);
         assert_eq!(got["lamplighter"]["waiting_for_you"], Value::Null);
     }

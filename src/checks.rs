@@ -191,11 +191,22 @@ fn tell_prompts(
     };
     let lines: Vec<String> = new
         .iter()
-        .map(|(who, _)| format!("{who} is waiting for the person: `rally attach {who}`"))
+        .map(|(who, mark)| {
+            if mark.not_begun() {
+                format!(
+                    "{who} was started and hasn't begun. Its agent may be asking the person something first, such as \
+                     to sign in or to trust the folder: `rally attach {who}`"
+                )
+            } else {
+                format!(
+                    "{who} is waiting for the person: `rally attach {who}`. Its agent has stopped at a question only \
+                     they can answer, such as a permission."
+                )
+            }
+        })
         .collect();
     let body = format!(
-        "{}\nIts agent has stopped at a question only the person can answer, such as a permission. Tell them now, \
-         with the command. Never answer it, and don't have another agent do it. Nobody is waiting for a reply.",
+        "{}\nTell them now, with the command. Never answer it, and don't have another agent do it. Nobody is waiting for a reply.",
         lines.join("\n")
     );
     match send(&to, &body) {
@@ -406,6 +417,16 @@ mod tests {
         assert!(told[0].contains("Never answer it"), "{told:?}");
         assert!(look(&team(0), 9 * PROMPT_MS, delivered).is_empty(), "once");
         assert_eq!(look(&team(1), 9 * PROMPT_MS, delivered).len(), 1, "another");
+        let begins = Mark {
+            kind: crate::prompts::NOT_BEGUN.into(),
+            at_ms: 2,
+        };
+        let told = look(&[("team-3".into(), begins)], 9 * PROMPT_MS, delivered);
+        assert!(
+            told[0].contains("team-3 was started and hasn't begun"),
+            "{told:?}"
+        );
+        assert!(told[0].contains("Never answer it"), "{told:?}");
         let own = vec![(WATCHMAN.to_owned(), mark(0))];
         assert!(look(&own, 9 * PROMPT_MS, delivered).is_empty());
     }

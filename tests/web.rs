@@ -1933,7 +1933,8 @@ fn a_team_not_started_yet_isn_t_drawn_as_one_that_stopped() {
                     item.classList.contains("off") || !!item.querySelector(".wrong")];
             }};
             return [look({{ running: null, not_started: "waiting" }}), look({{ running: false }}),
-                look({{ running: true, waiting_for_you: Date.now() - 200000 }})];
+                look({{ running: true, waiting_for_you: Date.now() - 200000 }}),
+                look({{ running: true, waiting_for_you: Date.now() - 200000, not_begun: true }})];
         }})()"##
         );
         let (ok, seen, stderr) = run_browser_env(
@@ -1950,7 +1951,11 @@ fn a_team_not_started_yet_isn_t_drawn_as_one_that_stopped() {
             json!([
                 ["Waiting for the Watchman to start it", false],
                 ["Not running", true],
-                ["Waiting for you, 3 min: rally attach team-1", false]
+                ["Waiting for you, 3 min: rally attach team-1", false],
+                [
+                    "Hasn't begun, may be asking you: rally attach team-1",
+                    false
+                ]
             ]),
             "{page}: {seen}"
         );

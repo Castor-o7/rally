@@ -602,12 +602,16 @@ fn a_no_to_the_trust_question_says_what_to_do() {
             std::thread::sleep(Duration::from_millis(50));
         }
     };
-    let rally = format!("{}; echo LEFT=$?", env!("CARGO_BIN_EXE_rally"));
+    // Each start says its own name when it ends: the one before can still be on the screen until `clear` has run.
+    let start = |name: &str| {
+        let rally = env!("CARGO_BIN_EXE_rally");
+        typed(&format!("clear; {rally}; echo LEFT-{name}=$?"));
+    };
     // Whether or not it calls a No an error.
     for status in ["1", "0"] {
         std::fs::write(trial.path("cc/no"), status).unwrap();
-        typed(&format!("clear; {rally}"));
-        let text = screen("LEFT=0");
+        start(status);
+        let text = screen(&format!("LEFT-{status}=0"));
         assert!(text.contains("choose Yes if you trust it"), "{text}");
         assert!(!text.contains("still running"), "{text}");
         let said = said(&trial.rally(&["status"]));
@@ -622,15 +626,15 @@ fn a_no_to_the_trust_question_says_what_to_do() {
     // Asked again, and stopped from elsewhere with the question still open: that isn't a No.
     std::fs::remove_file(trial.path("cc/no")).unwrap();
     std::fs::write(trial.path("cc/untrusted"), "").unwrap();
-    typed(&format!("clear; {rally}"));
+    start("stopped");
     trial.wait_for(&["watchman 1"]);
     assert!(trial.rally(&["stop"]).status.success());
-    let text = screen("LEFT=0");
+    let text = screen("LEFT-stopped=0");
     assert!(!text.contains("before it began"), "{text}");
 
     // And a Yes.
     std::fs::remove_file(trial.path("cc/untrusted")).unwrap();
-    typed(&format!("clear; {rally}"));
+    start("yes");
     trial.wait_for(&["lamplighter 0", "watchman 1"]);
 }
 
@@ -772,7 +776,51 @@ fn a_hidden_team_at_a_prompt_says_so() {
             .success()
     );
     trial.wait_for(&["lamplighter 0", "team-1 0", "watchman 1"]);
-    assert!(!mark.exists());
+    let kept = std::fs::read_to_string(&mark).unwrap();
+    assert!(kept.contains("not_begun"), "{kept}");
+}
+
+/// RAL-330: the trust question or a sign-in comes before any hook. This stand-in sits there and never runs one.
+#[test]
+fn a_team_that_never_begins_says_so() {
+    let trial = Trial::new();
+    trial.type_rally("one", "app");
+    trial.wait_for(&["lamplighter 0", "watchman 1"]);
+    std::fs::write(trial.path("cc/untrusted"), "").unwrap();
+    let begun = trial.rally(&["begin", "--teams-only", "--teams", "1"]);
+    assert!(begun.status.success(), "{}", said(&begun));
+    let wanted = "team-1 hasn't begun: it may be asking you something. `rally attach team-1`";
+    let status = said(&trial.rally(&["status"]));
+    assert!(!status.contains(wanted), "only starting: {status}");
+    let until = Instant::now() + Duration::from_secs(60);
+    let status = loop {
+        let status = said(&trial.rally(&["status"]));
+        if status.contains(wanted) {
+            break status;
+        }
+        assert!(Instant::now() < until, "{status}");
+        std::thread::sleep(Duration::from_millis(500));
+    };
+    assert!(status.contains("its session hasn't begun"), "{status}");
+    // The Watchman's hooks never ran either, but it has written its conversation: with hooks off nobody is told of it.
+    assert!(!status.contains("watchman hasn't begun"), "{status}");
+    // The person answers, and its session begins: Claude Code runs what Rally gave it for that.
+    let settings = std::fs::read(trial.path("h/parts/agents/team-1.settings.json")).unwrap();
+    let settings: serde_json::Value = serde_json::from_slice(&settings).unwrap();
+    let ours = settings["hooks"]["SessionStart"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap();
+    let hook = ours["hooks"][0]["command"].as_str().unwrap();
+    let ran = trial
+        .command("sh", "app")
+        .args(["-c", hook])
+        .output()
+        .unwrap();
+    assert!(ran.status.success(), "{}", said(&ran));
+    let status = said(&trial.rally(&["status"]));
+    assert!(!status.contains("team-1 hasn't begun"), "{status}");
 }
 
 /// An agent Rally knows nothing about, started by the person's own command.

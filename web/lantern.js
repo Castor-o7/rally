@@ -235,6 +235,7 @@ function wireRing(data, segments) {
 
 function teamWords(team) {
   if (team.running === false) return timed("Not running", null, "", "wrong");
+  if (team.waiting_for_you && team.not_begun) return timed("Hasn't begun, may be asking you: rally attach " + team.name, null, "", "you");
   if (team.waiting_for_you) return timed("Waiting for you, ", team.waiting_for_you, ": rally attach " + team.name, "you");
   const stopped = team.stopped;
   if (stopped && stopped.on_you) return timed("Waiting for you, ", stopped.at_ms, "", "you");
@@ -450,8 +451,8 @@ function drawLamplighter(data) {
   const open = data.phase === "open";
   const down = open ? data.teams.filter((team) => team.running === false) : [];
   const waiting = open ? data.teams.filter((team) => team.not_started) : [];
-  const asking = [...(open ? data.teams : []).filter((team) => team.waiting_for_you).map((team) => String(team.name)),
-    ...(lamp.waiting_for_you ? ["lamplighter"] : [])];
+  const asking = [...(open ? data.teams : []).filter((team) => team.waiting_for_you),
+    ...(lamp.waiting_for_you ? [{ name: "lamplighter", not_begun: lamp.not_begun }] : [])];
   const watch = data.watchman || {};
   const wrong = parts.ok === false || lamp.running === false || watch.running === false || down.length > 0;
   const flame = parts.ok === null && lamp.check === "unknown" ? "unknown"
@@ -463,7 +464,7 @@ function drawLamplighter(data) {
       : watch.not_started ? "Watchman is starting"
       : lamp.not_started === "starting" ? "Lamplighter is starting"
       : lamp.not_started ? "Lamplighter: not started yet"
-      : asking.length ? (asking.length === 1 ? asking[0] + " is waiting for you" : asking.length + " agents are waiting for you")
+      : asking.length ? (asking.length === 1 ? asking[0].name + (asking[0].not_begun ? " hasn't begun" : " is waiting for you") : asking.length + " agents are waiting for you")
       : waiting.length ? "Teams not started yet"
       : parts.ok ? "Everything is running" : "Lamplighter";
   // The team's own line says how to see it; the Lamplighter has none.

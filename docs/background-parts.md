@@ -43,7 +43,10 @@ Agents can run where you don't see them. When one stops at its agent's question,
 dashboard say "team-2 is waiting for you" and to type `rally attach team-2`. The `checks` part, which looks every minute,
 tells the Watchman once for each. Rally never answers such a question, and keeps only its kind and the time, not its words.
 
-It knows from Claude Code's own `Notification` hook, about ten seconds after the question appears. It won't see:
+If a session hasn't begun 30 seconds after Rally started it, they say that too, and that it may be asking you something, such as
+to sign in or to trust the folder. Rally can't see what it asks.
+
+It knows of a question from Claude Code's own `Notification` hook, about ten seconds after the question appears. It won't see:
 
 - a team that asks something in plain text and ends its turn. Its role tells it to use the inbox instead
 - anything, if your or your company's settings turn hooks off. Rally's messages don't reach the agents then either

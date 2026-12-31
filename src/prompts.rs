@@ -6,6 +6,9 @@
 //! finishes doesn't, since another may still be asking. After a Yes nothing says so until then, so a mark counts only
 //! while the agent's screen is still: one at work redraws it every second. Looking at a session redraws it too, and
 //! the mark counts again once that's over.
+//!
+//! No hook runs before a session begins, so nothing would tell of a sign-in or the trust question. Rally leaves a mark
+//! of its own as it starts an agent, and the session's start takes it away.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -22,6 +25,10 @@ pub const KINDS: [&str; 4] = [
     "elicitation_url_dialog",
     "agent_needs_input",
 ];
+/// Rally's own kind: started, and its session hasn't begun.
+pub const NOT_BEGUN: &str = "not_begun";
+/// How long a session may take to begin before that counts.
+const BEGIN_MS: i64 = 30_000;
 /// How long a screen is unchanged before its agent counts as stopped.
 const STILL_MS: i64 = 5_000;
 
@@ -35,7 +42,16 @@ pub struct Mark {
 impl Mark {
     /// Whether an agent started at `started_ms`, whose screen last changed at `active_ms`, is still stopped at it.
     pub fn holds(&self, started_ms: i64, active_ms: i64, now_ms: i64) -> bool {
-        self.at_ms >= started_ms && now_ms - active_ms >= STILL_MS
+        let stopped = if self.not_begun() {
+            now_ms - self.at_ms >= BEGIN_MS
+        } else {
+            now_ms - active_ms >= STILL_MS
+        };
+        self.at_ms >= started_ms && stopped
+    }
+
+    pub fn not_begun(&self) -> bool {
+        self.kind == NOT_BEGUN
     }
 }
 
@@ -98,6 +114,12 @@ pub fn read(home: &Home, who: &str) -> Option<Mark> {
     crate::view::read_json(&file(home, who)).ok().flatten()
 }
 
+/// Marks `who`, about to be started at `at_ms`, as not begun. It takes the place of any mark left from before.
+pub fn starting(home: &Home, who: &str, at_ms: i64) -> Result<(), String> {
+    let kind = NOT_BEGUN.to_owned();
+    crate::parts::write_whole(&file(home, who), &Mark { kind, at_ms })
+}
+
 /// A session that starts has nothing left from the one before.
 pub fn forget(home: &Home, who: &str) {
     let _ = std::fs::remove_file(file(home, who));
@@ -106,6 +128,20 @@ pub fn forget(home: &Home, who: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_session_that_hasnt_begun_counts_after_half_a_minute_whatever_its_screen_does() {
+        let mark = Mark {
+            kind: NOT_BEGUN.into(),
+            at_ms: 100_000,
+        };
+        assert!(!mark.holds(100_000, 100_000, 129_999), "only starting");
+        assert!(mark.holds(100_000, 130_000, 130_000));
+        assert!(
+            !mark.holds(100_001, 130_000, 130_000),
+            "an earlier session's"
+        );
+    }
 
     #[test]
     fn a_mark_holds_the_kind_and_the_time_and_no_words() {
