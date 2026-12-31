@@ -9,11 +9,11 @@ is, and `rally restart <part>` starts one again.
 | `messages` | Marshal, which carries messages between the agents |
 | `service` | The ledger's service |
 | `viewer` | The page that shows the ledger. Its pairing can tick off your inbox items and record your answers, and nothing else |
-| `digest` | Tells the Watchman what the teams record, within about a minute. Claude Code only: see below |
+| `digest` | Tells the Watchman what the teams record, within about a minute. Not every agent: see below |
 | `checks` | While a rally is open, tells the Watchman every 10 minutes and the Lamplighter every 15 that a check is due, unless they haven't read the last one. Wakes the Lamplighter early when memory or disk runs short. Claude Code only: see below |
 | `backups` | Copies the ledger each day |
 
-The messages from `digest` and `checks` reach Claude Code sessions only: see
+The messages from `digest` and `checks` reach Claude Code and Codex sessions, and wake only Claude Code's: see
 [When your agent can't be sent messages](#when-your-agent-cant-be-sent-messages).
 
 Everything is in `~/.rally`, or the folder `RALLY_HOME` names, and only your account can open it. The database listens on
@@ -29,8 +29,8 @@ Postgres, a Marshal or another Rally you already have, and touches none of them.
 ## When memory or disk runs short
 
 `rally status` says how much memory is available and how much disk is free, where Rally's data is and where the project
-is. While a rally is open, the `checks` part looks every minute and tells the Lamplighter, if it's a Claude Code
-session, once per shortage:
+is. While a rally is open, the `checks` part looks every minute and tells the Lamplighter, if its agent can be
+sent messages, once per shortage:
 
 - when less than a fifth of the memory has been available for two looks in a row
 - when less than 20 GB of disk has been free for two looks in a row, or the disk would be full within the hour at its
@@ -59,14 +59,15 @@ It knows of a question from Claude Code's own `Notification` hook, about ten sec
 
 After you answer No, a team that has stopped may go on saying it's waiting for you, until you tell it what to do.
 
-For another agent, Rally can't see any of this. For one with no window, `rally status` says so, with when it was last active.
+Codex tells of it through a hook of its own, once you've trusted Rally's hooks; nobody has tried that yet. For another
+agent, Rally can't see any of this. For one with no window, `rally status` says so, with when it was last active.
 
 ## When your agent can't be sent messages
 
 With an agent started by a command of your own, Rally's messages reach nobody: not the digest, not the word that a check is due,
 not the warning that memory or disk runs short, not word that a team is waiting for you. The parts still run and look. `rally status` marks them `NOT SENT` in place of
 `ok`, with what to ask the Watchman and the Lamplighter yourself, and a shortage it couldn't tell. The dashboard says it too.
-The same mark shows for an agent that gets messages but isn't woken by them.
+The same mark shows for an agent that gets messages but isn't woken by them, as Codex isn't yet.
 
 ## When the computer restarts
 
