@@ -34,8 +34,8 @@ This describes version 0.1.1.
 ## Install, run, remove
 
 Requirements: `git`, a project with at least one commit, and an agent program on `PATH`. The agents
-send code to their own model provider, and use that plan or API key. While a rally is open, the scheduled messages wake the
-Watchman every 10 minutes and the Lamplighter every 15, which uses it too.
+send code to their own model provider, and use that plan or API key. While a rally is open, the scheduled messages wake a
+Claude Code Watchman every 10 minutes and Lamplighter every 15, which uses it too.
 
 ```sh
 curl -fsSL https://github.com/Castor-o7/rally/releases/latest/download/install.sh | sh
@@ -90,6 +90,8 @@ service, messages ─────────────── Unix socket ─>
 | `backups` | `rally keep-backups` | – | Copies the ledger once a day and rotates logs over 5 MB |
 | tmux | tmux 3.8b | Unix socket | One session for each agent, on a server separate from the user's own |
 
+- **Messages from `digest` and `checks`** reach Claude Code sessions only. With another agent, the digest, the scheduled
+  checks and the warnings of short memory or disk reach nobody, and `rally status` still reports both processes as ok.
 - **Ports** are picked from those free at the first start, kept in `~/.rally/parts/parts.json`, and reused.
   The viewer's is the exception: it changes at every start, so a bookmark doesn't last.
 - **Starting again** finds what is running and starts only what isn't. A process counts as Rally's only if both its pid
@@ -244,7 +246,7 @@ Watchman runs `rally begin`.
 | | Claude Code | Another command |
 |---|---|---|
 | Started with | `claude --mcp-config … --settings … --append-system-prompt-file <role>` | The command from setup, with `{start}` replaced by a line naming the role file |
-| Receives messages, and is woken by them | Yes | No. The user has to prompt it |
+| Receives messages, and is woken by them | Yes | No, including the digest, the scheduled checks and the warnings. The user has to prompt it |
 | Continues its conversation after `rally stop` | Yes, with `--resume` | No. It starts a new one |
 | Stops at a permission prompt | Shown in `rally status` and on the dashboard, and sent to the Watchman | Not detected |
 | Sign-in checked before starting | Yes | No |
