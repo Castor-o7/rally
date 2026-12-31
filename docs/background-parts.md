@@ -9,13 +9,18 @@ is, and `rally restart <part>` starts one again.
 | `messages` | Marshal, which carries messages between the agents |
 | `service` | The ledger's service |
 | `viewer` | The page that shows the ledger. Its pairing can tick off your inbox items and record your answers, and nothing else |
-| `digest` | Tells the Watchman what the teams record, within about a minute |
-| `checks` | While a rally is open, tells the Watchman every 10 minutes and the Lamplighter every 15 that a check is due, unless they haven't read the last one. Wakes the Lamplighter early when memory or disk runs short |
+| `digest` | Tells the Watchman what the teams record, within about a minute. Claude Code only: see below |
+| `checks` | While a rally is open, tells the Watchman every 10 minutes and the Lamplighter every 15 that a check is due, unless they haven't read the last one. Wakes the Lamplighter early when memory or disk runs short. Claude Code only: see below |
 | `backups` | Copies the ledger each day |
 
+The messages from `digest` and `checks` reach Claude Code sessions only. With another agent, nobody gets them: not the digest,
+the checks that are due, the warnings of short memory or disk, or word that a team is waiting for you. `rally status` still
+says both parts are ok.
+
 Everything is in `~/.rally`, or the folder `RALLY_HOME` names, and only your account can open it. The database listens on
-no port, only on a socket there. The others listen on this computer alone, on ports that were free, and keep them. So
-Rally can run beside a Postgres, a Marshal or another Rally you already have, and touches none of them.
+no port, only on a socket there. The others listen on this computer alone, on ports that were free. They keep them
+while they stay free, except the viewer, which takes a new one at each start. So Rally can run beside a
+Postgres, a Marshal or another Rally you already have, and touches none of them.
 
 - `parts/`: the data, the pairings and `parts.json`, which says what's running
 - `logs/`: a log for each part. One that passes 5 MB is moved to `<part>.log.1`, in place of the one before, so each
@@ -24,18 +29,19 @@ Rally can run beside a Postgres, a Marshal or another Rally you already have, an
 
 ## When memory or disk runs short
 
-`rally status` says how much memory is available and how much disk is free, where Rally's data is and where the project is.
-While a rally is open, the `checks` part looks every minute and tells the Lamplighter, once per shortage:
+`rally status` says how much memory is available and how much disk is free, where Rally's data is and where the project
+is. While a rally is open, the `checks` part looks every minute and tells the Lamplighter, if it's a Claude Code
+session, once per shortage:
 
 - when less than a fifth of the memory has been available for two looks in a row
-- when less than 20 GB of disk has been free for two looks in a row, or the disk would be full within the hour at its rate over the last
-  10 to 20 minutes
-- when the kernel has stopped a program for lack of memory. Linux counts every program on the computer, those that reached a limit
-  of their own too, and doesn't say which it was
+- when less than 20 GB of disk has been free for two looks in a row, or the disk would be full within the hour at its
+  rate over the last 10 to 20 minutes
+- when the kernel has stopped a program for lack of memory. Linux counts every program on the computer, those that
+  reached a limit of their own too, and doesn't say which it was
 
-It tells again when only half as much is left, or when it happens again after there was enough for 15 minutes. A restart of the
-part doesn't start this over. It only says what it measured: Rally stops and deletes nothing by itself. On a Mac it measures disk
-alone.
+It tells again when only half as much is left, or when it happens again after there was enough for 15 minutes. A restart
+of the part doesn't start this over. It only says what it measured: Rally stops and deletes nothing by itself. On a Mac
+it measures disk alone.
 
 ## When an agent needs you
 
@@ -74,7 +80,8 @@ The ones that came with it: `lib/rally/postgres/bin` and `lib/rally/marshal`, be
 ## Backups
 
 The ledger is copied once a day while Rally runs, and at `rally stop`. The last 7 days with a backup are kept. Each one
-carries on from the one before and is checked as it's made, so a ledger that lost records can't replace a good backup.
+carries on from the one before and is checked as it's made, so a ledger that lost records can't replace a good backup. If the
+newest backup can't be read, the next one starts from the first record, with nothing to compare it with.
 
 They're on the same disk as the ledger. Copy `~/.rally/backups` somewhere else to be safe from losing the computer. The
 messages between agents aren't in them.
@@ -90,6 +97,7 @@ Nothing changes until the backup is restored into a new database and checked the
 the list as `before-` and the time, so the same command goes back to it. If Rally can't read what you had, it's kept as a
 database beside the restored one instead. These are never deleted for you.
 
-An agent can't do this on its own: Claude Code asks you first, whatever you said to `rally setup`.
+`rally setup` never lets an agent do this unasked. Whether it asks you is then up to that agent's own settings, Claude
+Code's included.
 
 On a new computer, copy the backups into `~/.rally/backups`, or give `--from` the folder of one.
