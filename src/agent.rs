@@ -4,6 +4,7 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::home::{HOME_ENV, Home};
@@ -22,6 +23,40 @@ pub enum Agent {
     /// Started by the person's own command, one word each. Rally can open it and nothing more: it
     /// can't send it messages, resume its conversation or tell whether it's signed in.
     Other(Vec<String>),
+}
+
+/// What Rally relies on an agent for, each apart from the others (RAL-345). What one can't do is said where the
+/// person looks, and never passed over.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Can {
+    /// Be sent a message, which it has at its next step at the latest.
+    pub receive: bool,
+    /// Begin a turn for a message that comes while it's idle.
+    pub wake: bool,
+    /// Go on with an earlier conversation.
+    pub resume: bool,
+    /// Tell Rally that its session has begun.
+    pub say_begun: bool,
+    /// Tell Rally that it has stopped at a question only the person can answer.
+    pub say_waiting: bool,
+}
+
+impl Can {
+    pub const ALL: Self = Self {
+        receive: true,
+        wake: true,
+        resume: true,
+        say_begun: true,
+        say_waiting: true,
+    };
+    pub const NONE: Self = Self {
+        receive: false,
+        wake: false,
+        resume: false,
+        say_begun: false,
+        say_waiting: false,
+    };
 }
 
 /// Rally's own Marshal, as an agent's session reaches it.
@@ -95,11 +130,10 @@ impl Agent {
         }
     }
 
-    /// Whether Rally can send it messages, which also wake it.
-    pub fn hears(&self) -> bool {
+    pub fn can(&self) -> Can {
         match self {
-            Self::Claude => true,
-            Self::Other(_) => false,
+            Self::Claude => Can::ALL,
+            Self::Other(_) => Can::NONE,
         }
     }
 

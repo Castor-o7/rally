@@ -99,7 +99,8 @@ service, messages ─────────────── Unix socket ─>
 | tmux | tmux 3.8b | Unix socket | One session for each agent, on a server separate from the user's own |
 
 - **Messages from `digest` and `checks`** reach Claude Code sessions only. With another agent, the digest, the scheduled
-  checks and the warnings of short memory or disk reach nobody, and `rally status` still reports both processes as ok.
+  checks and the warnings of short memory or disk reach nobody. `rally status` marks both processes `NOT SENT`, says what
+  to ask the Watchman and the Lamplighter instead, and shows a shortage nobody was told of. The dashboard says it too.
 - **Ports** are picked from those free at the first start, kept in `~/.rally/parts/parts.json`, and reused.
   The viewer's is the exception: it changes at every start, so a bookmark doesn't last.
 - **Starting again** finds what is running and starts only what isn't. A process counts as Rally's only if both its pid
@@ -254,7 +255,7 @@ Watchman runs `rally begin`.
 | | Claude Code | Another command |
 |---|---|---|
 | Started with | `claude --mcp-config … --settings … --append-system-prompt-file <role>` | The command from setup, with `{start}` replaced by a line naming the role file |
-| Receives messages, and is woken by them | Yes | No, including the digest, the scheduled checks and the warnings. The user has to prompt it |
+| Receives messages, and is woken by them | Yes | No, including the digest, the scheduled checks and the warnings. `rally status` says so, and the user has to prompt it |
 | Continues its conversation after `rally stop` | Yes, with `--resume` | No. It starts a new one |
 | Stops at a permission prompt | Shown in `rally status` and on the dashboard, and sent to the Watchman | Not detected |
 | Sign-in checked before starting | Yes | No |

@@ -424,7 +424,7 @@ function drawLamplighter(data) {
   const watch = data.watchman || {};
   const wrong = parts.ok === false || lamp.running === false || watch.running === false || down.length > 0;
   const flame = parts.ok === null && lamp.check === "unknown" ? "unknown"
-    : parts.ok && !wrong && lamp.check === "fresh" && lamp.running !== false && !lamp.not_started ? "lit" : "low";
+    : parts.ok && !wrong && !parts.unsent && lamp.check === "fresh" && lamp.running !== false && !lamp.not_started ? "lit" : "low";
   const words = lamp.running === false ? "Lamplighter isn't running"
     : parts.ok === false ? (parts.shown ? parts.shown[0] : parts.stopped.join(", ") + " stopped")
       : watch.running === false ? "Watchman isn't running"
@@ -434,6 +434,7 @@ function drawLamplighter(data) {
       : lamp.not_started ? "Lamplighter: not started yet"
       : asking.length ? (asking.length === 1 ? asking[0].name + (asking[0].not_begun ? " hasn't begun" : " needs input") : asking.length + " agents need input")
       : waiting.length ? "Teams not started yet"
+      : parts.unsent ? parts.unsent[0]
       : parts.ok ? "All services running" : "Lamplighter";
   // The team's own line says how to see it; the Lamplighter has none.
   const attach = asking.length && !wrong && lamp.waiting_for_you ? h("small", "", "rally attach lamplighter") : null;
@@ -441,6 +442,7 @@ function drawLamplighter(data) {
   const check = attach || (parts.shown && lamp.running !== false ? h("small", "", parts.shown[1])
     : lamp.not_started === "waiting" ? h("small", "", "The Watchman may be waiting for input")
     : lamp.not_started ? null
+    : parts.unsent && words === parts.unsent[0] ? h("small", "", parts.unsent[1])
     : lamp.check === "unknown" ? timed(parts.ok === null ? "Not known" : lamp.running === false ? "Run rally in a terminal" : "No Lamplighter check yet", null, "")
     : timed("Lamplighter check ", lamp.at_ms, lamp.check === "late" ? " ago, late" : " ago", lamp.check === "late" ? "wrong" : ""));
   box.replaceChildren(lampDot(wrong ? "wrong" : flame),

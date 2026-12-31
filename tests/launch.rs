@@ -895,6 +895,13 @@ fn another_agent_runs_every_role_from_its_own_command() {
         assert!(out.status.success(), "{}", said(&out));
         assert!(!said(&out).contains(key), "{what:?}");
     }
+    // What Rally sends by itself reaches nobody, and no part says it's well (RAL-345).
+    let words = said(&trial.rally(&["status"]));
+    let digest = words.lines().find(|l| l.trim_start().starts_with("digest"));
+    assert!(
+        digest.is_some_and(|l| l.contains("NOT SENT: the Watchman's agent can't be sent messages")),
+        "{words}"
+    );
     // No address to write to, and a stop and start begins afresh with the same words.
     let status = said(&trial.rally(&["status", "--json"]));
     let status: serde_json::Value = serde_json::from_str(&status).unwrap();

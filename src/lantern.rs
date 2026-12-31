@@ -356,7 +356,12 @@ fn parts(local: &Value) -> Value {
             .as_array()
             .filter(|_| part["ok"] != json!(true))
     });
-    json!({"ok": stopped.is_empty(), "stopped": stopped, "shown": shown})
+    let unsent = parts
+        .iter()
+        .filter_map(|part| part["unsent"].as_array())
+        // `checks` comes after `digest`, and has the more pressing words.
+        .next_back();
+    json!({"ok": stopped.is_empty(), "stopped": stopped, "shown": shown, "unsent": unsent})
 }
 
 /// What waits on the person, in the inbox's own order: urgent first, then oldest.
@@ -547,7 +552,7 @@ mod tests {
         let got = drawn(&ledger(), &local, MINUTE);
         assert_eq!(
             got["parts"],
-            json!({"ok": false, "stopped": ["ledger"], "shown": null})
+            json!({"ok": false, "stopped": ["ledger"], "shown": null, "unsent": null})
         );
         let words = json!([
             "Rally's key for messages isn't accepted",
@@ -558,6 +563,15 @@ mod tests {
         let shown = drawn(&ledger(), &refused, 0);
         assert_eq!(shown["parts"]["shown"], words);
         assert!(!shown.to_string().contains("secret path"));
+        // RAL-345: these run, and what they send reaches nobody. The later one's words are the more pressing.
+        let unsent = json!({"agents": [], "parts": [
+            {"name": "digest", "ok": true, "detail": "long", "unsent": ["a", "b"]},
+            {"name": "checks", "ok": true, "detail": "long", "unsent": ["c", "d"]}]});
+        let unsent = &drawn(&ledger(), &unsent, 0)["parts"];
+        assert_eq!(
+            (&unsent["ok"], &unsent["unsent"]),
+            (&json!(true), &json!(["c", "d"]))
+        );
         assert_eq!(got["lamplighter"]["check"], "fresh");
         assert_eq!(team(&got, "team-1")["running"], true);
         assert_eq!(team(&got, "team-2")["running"], false);

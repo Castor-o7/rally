@@ -13,9 +13,8 @@ is, and `rally restart <part>` starts one again.
 | `checks` | While a rally is open, tells the Watchman every 10 minutes and the Lamplighter every 15 that a check is due, unless they haven't read the last one. Wakes the Lamplighter early when memory or disk runs short. Claude Code only: see below |
 | `backups` | Copies the ledger each day |
 
-The messages from `digest` and `checks` reach Claude Code sessions only. With another agent, nobody gets them: not the digest,
-the checks that are due, the warnings of short memory or disk, or word that a team is waiting for you. `rally status` still
-says both parts are ok.
+The messages from `digest` and `checks` reach Claude Code sessions only: see
+[When your agent can't be sent messages](#when-your-agent-cant-be-sent-messages).
 
 Everything is in `~/.rally`, or the folder `RALLY_HOME` names, and only your account can open it. The database listens on
 no port, only on a socket there. The others listen on this computer alone, on ports that were free. They keep them
@@ -61,6 +60,13 @@ It knows of a question from Claude Code's own `Notification` hook, about ten sec
 After you answer No, a team that has stopped may go on saying it's waiting for you, until you tell it what to do.
 
 For another agent, Rally can't see any of this. For one with no window, `rally status` says so, with when it was last active.
+
+## When your agent can't be sent messages
+
+With an agent started by a command of your own, Rally's messages reach nobody: not the digest, not the word that a check is due,
+not the warning that memory or disk runs short, not word that a team is waiting for you. The parts still run and look. `rally status` marks them `NOT SENT` in place of
+`ok`, with what to ask the Watchman and the Lamplighter yourself, and a shortage it couldn't tell. The dashboard says it too.
+The same mark shows for an agent that gets messages but isn't woken by them.
 
 ## When the computer restarts
 
