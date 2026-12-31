@@ -55,7 +55,7 @@ fn out(text: std::fmt::Arguments) {
     }
 }
 
-/// A ledger of progress for a team of agents.
+/// Rally runs a team of coding agents on your project, and shows you how the work is going.
 #[derive(Parser)]
 #[command(version = rally::version())]
 struct Cli {
@@ -1437,10 +1437,34 @@ fn without_story_numbers(text: &str) -> String {
     out + rest
 }
 
-/// `command` and its subcommands, with no story numbers in their help.
+/// `text` with Rally's own documents, such as `docs/wake.md`, as links: a download has none of them
+/// (RAL-322). They're at this program's own commit, so that they fit it, or on main when it has none.
+/// `docs/roadmap.md` stays, since it's the person's own.
+fn with_doc_links(text: &str) -> String {
+    let at = rally::COMMIT.get(..12).unwrap_or("main");
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(start) = rest.find("docs/") {
+        let name = &rest[start + 5..];
+        let end = name
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
+            .unwrap_or(name.len());
+        out.push_str(&rest[..start]);
+        if end > 0 && name[end..].starts_with(".md") && &name[..end] != "roadmap" {
+            out.push_str("https://github.com/Castor-o7/rally/blob/");
+            out.push_str(at);
+            out.push('/');
+        }
+        out.push_str("docs/");
+        rest = name;
+    }
+    out + rest
+}
+
+/// `command` and its subcommands, with no story numbers in their help, and links to the documents.
 fn plain_help(mut command: clap::Command) -> clap::Command {
     let plain = |text: Option<&clap::builder::StyledStr>| {
-        text.map(|text| without_story_numbers(&text.to_string()))
+        text.map(|text| with_doc_links(&without_story_numbers(&text.to_string())))
     };
     if let Some(about) = plain(command.get_about()) {
         command = command.about(about);
@@ -1479,13 +1503,64 @@ Rally needs a terminal of its own, and there isn't one here. Nothing was started
 Open a terminal, go to your project's folder and type: rally
 
 These work here too, except those marked *, which ask questions and need a terminal:
-  rally status   what's running
-  rally view     open the dashboard
+  rally status   see what's running
+  rally view     open the dashboard, while Rally is running
   rally stop     stop Rally; everything recorded is kept
   rally setup *  choose the agent, the number of teams and more
   rally key *    add, replace or remove an API key
-  rally --help   everything else
+  rally --help   the other everyday commands, and how to list them all
 ";
+
+/// What `rally --help` says (RAL-322): what a person types. `rally --help --all` has the rest.
+const EVERYDAY_HELP: &str = "\
+Rally runs a team of coding agents on your project, and shows you how the work is going.
+
+To start, go to your project's folder in a terminal and type: rally
+
+Every day:
+  rally                start Rally, or come back to it
+  rally status         see what's running
+  rally view           open the dashboard, while Rally is running
+  rally attach team-1  show one agent's session in this terminal
+  rally stop           stop Rally; everything recorded is kept
+
+Now and then:
+  rally setup          choose the agent, the number of teams and more
+  rally key            add, replace or remove an API key
+  rally restart        restart one background part, if `rally status` shows it failing
+  rally restore        list the ledger's backups, or go back to one
+
+  rally <command> --help   more about one command
+  rally --help --all       every command, including those the agents use
+";
+
+/// The commands [`EVERYDAY_HELP`] names. Options for writing to the ledger mean nothing to them.
+const EVERYDAY: [&str; 8] = [
+    "status", "view", "attach", "stop", "setup", "key", "restart", "restore",
+];
+
+/// Whether the words after `rally` ask for the help of every command: `--help --all`, or `help --all`.
+fn asks_for_all_help(words: &[std::ffi::OsString]) -> bool {
+    let all = |word: &std::ffi::OsString| word == "--all";
+    let help = |word: &std::ffi::OsString| word == "--help" || word == "-h" || word == "help";
+    words.iter().any(all)
+        && words.iter().any(help)
+        && words.iter().all(|word| all(word) || help(word))
+}
+
+/// Rally's commands, as its help shows them.
+fn commands() -> clap::Command {
+    let mut command = plain_help(Cli::command());
+    let global: Vec<_> = command
+        .get_arguments()
+        .filter(|arg| arg.is_global_set())
+        .map(|arg| arg.clone().hide(true))
+        .collect();
+    for name in EVERYDAY {
+        command = command.mut_subcommand(name, |sub| sub.args(&global));
+    }
+    command
+}
 
 /// The commands about Rally on this computer (RAL-273), or `None` when it's another one.
 fn launcher(command: Option<&Command>, with_db: bool) -> Option<Result<(), String>> {
@@ -1574,16 +1649,24 @@ fn launcher(command: Option<&Command>, with_db: bool) -> Option<Result<(), Strin
 }
 
 fn main() -> ExitCode {
-    let mut help = plain_help(Cli::command());
-    let mut cli =
-        Cli::from_arg_matches(&help.clone().get_matches()).unwrap_or_else(|error| error.exit());
-    // Alone, and typed by a person: anything else without a command gets the help, as it did.
-    if cli.command.is_none() && std::env::args_os().len() == 1 && !rally::launch::at_a_terminal() {
+    let words: Vec<_> = std::env::args_os().skip(1).collect();
+    let commands = commands();
+    if asks_for_all_help(&words) {
+        println!(
+            "{}",
+            commands.clone().render_long_help().to_string().trim_end()
+        );
+        return ExitCode::SUCCESS;
+    }
+    let matches = commands.override_help(EVERYDAY_HELP).get_matches();
+    let mut cli = Cli::from_arg_matches(&matches).unwrap_or_else(|error| error.exit());
+    // Alone, and typed by a person: anything else without a command is a mistake.
+    if cli.command.is_none() && words.is_empty() && !rally::launch::at_a_terminal() {
         eprint!("{NO_TERMINAL}");
         std::process::exit(2);
     }
-    if cli.command.is_none() && std::env::args_os().len() > 1 {
-        eprintln!("{}", help.render_help());
+    if cli.command.is_none() && !words.is_empty() {
+        eprintln!("rally: that has options but no command. `rally --help` lists the commands");
         return ExitCode::from(2);
     }
     if let Some(done) = launcher(cli.command.as_ref(), cli.ledger.db.is_some()) {
@@ -7619,8 +7702,20 @@ mod tests {
             without_story_numbers("Reads it (RAL-7, RAL-164a), as `x (y)` does (MAR-5)."),
             "Reads it, as `x (y)` does."
         );
+        let at = rally::COMMIT.get(..12).unwrap_or("main");
+        assert_eq!(
+            with_doc_links(
+                "See docs/wake.md and docs/wait-green.md. Not docs/roadmap.md or docs/."
+            ),
+            format!(
+                "See https://github.com/Castor-o7/rally/blob/{at}/docs/wake.md and \
+                 https://github.com/Castor-o7/rally/blob/{at}/docs/wait-green.md. Not docs/roadmap.md or docs/."
+            )
+        );
         fn check(command: &mut clap::Command, path: &str) {
+            // Its documents are the one thing that's still there.
             let help = command.render_long_help().to_string();
+            let help = help.replace("https://github.com/Castor-o7/rally/blob/", "");
             for ours in ["(RAL-", "Castor", "Murph", "muster of", "0xF"] {
                 assert!(!help.contains(ours), "{path}: {ours} in {help}");
             }
