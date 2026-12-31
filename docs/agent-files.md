@@ -24,7 +24,7 @@ is refused.
 
 - **In `arguments`:** `{who}`, `{role}` (the role file), `{read_role}` (a line that says to read it, at a fresh start), `{line}` (what the
   agent is told first), `{file:<slot>}` (a file written for the session), `{setting:<slot>}`, and some that are there only at
-  times: `{other_folder}`, `{new_id}` at a fresh start, and `{resumed_id}` and `{resumed_line}` (`{line}`, then) when a
+  times: `{other_folder}`, `{new_other_folder}` and `{new_id}` at a fresh start, and `{resumed_id}` and `{resumed_line}` (`{line}`, then) when a
   conversation goes on.
 - **In files:** `{who}`, `{home}`, `{keys}` (the folder of API keys), `{rally}`, `{shim}` and `{hooks}` (Marshal's program
   and address), `{mark}` (the file that says the agent is waiting for the person), `{waiting_kinds}`, and the file's own
