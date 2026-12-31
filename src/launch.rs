@@ -247,24 +247,27 @@ pub fn start(home: &Home) -> Result<(), String> {
     }
     let shown = attach(home, WATCHMAN);
     if first && ended_before_it_began(home)? {
-        println!("\n{NOT_BEGUN}");
+        println!("\n{}", not_begun(&settings.agent_of(WATCHMAN)?));
         return Ok(());
     }
     shown
 }
 
 /// Rally can't see what was chosen, or whether anything was asked.
-const NOT_BEGUN: &str = "The Watchman closed before it began. If Claude Code asked whether you trust this folder, its \
-                         first choice is No, which closes it.\n\
-                         Type `rally` to be asked again, and choose Yes if you trust it.\n\
-                         If it closed for another reason, `rally attach watchman` may still show its last screen. \
-                         `rally stop` ends what Rally left running.";
+fn not_begun(agent: &Agent) -> String {
+    let refused = agent.may_have_been_refused().unwrap_or_default();
+    format!(
+        "The Watchman closed before it began. {refused}\n\
+         If it closed for another reason, `rally attach watchman` may still show its last screen. \
+         `rally stop` ends what Rally left running."
+    )
+}
 
 /// Whether the Watchman's agent, which may ask to trust the folder first, has yet to begin its conversation.
 fn yet_to_begin(home: &Home) -> bool {
     let agent = Settings::load(home).map(Option::unwrap_or_default);
     agent
-        .and_then(|settings| settings.agent())
+        .and_then(|settings| settings.agent_of(WATCHMAN))
         .is_ok_and(|agent| {
             agent.asks_to_trust()
                 && !address(home, WATCHMAN).is_some_and(|id| agent.has_conversation(&id))
@@ -295,7 +298,7 @@ fn ended_before_it_began(home: &Home) -> Result<bool, String> {
 /// Starts the Lamplighter, and its window, once the Watchman's conversation has begun. `false`: it
 /// hasn't yet.
 fn light(home: &Home, settings: &Settings, project: &Path) -> Result<bool, String> {
-    let agent = settings.agent()?;
+    let agent = settings.agent_of(WATCHMAN)?;
     let id = home
         .sessions()?
         .join(slug(project))
@@ -482,7 +485,7 @@ fn stopped_at(home: &Home, session: &Session, now_ms: i64) -> Option<prompts::Ma
             .ok()
             .flatten()
             .unwrap_or_default()
-            .agent()
+            .agent_of(&session.name)
             .ok();
         agent
             .zip(address(home, &session.name))
@@ -540,11 +543,14 @@ fn no_older_sessions(home: &Home, tmux: &Tmux) -> Result<(), String> {
 /// What is running, for `rally status`.
 pub fn status(home: &Home) -> Result<Value, String> {
     let sessions = Tmux::new(home)?.sessions()?;
+    let settings = Settings::load(home).ok().map(Option::unwrap_or_default);
+    let to_begin_again = |who: &str| settings.as_ref()?.agent_of(who).ok()?.to_begin_again();
     let agents: Vec<Value> = sessions
         .iter()
         .map(|s| {
             json!({"name": s.name, "ok": !s.dead,
                    "never_began": s.dead && s.name == WATCHMAN && yet_to_begin(home),
+                   "to_begin_again": to_begin_again(&s.name),
                    "waiting_for_you": stopped_at(home, s, now_ms()),
                    "prompts_seen": started_as(home, &s.name).can().say_waiting,
                    "on_a_screen": s.shown,
@@ -620,8 +626,7 @@ pub fn status_words(status: &Value) -> String {
                 "ended with an error; `rally begin --teams-only --teams {teams}` starts it again"
             ),
             (false, _) if agent["never_began"] == json!(true) => {
-                "closed before it began; type `rally`, and choose Yes if Claude Code asks and you trust the folder"
-                    .to_owned()
+                format!("closed before it began; {}", text(&agent["to_begin_again"]))
             }
             (false, _) => "ended with an error; `rally` starts it again".to_owned(),
             (true, true) => "running, on a screen".to_owned(),
@@ -747,7 +752,7 @@ fn ensure(home: &Home, tmux: &Tmux, project: &Path, who: &str) -> Result<bool, S
         tmux.run(&["kill-session", "-t", &format!("={who}")])?;
     }
     let settings = Settings::load(home)?.unwrap_or_default();
-    let agent = settings.agent()?;
+    let agent = settings.agent_of(who)?;
     let can = agent.can();
     let program = agent.find()?;
     let ours = home.sessions()?.join(slug(project));
@@ -759,8 +764,7 @@ fn ensure(home: &Home, tmux: &Tmux, project: &Path, who: &str) -> Result<bool, S
     };
     let role = ours.join(format!("{who}.md"));
     let check = home.worktrees()?.join(slug(project)).join(WATCHMAN);
-    // Claude Code takes a worktree of a trusted project without a word, and asks about any other
-    // folder. So it's named only once it is one: with no commit yet, from the next start on.
+    // Agents take a worktree of a trusted project without a word, and ask about any other folder. So it's named only once it is one: with no commit yet, from the next start on.
     let has_checkout = who == WATCHMAN
         && git(project, &["rev-parse", "--verify", "--quiet", "HEAD"]).is_ok()
         && worktree(home, project, WATCHMAN)? == check;
@@ -837,11 +841,13 @@ fn ensure(home: &Home, tmux: &Tmux, project: &Path, who: &str) -> Result<bool, S
             run.args(["-u", name]);
         }
     }
-    if let (Agent::Other(_), Some(variable)) = (&agent, &settings.agent_key_variable) {
+    if let Agent::Own(own) = &agent
+        && let Some(variable) = &own.key_variable
+    {
         // This reads the key and becomes the agent: on tmux's own command line others could see it.
         let rally = std::env::current_exe().map_err(|why| why.to_string())?;
         run.arg(rally)
-            .args(["with-key", agent.key_name(), variable, "--"]);
+            .args(["with-key", &own.key_name, variable, "--"]);
     }
     run.arg(program).args(agent.arguments(&Start {
         who,

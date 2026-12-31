@@ -3830,6 +3830,7 @@ dependencies = [
  "tao",
  "tempfile",
  "tokio",
+ "toml",
  "ureq",
  "uuid",
  "wry",

@@ -1,0 +1,146 @@
+# Everything Rally knows about Claude Code. What each part means is in docs/agent-files.md.
+
+name = "Claude Code"
+program = "claude"
+install_from = "https://claude.com/claude-code"
+# What it's paid with when the person is signed in.
+plan = "your Claude plan"
+# It ties a program to the session it was started from, so a session of Rally's own starts without it. The person's own
+# choices, such as CLAUDE_CONFIG_DIR or a sign-in token, aren't here.
+session_variables = [
+  "CLAUDECODE",
+  "CLAUDE_PID",
+  "CLAUDE_EFFORT",
+  "CLAUDE_CODE_ENTRYPOINT",
+  "CLAUDE_CODE_EXECPATH",
+  "CLAUDE_CODE_SSE_PORT",
+  "CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS",
+  "CLAUDE_CODE_SESSION_*",
+  "CLAUDE_CODE_CHILD_*",
+  "CLAUDE_CODE_MESSAGING_*",
+]
+arguments = [
+  ["--mcp-config", "{file:mcp}"], # First: it takes every word up to the next option.
+  ["--settings", "{file:settings}"],
+  ["--add-dir", "{other_folder}"],
+  ["--name", "{who}"],
+  ["--resume", "{resumed_id}"],
+  ["--session-id", "{new_id}"],
+  ["--append-system-prompt-file", "{role}"],
+  ["{line}"],
+]
+
+[can]
+receive = true
+wake = true
+resume = true
+say_begun = true
+say_waiting = true
+
+[trust]
+to_refuse = "its first choice is No, which closes it"
+to_accept = "choose Yes"
+
+[sign_in]
+check = ["auth", "status", "--json"]
+field = "loggedIn"
+
+[key]
+# It uses this one before any other, ours included.
+variable = "ANTHROPIC_API_KEY"
+
+[conversations]
+folder = "~/.claude"
+folder_variable = "CLAUDE_CONFIG_DIR"
+saved = "projects/*/{id}.jsonl"
+
+# Its `Notification` hook tells of a prompt about six seconds after the last key, and can't answer it.
+[waiting]
+field = "notification_type"
+kinds = ["permission_prompt", "elicitation_dialog", "elicitation_url_dialog", "agent_needs_input"]
+
+[commands]
+alone = "Bash(rally {command})"
+with_more = "Bash(rally {command} *)"
+
+# Marshal's plugin, if the person has it, would put this agent on their own Marshal as well.
+[own_marshal]
+file = "settings.json"
+at = "enabledPlugins"
+starts = "marshal-shim@"
+
+[words]
+marshal = "RALLY_HOME={sh:home} MARSHAL_BASE_URL={sh:hooks} {sh:rally} marshal-shim {sh:shim} claude-hook"
+quietly = ">/dev/null 2>&1 || true"
+
+# The first command reads the token and becomes the shim: in this file, or in the session, more could read it. The
+# shim's settings are set for the shim alone, so the agent's git and gh keep the person's.
+[[file]]
+slot = "mcp"
+name = "{who}.mcp.json"
+json = '''
+{"mcpServers": {"marshal": {
+  "command": "{rally}",
+  "args": ["marshal-shim", "{shim}"],
+  "env": {"RALLY_HOME": "{home}", "MARSHAL_BASE_URL": "{hooks}"}
+}}}
+'''
+
+# The same hooks as Marshal's own plugin, run by the shim we brought, and those that keep the mark of a prompt. The
+# marks' own say nothing, never fail and are never waited for, so nothing wrong there can disturb the agent. The deny
+# rules are against printing the key by the way.
+[[file]]
+slot = "settings"
+name = "{who}.settings.json"
+json = '''
+{
+  "hooks": {
+    "SessionStart": [
+      {"hooks": [
+        {"type": "command", "timeout": 10, "command": "{marshal} session-start"},
+        {"type": "command", "asyncRewake": true, "timeout": 2592000, "command": "{marshal} wait"}
+      ]},
+      {"hooks": [{"type": "command", "async": true, "timeout": 10, "command": "rm -f {sh:mark} {quietly}"}]}
+    ],
+    "Stop": [
+      {"hooks": [{"type": "command", "asyncRewake": true, "timeout": 2592000, "command": "{marshal} wait"}]},
+      {"hooks": [{"type": "command", "async": true, "timeout": 10, "command": "rm -f {sh:mark} {quietly}"}]}
+    ],
+    "StopFailure": [
+      {"hooks": [{"type": "command", "timeout": 10, "command": "{marshal} stop-failure"}]},
+      {"hooks": [{"type": "command", "async": true, "timeout": 10, "command": "rm -f {sh:mark} {quietly}"}]}
+    ],
+    "UserPromptSubmit": [
+      {"hooks": [{"type": "command", "timeout": 10, "command": "{marshal} prompt-submit"}]},
+      {"hooks": [{"type": "command", "async": true, "timeout": 10, "command": "rm -f {sh:mark} {quietly}"}]}
+    ],
+    "PostToolUse": [
+      {"hooks": [{"type": "command", "timeout": 10, "command": "{marshal} post-tool-use"}]}
+    ],
+    "SessionEnd": [
+      {"hooks": [{"type": "command", "timeout": 10, "command": "{marshal} session-end"}]},
+      {"hooks": [{"type": "command", "async": true, "timeout": 10, "command": "rm -f {sh:mark} {quietly}"}]}
+    ],
+    "Notification": [
+      {
+        "matcher": "{waiting_kinds}",
+        "hooks": [{"type": "command", "async": true, "timeout": 10, "command": "{sh:rally} saw-prompt {quietly}"}]
+      }
+    ]
+  },
+  "permissions": {"deny": ["Bash(*rally* read-key*)", "Read(/{keys}/**)"]}
+}
+'''
+
+[[file.also]]
+when = "commands_allowed"
+json = '{"permissions": {"allow": "{allowed}"}}'
+
+# Claude Code uses it before the person's own sign-in.
+[[file.also]]
+when = "key_kept"
+json = '{"apiKeyHelper": "RALLY_HOME={sh:home} {sh:rally} read-key claude"}'
+
+[[file.also]]
+when = "own_marshal"
+json = '{"enabledPlugins": "{own_marshal_off}"}'

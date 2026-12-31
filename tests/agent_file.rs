@@ -58,6 +58,19 @@ fn claude_code_gets_what_it_always_did() {
             let lines: Vec<&str> = text.lines().collect();
             written.insert(file.file_name().into_string().unwrap(), json!(lines));
         }
+        // The shell that runs it finds the program and its words again, whatever is in the paths.
+        let settings = &std::fs::read_to_string(dir.join(format!("{who}.settings.json"))).unwrap();
+        let settings: Value = serde_json::from_str(settings).unwrap();
+        if let Some(line) = settings["apiKeyHelper"].as_str() {
+            let line = line.replace("'/opt/rally'\\''s/bin/rally'", "echo \"$RALLY_HOME\"; echo");
+            let line = line.replacen(" echo", "; echo", 1);
+            let out = std::process::Command::new("sh")
+                .args(["-c", &line])
+                .output()
+                .unwrap();
+            let wanted = format!("{}\nread-key claude\n", home.root().display());
+            assert_eq!(String::from_utf8_lossy(&out.stdout), wanted);
+        }
         let words = |files: &Files, resume: bool, other: Option<&Path>| {
             let start = Start {
                 who,

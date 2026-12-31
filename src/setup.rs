@@ -9,10 +9,10 @@ use std::time::{Duration, Instant};
 
 use rustix::termios::{LocalModes, OptionalActions, SpecialCodeIndex, tcgetattr, tcsetattr};
 
-use crate::agent::{self, Agent};
+use crate::agent::{self, Agent, Own};
 use crate::home::Home;
 use crate::key::{self, Key};
-use crate::settings::{AgentChoice, MAX_TEAMS, Place, Settings};
+use crate::settings::{MAX_TEAMS, OWN_COMMAND, Place, Settings};
 use crate::terminal;
 
 /// How long a tool may take to answer before Rally goes on without its answer.
@@ -49,7 +49,16 @@ impl WayIn {
 
 /// The agent these settings choose. One Rally can't run yet is asked about again.
 fn chosen(settings: &Settings) -> Agent {
-    settings.agent().unwrap_or(Agent::Claude)
+    settings.agent().unwrap_or_default()
+}
+
+/// The agent `command` starts. Its key is asked for next.
+fn own(command: &[String]) -> Agent {
+    Agent::Own(Own {
+        command: command.to_owned(),
+        key_variable: None,
+        key_name: OWN_COMMAND.to_owned(),
+    })
 }
 
 /// What the person answered.
@@ -96,7 +105,7 @@ pub fn run(home: &Home, current: Option<Settings>) -> Result<Option<Settings>, S
     let agent = chosen(&answers.settings);
     if let Some(key) = &answers.key {
         key::save(home, agent.key_name(), key)?;
-    } else if matches!(agent, Agent::Other(_)) && answers.settings.agent_key_variable.is_none() {
+    } else if matches!(agent, Agent::Own(_)) && answers.settings.agent_key_variable.is_none() {
         // They said it needs none.
         key::remove(home, agent.key_name())?;
     }
@@ -111,7 +120,7 @@ pub fn run(home: &Home, current: Option<Settings>) -> Result<Option<Settings>, S
         &mut out,
         if way_in.kept {
             "To replace or remove the API key, type `rally key`.\n"
-        } else if matches!(agent, Agent::Other(_)) {
+        } else if matches!(agent, Agent::Own(_)) {
             // It needs none, and `rally setup` is where that's changed.
             "\n"
         } else {
@@ -138,9 +147,12 @@ pub fn defaults(home: &Home) -> Result<Settings, String> {
 /// Refuses to start Rally when the agent isn't signed in and has no key: each session would only
 /// ask for a sign-in.
 pub fn check_way_in(home: &Home) -> Result<(), String> {
-    let agent = chosen(&Settings::load(home)?.unwrap_or_default());
-    if WayIn::now(home, &agent).shut() {
-        return Err(no_way_in(&agent));
+    let settings = Settings::load(home)?.unwrap_or_default();
+    // One that can't be run yet says so as it's started.
+    for agent in settings.agents_used().unwrap_or_default() {
+        if WayIn::now(home, &agent).shut() {
+            return Err(no_way_in(&agent));
+        }
     }
     Ok(())
 }
@@ -158,7 +170,7 @@ fn no_way_in(agent: &Agent) -> String {
 pub fn change_key(home: &Home) -> Result<(), String> {
     let settings = Settings::load(home)?.unwrap_or_default();
     let agent = chosen(&settings);
-    if matches!(agent, Agent::Other(_)) && settings.agent_key_variable.is_none() {
+    if matches!(agent, Agent::Own(_)) && settings.agent_key_variable.is_none() {
         return Err(
             "Rally doesn't know which variable your agent reads its key from. Type `rally setup`, \
              which asks for both"
@@ -246,12 +258,12 @@ type RunTool<'a> = &'a dyn Fn(&str, &[&str]) -> Result<Ran, std::io::Error>;
 /// Whether the agent is here to be started.
 fn runs(agent: &Agent, run: RunTool) -> bool {
     match agent {
-        Agent::Claude => matches!(
+        Agent::Known(_) => matches!(
             run(agent.program(), &["--version"]),
             Ok(Ran::Finished { ok: true, .. })
         ),
         // Not every program knows `--version`, so an unknown one isn't run to find out.
-        Agent::Other(_) => terminal::find(agent.program()).is_some(),
+        Agent::Own(_) => terminal::find(agent.program()).is_some(),
     }
 }
 
@@ -276,7 +288,8 @@ fn check_git(run: RunTool) -> Result<(), String> {
 
 /// Whether the person is signed in to the agent. `None`: it couldn't be told.
 fn signed_in(agent: &Agent, run: RunTool) -> Option<bool> {
-    match run(agent.program(), agent.sign_in_check()?) {
+    let check: Vec<&str> = agent.sign_in_check()?.iter().map(String::as_str).collect();
+    match run(agent.program(), &check) {
         Ok(Ran::Finished { printed, .. }) => agent.signed_in(&printed),
         _ => None,
     }
@@ -378,13 +391,13 @@ impl Asking<'_> {
         let name = agent.name();
         let way_in = (here.way_in)(&agent);
         let taken = match agent {
-            Agent::Claude => self.key(&agent, way_in)?,
-            Agent::Other(_) => self.others_key(settings, way_in)?,
+            Agent::Known(_) => self.key(&agent, way_in)?,
+            Agent::Own(_) => self.others_key(settings, way_in)?,
         };
         let Some(key) = taken else {
             return Ok(None);
         };
-        let each = if matches!(agent, Agent::Other(_)) {
+        let each = if matches!(agent, Agent::Own(_)) {
             "session of your agent, and uses whatever account or key it uses".to_owned()
         } else if way_in.in_shell || way_in.kept || key.is_some() {
             format!("{name} session, and all of them are billed to your API key")
@@ -439,7 +452,7 @@ impl Asking<'_> {
         settings.teams = teams;
         settings.teams_in = Some(place);
 
-        if matches!(agent, Agent::Other(_)) {
+        if matches!(agent, Agent::Own(_)) {
             self.say_question(
                 "Agents record their work with `rally` commands. Whether yours asks you before each one is\n\
                  up to its own settings, so there's nothing to choose here.\n",
@@ -474,15 +487,17 @@ impl Asking<'_> {
 
     /// Which agent, and for another one its command. Kept in `settings` once it can be started.
     fn agent(&mut self, settings: &mut Settings, here: &Here) -> Result<Option<Agent>, String> {
-        self.say_question(
+        self.say_question(&format!(
             "Which agent do you use?\n\
-             \x20 1  Claude Code\n\
-             \x20 2  Codex (not ready yet)\n\
-             \x20 3  Another one, started by a command you give",
-        )?;
-        let shown = match settings.agent {
-            AgentChoice::Claude | AgentChoice::Codex => "1",
-            AgentChoice::Other => "3",
+                 \x20 1  {}\n\
+                 \x20 2  Codex (not ready yet)\n\
+                 \x20 3  Another one, started by a command you give",
+            Agent::default().name()
+        ))?;
+        let shown = if settings.agent == OWN_COMMAND {
+            "3"
+        } else {
+            "1"
         };
         let choice = loop {
             say(self.out, &format!("Enter = {shown} > "))?;
@@ -490,18 +505,18 @@ impl Asking<'_> {
                 return Ok(None);
             };
             match if typed.is_empty() { shown } else { &typed } {
-                "1" => break AgentChoice::Claude,
+                "1" => break Agent::default().key_name().to_owned(),
                 "2" => say(
                     self.out,
                     "Rally doesn't work with Codex yet. Please choose 1 or 3.\n",
                 )?,
-                "3" => break AgentChoice::Other,
+                "3" => break OWN_COMMAND.to_owned(),
                 _ => say(self.out, "Please type 1 or 3.\n")?,
             }
         };
         say(self.out, "\n")?;
-        if choice == AgentChoice::Claude {
-            let agent = Agent::Claude;
+        if choice != OWN_COMMAND {
+            let agent = Agent::default();
             if !(here.runs)(&agent) {
                 return Err(format!(
                     "`{}` doesn't run here. Install {} from {}, then type `rally` to carry on.",
@@ -537,7 +552,7 @@ impl Asking<'_> {
                 Ok(words) if words.first().is_none_or(String::is_empty) => {
                     say(self.out, "Please type the command you'd start it with.\n")?;
                 }
-                Ok(words) if (here.runs)(&Agent::Other(words.clone())) => break words,
+                Ok(words) if (here.runs)(&own(&words)) => break words,
                 Ok(words) => say(
                     self.out,
                     &format!(
@@ -571,7 +586,7 @@ impl Asking<'_> {
         }
         settings.agent = choice;
         settings.agent_command = command.clone();
-        Ok(Some(Agent::Other(command)))
+        Ok(Some(own(&command)))
     }
 
     /// One hidden prompt, with no question in the open before it: a key would be pasted there.
@@ -1017,7 +1032,7 @@ mod tests {
     #[test]
     fn another_agent_says_which_variable_its_key_goes_in() {
         let other = Settings {
-            agent: AgentChoice::Other,
+            agent: OWN_COMMAND.to_owned(),
             agent_command: vec!["my-agent".to_owned()],
             teams_in: Some(Place::Background),
             ..Settings::default()
@@ -1043,7 +1058,7 @@ mod tests {
         let typed = "2\n4\n3\n\nmissing -x\nmy-agent 'a b\nMy-Agent -m \"a b\"\n\n\n\n";
         let (got, out) = asked_with(None, WayIn::default(), typed);
         assert!(got.finished && got.key.is_none(), "{out}");
-        assert_eq!(got.settings.agent, AgentChoice::Other);
+        assert_eq!(got.settings.agent, OWN_COMMAND);
         assert_eq!(got.settings.agent_command, ["My-Agent", "-m", "a b"]);
         for says in [
             "Rally doesn't work with Codex yet. Please choose 1 or 3.",
@@ -1062,7 +1077,7 @@ mod tests {
         assert!(again.finished && again.settings == got.settings, "{out}");
         assert!(out.contains("Enter = My-Agent -m \"a b\" > "), "{out}");
         let (back, _) = asked_with(Some(got.settings), SIGNED_IN, "1\n\n\n\n\n");
-        assert_eq!(back.settings.agent(), Ok(Agent::Claude));
+        assert_eq!(back.settings.agent(), Ok(Agent::default()));
 
         let with_start = "3\nmy-agent {start}\n\n\n\n";
         let (_, out) = asked_with(None, WayIn::default(), with_start);
@@ -1108,7 +1123,7 @@ mod tests {
 
     #[test]
     fn a_missing_tool_says_what_to_do_and_a_sign_in_is_read() {
-        let claude = |run: RunTool| runs(&Agent::Claude, run);
+        let claude = |run: RunTool| runs(&Agent::default(), run);
         assert!(tools((true, true), None, claude) && !tools((false, true), None, claude));
         assert_eq!(tools((true, true), None, check_git), Ok(()));
         let why = tools((true, false), None, check_git).unwrap_err();
@@ -1122,7 +1137,10 @@ mod tests {
             (None, None),
         ] {
             assert_eq!(
-                tools((true, true), printed, |run| signed_in(&Agent::Claude, run)),
+                tools((true, true), printed, |run| signed_in(
+                    &Agent::default(),
+                    run
+                )),
                 is,
                 "{printed:?}"
             );

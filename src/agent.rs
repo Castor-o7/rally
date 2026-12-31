@@ -1,15 +1,18 @@
-//! The agent a session runs (RAL-290): everything Rally knows about one agent program and not about
-//! agents in general. The launcher, the background parts and the setup questions ask here.
+//! The agent a session runs (RAL-290): what Rally asks of any agent program. What it knows about one is in that
+//! program's own data file (RAL-346, `agent_file.rs`). The launcher, the background parts and the setup questions ask
+//! here.
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 
-use crate::home::{HOME_ENV, Home};
+use crate::agent_file::{AgentFile, Filling, KNOWN, When, fill};
+use crate::home::Home;
 use crate::key;
-use crate::own_marshal;
 use crate::parts::write_whole;
 use crate::settings::allowed_commands;
 use crate::terminal;
@@ -19,10 +22,29 @@ pub const START: &str = "{start}";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Agent {
-    Claude,
-    /// Started by the person's own command, one word each. Rally can open it and nothing more: it
-    /// can't send it messages, resume its conversation or tell whether it's signed in.
-    Other(Vec<String>),
+    /// One that a file describes.
+    Known(Arc<AgentFile>),
+    /// Started by the person's own command. Rally can open it and nothing more: it can't send it messages, resume its
+    /// conversation or tell whether it's signed in.
+    Own(Own),
+}
+
+/// The person's own command for an agent that no file describes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Own {
+    /// One word each.
+    pub command: Vec<String>,
+    /// The variable it reads its API key from.
+    pub key_variable: Option<String>,
+    /// The name its key is kept under.
+    pub key_name: String,
+}
+
+/// The one used until the person chooses.
+impl Default for Agent {
+    fn default() -> Self {
+        Self::Known(KNOWN[0].clone())
+    }
 }
 
 /// What Rally relies on an agent for, each apart from the others (RAL-345). What one can't do is said where the
@@ -66,12 +88,9 @@ pub struct Marshal<'a> {
     pub hooks: &'a str,
 }
 
-/// The files written for one agent's session, which it is started with.
+/// The files written for one agent's session, which it is started with, by the names its data file gives them.
 #[derive(Clone, Debug, Default)]
-pub struct Files {
-    pub mcp_config: Option<PathBuf>,
-    pub settings: Option<PathBuf>,
-}
+pub struct Files(pub BTreeMap<String, PathBuf>);
 
 /// One start of one agent.
 pub struct Start<'a> {
@@ -87,27 +106,34 @@ pub struct Start<'a> {
 }
 
 impl Agent {
+    /// The one described by the file called `id`.
+    pub fn known(id: &str) -> Option<Self> {
+        let file = KNOWN.iter().find(|file| file.id == id)?;
+        Some(Self::Known(file.clone()))
+    }
+
+    fn file(&self) -> Option<&AgentFile> {
+        match self {
+            Self::Known(file) => Some(file),
+            Self::Own(_) => None,
+        }
+    }
+
     /// What the person calls it.
     pub fn name(&self) -> &str {
-        match self {
-            Self::Claude => "Claude Code",
-            Self::Other(_) => self.program(),
-        }
+        self.file().map_or(self.program(), |file| &file.name)
     }
 
     /// The command that starts it.
     pub fn program(&self) -> &str {
         match self {
-            Self::Claude => "claude",
-            Self::Other(command) => command.first().map_or("", String::as_str),
+            Self::Known(file) => &file.program,
+            Self::Own(own) => own.command.first().map_or("", String::as_str),
         }
     }
 
-    pub fn install_from(&self) -> Option<&'static str> {
-        match self {
-            Self::Claude => Some("https://claude.com/claude-code"),
-            Self::Other(_) => None,
-        }
+    pub fn install_from(&self) -> Option<&str> {
+        self.file()?.install_from.as_deref()
     }
 
     pub fn find(&self) -> Result<PathBuf, String> {
@@ -123,24 +149,18 @@ impl Agent {
 
     /// The arguments that make it say whether it's signed in: see [`Agent::signed_in`]. `None`: it
     /// can't be asked.
-    pub fn sign_in_check(&self) -> Option<&'static [&'static str]> {
-        match self {
-            Self::Claude => Some(&["auth", "status", "--json"]),
-            Self::Other(_) => None,
-        }
+    pub fn sign_in_check(&self) -> Option<&[String]> {
+        Some(&self.file()?.sign_in.as_ref()?.check)
     }
 
     pub fn can(&self) -> Can {
-        match self {
-            Self::Claude => Can::ALL,
-            Self::Other(_) => Can::NONE,
-        }
+        self.file().map_or(Can::NONE, |file| file.can)
     }
 
     /// The first message for the person to give it by hand, when its command has no place for one.
     pub fn to_paste(&self, role: &Path) -> Option<String> {
         match self {
-            Self::Other(command) if !command.iter().any(|word| word.contains(START)) => {
+            Self::Own(own) if !own.command.iter().any(|word| word.contains(START)) => {
                 Some(first_message(role))
             }
             _ => None,
@@ -150,44 +170,54 @@ impl Agent {
     /// Whether it asks, once for each project, if it may work there. The first session is then
     /// let ask before another is started out of sight.
     pub fn asks_to_trust(&self) -> bool {
-        match self {
-            Self::Claude => true,
-            Self::Other(_) => false,
-        }
+        self.file().is_some_and(|file| file.trust.is_some())
+    }
+
+    /// What to say when it closed before it began: how that question may have closed it, and what to do.
+    pub fn may_have_been_refused(&self) -> Option<String> {
+        let trust = self.file()?.trust.as_ref()?;
+        Some(format!(
+            "If {} asked whether you trust this folder, {}.\nType `rally` to be asked again, and {} if you trust it.",
+            self.name(),
+            trust.to_refuse,
+            trust.to_accept
+        ))
+    }
+
+    /// [`Agent::may_have_been_refused`], for one line of `rally status`.
+    pub fn to_begin_again(&self) -> Option<String> {
+        let trust = self.file()?.trust.as_ref()?;
+        Some(format!(
+            "type `rally`, and {} if {} asks and you trust the folder",
+            trust.to_accept,
+            self.name()
+        ))
     }
 
     /// What `printed`, the answer to [`Agent::sign_in_check`], says. `None`: it can't be told.
     pub fn signed_in(&self, printed: &str) -> Option<bool> {
-        match self {
-            Self::Claude => serde_json::from_str::<serde_json::Value>(printed)
-                .ok()
-                .and_then(|status| status["loggedIn"].as_bool()),
-            Self::Other(_) => None,
-        }
+        let field = &self.file()?.sign_in.as_ref()?.field;
+        serde_json::from_str::<Value>(printed).ok()?[field].as_bool()
     }
 
     /// The variable whose key it uses before any other, ours included.
-    pub fn key_variable(&self) -> Option<&'static str> {
-        match self {
-            Self::Claude => Some("ANTHROPIC_API_KEY"),
-            Self::Other(_) => None,
-        }
+    pub fn key_variable(&self) -> Option<&str> {
+        Some(&self.file()?.key.as_ref()?.variable)
     }
 
     /// The name its key is kept under.
-    pub fn key_name(&self) -> &'static str {
+    pub fn key_name(&self) -> &str {
         match self {
-            Self::Claude => "claude",
-            Self::Other(_) => "other",
+            Self::Known(file) => &file.id,
+            Self::Own(own) => &own.key_name,
         }
     }
 
     /// What it's paid with when the person is signed in.
-    pub fn plan(&self) -> &'static str {
-        match self {
-            Self::Claude => "your Claude plan",
-            Self::Other(_) => "its own account",
-        }
+    pub fn plan(&self) -> &str {
+        self.file()
+            .and_then(|file| file.plan.as_deref())
+            .unwrap_or("its own account")
     }
 
     /// Whether it has saved a conversation with this id. Without one, resuming would fail.
@@ -204,54 +234,77 @@ impl Agent {
     }
 
     fn conversation(&self, id: &str) -> Option<PathBuf> {
-        match self {
-            Self::Claude => {
-                let file = format!("{id}.jsonl");
-                std::fs::read_dir(claude_folder()?.join("projects"))
-                    .ok()?
-                    .flatten()
-                    .map(|dir| dir.path().join(&file))
-                    .find(|file| file.is_file())
-            }
-            Self::Other(_) => None,
-        }
+        self.file()?.conversations.as_ref()?.find(id)
     }
 
     /// The words after the program's own name.
     pub fn arguments(&self, start: &Start) -> Vec<OsString> {
         match self {
-            Self::Claude => {
-                let mut args: Vec<OsString> = Vec::new();
-                // First: it takes every word up to the next option.
-                if let Some(config) = &start.files.mcp_config {
-                    args.extend(["--mcp-config".into(), config.into()]);
-                }
-                if let Some(settings) = &start.files.settings {
-                    args.extend(["--settings".into(), settings.into()]);
-                }
-                if let Some(folder) = start.other_folder {
-                    args.extend(["--add-dir".into(), folder.into()]);
-                }
-                let which = if start.resume {
-                    "--resume"
-                } else {
-                    "--session-id"
+            Self::Known(file) => {
+                let id = |wanted: bool| wanted.then(|| start.conversation.into());
+                let value = |name: &str| -> Option<OsString> {
+                    match name {
+                        "who" => Some(start.who.into()),
+                        "role" => Some(start.role.into()),
+                        "read_role" => Some(first_message(start.role).into()),
+                        "line" => Some(start.line.into()),
+                        "other_folder" => start.other_folder.map(Into::into),
+                        "new_id" => id(!start.resume),
+                        "resumed_id" => id(start.resume),
+                        file => {
+                            let file = start.files.0.get(file.strip_prefix("file:")?)?;
+                            Some(file.into())
+                        }
+                    }
                 };
-                args.extend(["--name", start.who, which, start.conversation].map(OsString::from));
-                args.extend(["--append-system-prompt-file".into(), start.role.into()]);
-                args.push(start.line.into());
-                args
+                let group = |words: &Vec<String>| -> Option<Vec<OsString>> {
+                    words.iter().map(|word| fill(word, &value)).collect()
+                };
+                file.arguments.iter().filter_map(group).flatten().collect()
             }
             // The role is a file, so the first message names it: no other way suits every agent.
-            Self::Other(command) => {
+            Self::Own(own) => {
                 let line = first_message(start.role);
-                command
+                own.command
                     .iter()
                     .skip(1)
                     .map(|word| word.replace(START, &line).into())
                     .collect()
             }
         }
+    }
+
+    /// [`allowed_commands`] as its own permission rules. A command with commands of its own is
+    /// allowed only as it stands, so `rally inbox` doesn't bring `rally inbox done` with it.
+    pub fn allowed_rules(&self, who: &str) -> Vec<String> {
+        let Some(rules) = self.file().and_then(|file| file.commands.as_ref()) else {
+            return Vec::new();
+        };
+        allowed_commands(who)
+            .into_iter()
+            .flat_map(|command| {
+                let alone = rules.alone.replace("{command}", command);
+                if command == "inbox" {
+                    vec![alone]
+                } else {
+                    vec![alone, rules.with_more.replace("{command}", command)]
+                }
+            })
+            .collect()
+    }
+
+    /// The names of the person's own Marshal, in their settings of this agent.
+    fn own_marshal(&self) -> Vec<String> {
+        let names = || {
+            let file = self.file()?;
+            let theirs = file.own_marshal.as_ref()?;
+            let settings = file.conversations.as_ref()?.folder()?.join(&theirs.file);
+            let settings: Value = crate::view::read_json(&settings).ok()??;
+            let all = settings[&theirs.at].as_object()?;
+            let all = all.keys().filter(|name| name.starts_with(&theirs.starts));
+            Some(all.cloned().collect())
+        };
+        names().unwrap_or_default()
     }
 
     /// Writes, in `dir`, the files that put `who` on our Marshal and, after the person's yes, let it
@@ -265,76 +318,50 @@ impl Agent {
         marshal: &Marshal,
         allow_rally_commands: bool,
     ) -> Result<Files, String> {
-        match self {
-            Self::Claude => {
-                // This reads the token and becomes the shim: in this file, or in the session, more could
-                // read it. The shim's settings are set for the shim alone, so the agent's git and gh keep
-                // the person's.
-                let mcp = json!({"mcpServers": {"marshal": {
-                    "command": rally,
-                    "args": [own_marshal::SHIM_COMMAND, marshal.shim],
-                    "env": {HOME_ENV: home.root(), "MARSHAL_BASE_URL": marshal.hooks},
-                }}});
-                // The same hooks as Marshal's own plugin, run by the shim we brought.
-                let command = |what: &str| {
-                    format!(
-                        "{HOME_ENV}={} MARSHAL_BASE_URL={} {} {} {} claude-hook {what}",
-                        quoted(&home.root().display().to_string()),
-                        quoted(marshal.hooks),
-                        quoted(&rally.display().to_string()),
-                        own_marshal::SHIM_COMMAND,
-                        quoted(marshal.shim),
-                    )
-                };
-                let hook = |what: &str| json!({"type": "command", "timeout": 10, "command": command(what)});
-                let wait = json!({"type": "command", "asyncRewake": true, "timeout": 2_592_000,
-                                  "command": command("wait")});
-                let mut settings = json!({"hooks": {
-                    "SessionStart": [{"hooks": [hook("session-start"), wait]}],
-                    "Stop": [{"hooks": [wait]}],
-                    "StopFailure": [{"hooks": [hook("stop-failure")]}],
-                    "UserPromptSubmit": [{"hooks": [hook("prompt-submit")]}],
-                    "PostToolUse": [{"hooks": [hook("post-tool-use")]}],
-                    "SessionEnd": [{"hooks": [hook("session-end")]}],
-                }});
-                for (event, hook) in crate::prompts::hooks(rally, dir, who) {
-                    let hooks = &mut settings["hooks"][event];
-                    match hooks.as_array_mut() {
-                        Some(hooks) => hooks.push(hook),
-                        None => *hooks = json!([hook]),
-                    }
-                }
-                // Marshal's plugin, if the person has it, would put this agent on their own Marshal
-                // as well.
-                let theirs: serde_json::Map<String, serde_json::Value> = claude_marshal_plugins()
-                    .into_iter()
-                    .map(|plugin| (plugin, json!(false)))
-                    .collect();
-                if !theirs.is_empty() {
-                    settings["enabledPlugins"] = theirs.into();
-                }
-                settings["permissions"] = json!({"deny": key::denied_rules(home)});
-                if allow_rally_commands {
-                    settings["permissions"]["allow"] = json!(claude_rules(who));
-                }
-                // Only when there's a key: Claude Code uses it before the person's own sign-in.
-                if key::kept(home, self.key_name()) {
-                    settings["apiKeyHelper"] = json!(key::helper(home, rally, self.key_name()));
-                }
-                let files = Files {
-                    mcp_config: Some(dir.join(format!("{who}.mcp.json"))),
-                    settings: Some(dir.join(format!("{who}.settings.json"))),
-                };
-                for (path, value) in [(&files.mcp_config, &mcp), (&files.settings, &settings)] {
-                    if let Some(path) = path {
-                        write_whole(path, value)?;
-                    }
-                }
-                Ok(files)
-            }
-            Self::Other(_) => Ok(Files::default()),
+        let mut files = Files::default();
+        let Some(file) = self.file() else {
+            return Ok(files);
+        };
+        let theirs = self.own_marshal();
+        let filling = Filling {
+            who,
+            home: home.root(),
+            keys: &key::folder(home),
+            rally,
+            shim: marshal.shim,
+            hooks: marshal.hooks,
+            mark: &crate::prompts::file_in(dir, who),
+            allowed: self.allowed_rules(who),
+            own_marshal_off: theirs
+                .iter()
+                .map(|name| (name.clone(), json!(false)))
+                .collect(),
+        };
+        let holds = |when: When| match when {
+            When::CommandsAllowed => allow_rally_commands,
+            When::KeyKept => key::kept(home, self.key_name()),
+            When::OwnMarshal => !theirs.is_empty(),
+        };
+        for written in &file.file {
+            let path = dir.join(written.name.replace("{who}", who));
+            write_whole(&path, &file.json(written, &filling, &holds))?;
+            files.0.insert(written.slot.clone(), path);
         }
+        Ok(files)
     }
+}
+
+/// The kind of question `told` is about, when it's one that some agent stops at until the person answers.
+pub fn waiting_kind(told: &Value) -> Option<&'static str> {
+    KNOWN
+        .iter()
+        .filter_map(|file| file.waiting.as_ref())
+        .find_map(|waiting| {
+            let kinds = waiting.kinds.iter();
+            kinds
+                .map(String::as_str)
+                .find(|kind| told[&waiting.field] == **kind)
+        })
 }
 
 /// A typed command as its words. Quotes and backslashes keep a word together, as in a shell; nothing
@@ -383,70 +410,9 @@ fn first_message(role: &Path) -> String {
     format!("Read {} and do what it says.", role.display())
 }
 
-/// Whether a variable ties a program to the agent session it was started from, whichever agent that
-/// was. The person's own choices, such as `CLAUDE_CONFIG_DIR` or a sign-in token, don't.
+/// Whether a variable ties a program to the agent session it was started from, whichever agent that was.
 pub fn is_a_session_s(name: &str) -> bool {
-    [
-        "CLAUDECODE",
-        "CLAUDE_PID",
-        "CLAUDE_EFFORT",
-        "CLAUDE_CODE_ENTRYPOINT",
-        "CLAUDE_CODE_EXECPATH",
-        "CLAUDE_CODE_SSE_PORT",
-        "CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS",
-        "AI_AGENT",
-    ]
-    .contains(&name)
-        || [
-            "CLAUDE_CODE_SESSION_",
-            "CLAUDE_CODE_CHILD_",
-            "CLAUDE_CODE_MESSAGING_",
-        ]
-        .iter()
-        .any(|start| name.starts_with(start))
-}
-
-/// [`allowed_commands`] as Claude Code's permission rules. A command with commands of its own is
-/// allowed only as it stands, so `rally inbox` doesn't bring `rally inbox done` with it.
-pub fn claude_rules(who: &str) -> Vec<String> {
-    allowed_commands(who)
-        .into_iter()
-        .flat_map(|command| {
-            let alone = format!("Bash(rally {command})");
-            if command == "inbox" {
-                vec![alone]
-            } else {
-                vec![alone, format!("Bash(rally {command} *)")]
-            }
-        })
-        .collect()
-}
-
-/// Where Claude Code keeps the person's settings and conversations.
-fn claude_folder() -> Option<PathBuf> {
-    std::env::var_os("CLAUDE_CONFIG_DIR")
-        .map(PathBuf::from)
-        .or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".claude")))
-}
-
-/// The person's own Marshal plugins, by the names Claude Code gives them.
-fn claude_marshal_plugins() -> Vec<String> {
-    let settings: Option<serde_json::Value> = claude_folder().and_then(|folder| {
-        crate::view::read_json(&folder.join("settings.json"))
-            .ok()
-            .flatten()
-    });
-    settings
-        .as_ref()
-        .and_then(|settings| settings["enabledPlugins"].as_object())
-        .map(|plugins| {
-            plugins
-                .keys()
-                .filter(|name| name.starts_with("marshal-shim@"))
-                .cloned()
-                .collect()
-        })
-        .unwrap_or_default()
+    name == "AI_AGENT" || KNOWN.iter().any(|file| file.ties(name))
 }
 
 /// A path as one word in the shell that runs a hook.
@@ -460,10 +426,10 @@ mod tests {
 
     #[test]
     fn claude_code_is_started_as_it_always_was() {
-        let files = Files {
-            mcp_config: Some("/a/mcp.json".into()),
-            settings: Some("/a/settings.json".into()),
-        };
+        let files = Files(BTreeMap::from([
+            ("mcp".into(), "/a/mcp.json".into()),
+            ("settings".into(), "/a/settings.json".into()),
+        ]));
         let mut start = Start {
             who: "watchman",
             files: &files,
@@ -476,18 +442,22 @@ mod tests {
         let words = "--mcp-config /a/mcp.json --settings /a/settings.json --add-dir /w/watchman \
                      --name watchman --session-id an-id --append-system-prompt-file \
                      /r/watchman.md Start.";
-        assert_eq!(Agent::Claude.arguments(&start).join(" ".as_ref()), words);
+        assert_eq!(Agent::default().arguments(&start).join(" ".as_ref()), words);
         start.resume = true;
         start.other_folder = None;
         let words = "--mcp-config /a/mcp.json --settings /a/settings.json --name watchman \
                      --resume an-id --append-system-prompt-file /r/watchman.md Start.";
-        assert_eq!(Agent::Claude.arguments(&start).join(" ".as_ref()), words);
+        assert_eq!(Agent::default().arguments(&start).join(" ".as_ref()), words);
     }
 
     #[test]
     fn another_agent_gets_its_own_command_and_is_told_where_its_role_is() {
         let command = ["my-agent", "--prompt", "{start}", "--note={start}", "a b"];
-        let agent = Agent::Other(command.map(str::to_owned).into());
+        let agent = Agent::Own(Own {
+            command: command.map(str::to_owned).into(),
+            key_variable: None,
+            key_name: "other".into(),
+        });
         let start = Start {
             who: "team-1",
             files: &Files::default(),

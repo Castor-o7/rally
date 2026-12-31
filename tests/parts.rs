@@ -64,7 +64,7 @@ impl Drop for Stop<'_> {
 /// `rally` as an agent runs it, with only what `wiring` gave.
 fn rally(set: &Set, who: &str, args: &[&str]) -> (bool, String) {
     let wiring = set
-        .wiring(&rally::agent::Agent::Claude, who, false)
+        .wiring(&rally::agent::Agent::default(), who, false)
         .unwrap();
     let mut command = Command::new(env!("CARGO_BIN_EXE_rally"));
     for name in wiring.unset {
@@ -378,14 +378,14 @@ fn an_agent_gets_this_marshal_and_only_the_permission_it_was_given() {
     let set = Stop(scratch.set("one"));
     assert!(
         set.0
-            .wiring(&rally::agent::Agent::Claude, "team-1", false)
+            .wiring(&rally::agent::Agent::default(), "team-1", false)
             .is_err(),
         "nothing to wire before a start"
     );
     set.0.start().unwrap();
     let wiring = set
         .0
-        .wiring(&rally::agent::Agent::Claude, "team-1", false)
+        .wiring(&rally::agent::Agent::default(), "team-1", false)
         .unwrap();
     let env: std::collections::HashMap<_, _> = wiring.env.into_iter().collect();
     assert!(
@@ -395,7 +395,7 @@ fn an_agent_gets_this_marshal_and_only_the_permission_it_was_given() {
     assert_eq!(env["RALLY_NAME"], "team-1");
     let other: std::collections::HashMap<_, _> = set
         .0
-        .wiring(&rally::agent::Agent::Claude, "team-2", false)
+        .wiring(&rally::agent::Agent::default(), "team-2", false)
         .unwrap()
         .env
         .into_iter()
@@ -407,7 +407,7 @@ fn an_agent_gets_this_marshal_and_only_the_permission_it_was_given() {
     let read = |path: PathBuf| -> serde_json::Value {
         serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
     };
-    let mcp = read(wiring.files.mcp_config.unwrap());
+    let mcp = read(wiring.files.0["mcp"].clone());
     let server = &mcp["mcpServers"]["marshal"];
     assert_eq!(server["args"][0], rally::own_marshal::SHIM_COMMAND);
     // The shim reads this file before the person's own `~/.config/marshal/daemon-address`.
@@ -421,8 +421,11 @@ fn an_agent_gets_this_marshal_and_only_the_permission_it_was_given() {
         env.values().all(|value| !value.contains(&token)),
         "tmux gets these on its command line"
     );
-    let denied = rally::key::denied_rules(&Home::at(scratch.root("one")));
-    let settings = read(wiring.files.settings.unwrap());
+    let denied = [
+        "Bash(*rally* read-key*)".to_owned(),
+        format!("Read(/{}/keys/**)", scratch.root("one").display()),
+    ];
+    let settings = read(wiring.files.0["settings"].clone());
     assert_eq!(settings["permissions"], serde_json::json!({"deny": denied}));
     assert!(
         settings["apiKeyHelper"].is_null(),
@@ -430,20 +433,20 @@ fn an_agent_gets_this_marshal_and_only_the_permission_it_was_given() {
     );
     let allowed = read(
         set.0
-            .wiring(&rally::agent::Agent::Claude, "team-1", true)
+            .wiring(&rally::agent::Agent::default(), "team-1", true)
             .unwrap()
             .files
-            .settings
-            .unwrap(),
+            .0["settings"]
+            .clone(),
     );
     assert_eq!(
         allowed["permissions"],
-        serde_json::json!({"deny": denied, "allow": rally::agent::claude_rules("team-1")})
+        serde_json::json!({"deny": denied, "allow": rally::agent::Agent::default().allowed_rules("team-1")})
     );
     for bad in ["", "../x", "Team 1", "a;b", "rally", "viewer", "you"] {
         assert!(
             set.0
-                .wiring(&rally::agent::Agent::Claude, bad, false)
+                .wiring(&rally::agent::Agent::default(), bad, false)
                 .is_err(),
             "{bad:?}"
         );
@@ -480,11 +483,10 @@ impl Listening {
 
         // A session's own shim, as Claude Code starts it from the files `wiring` wrote.
         let wiring = set
-            .wiring(&rally::agent::Agent::Claude, who, false)
+            .wiring(&rally::agent::Agent::default(), who, false)
             .unwrap();
         let mcp: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(wiring.files.mcp_config.unwrap()).unwrap())
-                .unwrap();
+            serde_json::from_slice(&std::fs::read(wiring.files.0["mcp"].clone()).unwrap()).unwrap();
         let server = &mcp["mcpServers"]["marshal"];
         let mut command = Command::new(server["command"].as_str().unwrap());
         for arg in server["args"].as_array().unwrap() {
@@ -517,7 +519,7 @@ impl Listening {
         }
         // Claude Code hears through the `Stop` hook in the settings `wiring` wrote: it waits, and says what came.
         let settings: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(wiring.files.settings.unwrap()).unwrap())
+            serde_json::from_slice(&std::fs::read(wiring.files.0["settings"].clone()).unwrap())
                 .unwrap();
         let hook = settings["hooks"]["Stop"][0]["hooks"][0]["command"]
             .as_str()
@@ -590,14 +592,14 @@ fn someone_with_a_marshal(scratch: &Scratch) -> PathBuf {
 /// An agent's program, started as its files from `wiring` say, by someone with a Marshal of their own.
 fn as_agent(scratch: &Scratch, set: &Set, who: &str, id: &str, what: AsAgent) -> Command {
     let wiring = set
-        .wiring(&rally::agent::Agent::Claude, who, false)
+        .wiring(&rally::agent::Agent::default(), who, false)
         .unwrap();
-    let read = |path: Option<PathBuf>| -> serde_json::Value {
-        serde_json::from_slice(&std::fs::read(path.unwrap()).unwrap()).unwrap()
+    let read = |path: &Path| -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
     };
     let mut command = match what {
         AsAgent::Tools => {
-            let server = read(wiring.files.mcp_config)["mcpServers"]["marshal"].clone();
+            let server = read(&wiring.files.0["mcp"])["mcpServers"]["marshal"].clone();
             let mut command = Command::new(server["command"].as_str().unwrap());
             for arg in server["args"].as_array().unwrap() {
                 command.arg(arg.as_str().unwrap());
@@ -608,7 +610,7 @@ fn as_agent(scratch: &Scratch, set: &Set, who: &str, id: &str, what: AsAgent) ->
             command
         }
         AsAgent::Hook(event) => {
-            let hooks = read(wiring.files.settings)["hooks"][event][0]["hooks"][0].clone();
+            let hooks = read(&wiring.files.0["settings"])["hooks"][event][0]["hooks"][0].clone();
             let mut command = Command::new("sh");
             command.arg("-c").arg(hooks["command"].as_str().unwrap());
             command
@@ -761,7 +763,7 @@ fn no_one_gets_in_to_marshal_without_the_token_and_it_shows_nowhere() {
     let token = own.token().unwrap();
     for who in ["watchman", "team-1"] {
         set.0
-            .wiring(&rally::agent::Agent::Claude, who, true)
+            .wiring(&rally::agent::Agent::default(), who, true)
             .unwrap();
     }
     assert_eq!(holding(&root, &token), [own.file("local-token")]);
@@ -835,7 +837,7 @@ fn a_token_that_cant_be_used_is_said_in_plain_words() {
         "{why}"
     );
     assert_eq!(set.0.start().unwrap_err(), why);
-    let agent = rally::agent::Agent::Claude;
+    let agent = rally::agent::Agent::default();
     assert_eq!(set.0.wiring(&agent, "team-1", false).unwrap_err(), why);
     assert_eq!(pids(&root), before, "the agents it let in still use it");
     mode(0o600);
@@ -887,7 +889,7 @@ fn a_marshal_an_older_rally_started_is_left_alone_until_a_stop() {
     for part in ["messages", "viewer", "database"] {
         assert_eq!(set.0.restart(part).unwrap_err(), said);
     }
-    let agent = rally::agent::Agent::Claude;
+    let agent = rally::agent::Agent::default();
     assert_eq!(set.0.wiring(&agent, "team-1", false).unwrap_err(), said);
     let none = rally::view::Settings::default();
     let (_, notes) = set.0.dashboard(&none, false).unwrap();
@@ -1166,13 +1168,14 @@ fn an_agents_key_is_found_in_its_own_file_only() {
     set.0.start().unwrap();
     let wiring = set
         .0
-        .wiring(&rally::agent::Agent::Claude, "team-1", true)
+        .wiring(&rally::agent::Agent::default(), "team-1", true)
         .unwrap();
     for (name, value) in &wiring.env {
         assert!(!value.contains(MADE_UP), "{name}");
     }
     let settings: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(wiring.files.settings.unwrap()).unwrap()).unwrap();
+        serde_json::from_slice(&std::fs::read(wiring.files.0["settings"].clone()).unwrap())
+            .unwrap();
     // As Claude Code runs it: through the shell, wherever it is.
     let helper = settings["apiKeyHelper"].as_str().unwrap();
     let ran = |line: &str| {
