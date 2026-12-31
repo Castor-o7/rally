@@ -109,11 +109,11 @@ service, messages ─────────────── Unix socket ─>
 - **Messages from `digest` and `checks`** go to a role whose agent can receive messages, and start a turn if it can also
   be woken. To one that can't receive, nothing is sent: not the digest, the scheduled checks or the warnings of short
   memory or disk.
-- **`NOT SENT`** in `rally status` marks a process whose messages don't do that: the agent can't receive, can't be woken, or
-  hasn't told Rally its conversation 30 seconds after starting, as when Codex's hooks aren't trusted. `digest` depends on
-  the Watchman's agent, and `checks` on the Watchman's and the Lamplighter's, while a rally is open. Status also says what to
-  ask them instead, and shows a shortage of memory or disk that the Lamplighter's agent can't receive. The dashboard shows
-  that messages aren't being sent, and points to `rally status`.
+- **`NOT SENT`** in `rally status` marks a process whose messages don't reach an agent, or don't wake it: the agent can't
+  receive, can't be woken, or hasn't told Rally its conversation 30 seconds after starting, as when Codex's hooks aren't
+  trusted. `digest` depends on the Watchman's agent, and `checks` on the Watchman's and the Lamplighter's, while a rally is
+  open. Status also says what to ask them instead, and shows a shortage of memory or disk that the Lamplighter's agent can't
+  receive. The dashboard shows that messages aren't being sent, and points to `rally status`.
 - **Ports** are picked from those free at the first start, kept in `~/.rally/parts/parts.json`, and reused.
   The viewer's is the exception: it changes at every start, so a bookmark doesn't last.
 - **Starting again** finds what is running and starts only what isn't. A process counts as Rally's only if both its pid
@@ -290,7 +290,7 @@ shows that Rally and the file fit together, not that the real program works.
 | Sign-in checked before starting | Yes | Yes | No |
 | `rally` commands without a prompt | Set at setup | Up to its own settings | Up to its own settings |
 | API key | Through its `apiKeyHelper`, not in the environment | Not taken. It uses the user's own sign-in | In the variable named at setup, so its child processes inherit it |
-| First time in a folder | It asks whether to trust it. A No closes the session, and `rally` starts it again | It may ask the same, and to review Rally's hooks: trust them with `/hooks`, then `rally stop` and `rally` | Up to the agent. Rally can't see it |
+| First time in a folder | It asks whether to trust it. A No closes the session, and `rally` starts it again | It asks the same, then to review hooks, where Rally's can be trusted. If they weren't: `/hooks`, then `rally stop` and `rally`. Codex 0.180.0 was seen to ask both when run without Rally | Up to the agent. Rally can't see it |
 
 **An agent for each role.** `agents` in [`settings.json`](#configuration) names another agent for the Watchman, the
 Lamplighter or the teams. All teams run the same one. A role given another agent starts a new conversation, with its
