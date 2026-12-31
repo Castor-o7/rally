@@ -159,14 +159,28 @@ impl Agent {
 
     /// Whether it has saved a conversation with this id. Without one, resuming would fail.
     pub fn has_conversation(&self, id: &str) -> bool {
+        self.conversation(id).is_some()
+    }
+
+    /// Whether anything was said in that conversation at or after `at_ms`, in milliseconds since the Unix epoch.
+    pub fn spoke_since(&self, id: &str, at_ms: i64) -> bool {
+        self.conversation(id)
+            .and_then(|file| file.metadata().ok()?.modified().ok())
+            .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+            .is_some_and(|at| at.as_millis() as i64 >= at_ms)
+    }
+
+    fn conversation(&self, id: &str) -> Option<PathBuf> {
         match self {
             Self::Claude => {
                 let file = format!("{id}.jsonl");
-                claude_folder()
-                    .and_then(|folder| std::fs::read_dir(folder.join("projects")).ok())
-                    .is_some_and(|dirs| dirs.flatten().any(|dir| dir.path().join(&file).is_file()))
+                std::fs::read_dir(claude_folder()?.join("projects"))
+                    .ok()?
+                    .flatten()
+                    .map(|dir| dir.path().join(&file))
+                    .find(|file| file.is_file())
             }
-            Self::Other(_) => false,
+            Self::Other(_) => None,
         }
     }
 

@@ -40,6 +40,53 @@ const FIRST_LINE: &str = "Start, as your role says.";
 const RESUMED_LINE: &str =
     "Rally was stopped and has been started again. Look at where things stand, then carry on.";
 
+/// The first message to a conversation that goes on. `role`: its role's text, when that isn't the one it was last given.
+/// Claude Code keeps the role a conversation began with, whatever the file says now, until it's compacted. `teams`: the
+/// open rally's, when they stopped with Rally and the Watchman is the one who's told.
+fn resumed_line(role: Option<&str>, teams: &[String]) -> String {
+    let mut line = RESUMED_LINE.to_owned();
+    if let Some(count) = highest(teams) {
+        line += &format!(
+            "\n\nThe rally is still open, but its teams stopped too and don't come back by themselves: {}. Tell the \
+             person. Ask the Lamplighter how many there's room for, as before any start of teams. Then bring them back: \
+             `rally begin --teams-only --teams {count}`, or fewer. It opens no new rally, and each team goes on in its \
+             own copy and conversation.",
+            teams.join(", ")
+        );
+    }
+    if let Some(role) = role {
+        line += &format!(
+            "\n\nYour role's text has changed. This one replaces the one you were given before, wherever the two \
+             differ:\n\n{role}"
+        );
+    }
+    line
+}
+
+fn highest(teams: &[String]) -> Option<u8> {
+    teams.iter().filter_map(|team| team_number(team)).max()
+}
+
+/// The open rally's teams that ran before Rally last started, and wait for the Watchman to start them again.
+pub fn stopped_with_rally(home: &Home) -> Vec<String> {
+    let sessions = Tmux::new(home)
+        .and_then(|tmux| tmux.sessions())
+        .unwrap_or_default();
+    let waiting: Vec<String> = (1..=MAX_TEAMS)
+        .map(team)
+        .filter(|who| sessions.iter().all(|s| s.name != *who) && waits_for_the_watchman(home, who))
+        .collect();
+    if waiting.is_empty() {
+        return waiting;
+    }
+    let rallies = ledger(home, &["rallies".to_owned()]).unwrap_or_default();
+    let open = rallies["open"]["teams"].as_array();
+    waiting
+        .into_iter()
+        .filter(|who| open.is_some_and(|teams| teams.contains(&json!(who))))
+        .collect()
+}
+
 /// Rally's own tmux server: one line at the bottom, the mouse scrolls, and a session whose program
 /// failed stays, so its last words can be read.
 const TMUX_CONF: &str = r##"set -g default-terminal "tmux-256color"
@@ -492,6 +539,13 @@ pub fn status_words(status: &Value) -> String {
             );
         }
     }
+    let waiting: Vec<String> = rows("stopped_with_rally").iter().map(text).collect();
+    if let Some(count) = highest(&waiting) {
+        out += &format!(
+            "  {} stopped with Rally: ask the Watchman to start them again (`rally begin --teams-only --teams {count}`)\n",
+            waiting.join(", ")
+        );
+    }
     let parts = rows("parts");
     // With Rally stopped, a list of parts that aren't running says nothing more.
     let quiet =
@@ -595,10 +649,8 @@ fn ensure(home: &Home, tmux: &Tmux, project: &Path, who: &str) -> Result<bool, S
         .ok()
         .map(|id| id.trim().to_owned())
         .filter(|id| agent.has_conversation(id));
-    let (resume, id, line) = match earlier {
-        Some(id) => (true, id, RESUMED_LINE),
-        None => (false, uuid::Uuid::new_v4().to_string(), FIRST_LINE),
-    };
+    let resume = earlier.is_some();
+    let id = earlier.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     // Kept for the day the person chooses that agent again.
     if agent.hears() {
         write(&id_file, &id)?;
@@ -609,6 +661,27 @@ fn ensure(home: &Home, tmux: &Tmux, project: &Path, who: &str) -> Result<bool, S
         text += NO_MESSAGES;
     }
     write(&role, &text)?;
+    // It has this role only if it said something since it was given it: a start can fail before that.
+    let hash = hex::encode(Sha256::digest(text.as_bytes()));
+    let has_it = |given: &Given| given.role == hash && agent.spoke_since(&id, given.at_ms);
+    let (given, new_role) = match started_as(home, who).given {
+        // Another agent's start says nothing about the conversation that's kept.
+        given if !agent.hears() => (given, false),
+        Some(given) if resume && has_it(&given) => (Some(given), false),
+        _ => {
+            let at_ms = now_ms();
+            (Some(Given { role: hash, at_ms }), true)
+        }
+    };
+    let line = if resume {
+        let teams = match who {
+            WATCHMAN => stopped_with_rally(home),
+            _ => Vec::new(),
+        };
+        resumed_line(new_role.then_some(text.as_str()), &teams)
+    } else {
+        FIRST_LINE.to_owned()
+    };
 
     let mut run = tmux.command();
     run.args([
@@ -652,7 +725,7 @@ fn ensure(home: &Home, tmux: &Tmux, project: &Path, who: &str) -> Result<bool, S
         other_folder: has_checkout.then_some(check.as_path()),
         conversation: &id,
         resume,
-        line,
+        line: &line,
     }));
     let out = run
         .output()
@@ -662,6 +735,7 @@ fn ensure(home: &Home, tmux: &Tmux, project: &Path, who: &str) -> Result<bool, S
             hears: agent.hears(),
             to_paste: agent.to_paste(&role),
             at_ms: now_ms(),
+            given,
         };
         write(
             &ours.join(format!("{who}.json")),
@@ -793,6 +867,17 @@ struct Started {
     /// When, in milliseconds since the Unix epoch.
     #[serde(default)]
     at_ms: i64,
+    /// The role its conversation was last given. 0.1.0 didn't keep it.
+    #[serde(default)]
+    given: Option<Given>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Given {
+    /// The SHA-256 of its text.
+    role: String,
+    /// Just before the start that gave it.
+    at_ms: i64,
 }
 
 fn started_as(home: &Home, who: &str) -> Started {
@@ -808,6 +893,7 @@ fn started_as(home: &Home, who: &str) -> Started {
         hears: true,
         to_paste: None,
         at_ms: 0,
+        given: None,
     })
 }
 
@@ -1287,6 +1373,17 @@ mod tests {
         started(1_000);
         assert_eq!(lamp(&watchman, 1_001), None);
         assert_eq!(lamp(&watchman, later), None);
+    }
+
+    /// tmux takes about 16 KB for a whole command, with the agent's arguments and variables in it.
+    #[test]
+    fn the_longest_first_message_fits_what_tmux_takes() {
+        let teams: Vec<String> = (1..=MAX_TEAMS).map(team).collect();
+        for (name, role) in ROLES {
+            let line = resumed_line(Some(role), &teams);
+            assert!(line.len() < 10_000, "{name}: {}", line.len());
+        }
+        assert_eq!(resumed_line(None, &[]), RESUMED_LINE);
     }
 
     #[test]
