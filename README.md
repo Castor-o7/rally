@@ -90,10 +90,10 @@ service, messages ─────────────── Unix socket ─>
 | `backups` | `rally keep-backups` | – | Copies the ledger once a day and rotates logs over 5 MB |
 | tmux | tmux 3.8b | Unix socket | One session for each agent, on a server separate from the user's own |
 
-- **Messages from `digest` and `checks`** wake Claude Code sessions only. Codex has them when it next
-  works. With another command, the digest, the scheduled
-  checks and the warnings of short memory or disk reach nobody. For both, `rally status` marks the processes `NOT SENT`, says what
-  to ask the Watchman and the Lamplighter instead, and shows a shortage nobody was told of. The dashboard says it too.
+- **Messages from `digest` and `checks`** wake Claude Code sessions only. Codex has them when it next works. With
+  another command, the digest, the scheduled checks and the warnings of short memory or disk reach nobody. For both,
+  `rally status` marks the processes `NOT SENT`, says what to ask the Watchman and the Lamplighter instead, and shows
+  a shortage nobody was told of. The dashboard says it too.
 - **Ports** are picked from those free at the first start, kept in `~/.rally/parts/parts.json`, and reused.
   The viewer's is the exception: it changes at every start, so a bookmark doesn't last.
 - **Starting again** finds what is running and starts only what isn't. A process counts as Rally's only if both its pid
