@@ -58,6 +58,8 @@ Open a new terminal, go to your project's folder and type `rally`.
 Each team works in its own copy of the project, so nothing reaches your own folder until it's merged. Your agent still
 asks before it does anything its own settings don't allow.
 
+**The teams** each open a window, or all run in the background, as you chose. `rally attach team-1` shows one either way.
+
 **In a terminal app Rally doesn't know,** no window opens for the teams. `rally attach team-1` shows one, and `rally view`
 opens the dashboard.
 

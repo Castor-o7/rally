@@ -12,7 +12,7 @@ use rustix::termios::{LocalModes, OptionalActions, SpecialCodeIndex, tcgetattr, 
 use crate::agent::{self, Agent};
 use crate::home::Home;
 use crate::key::{self, Key};
-use crate::settings::{AgentChoice, Lamplighter, MAX_TEAMS, Settings};
+use crate::settings::{AgentChoice, MAX_TEAMS, Place, Settings};
 use crate::terminal;
 
 /// How long a tool may take to answer before Rally goes on without its answer.
@@ -322,6 +322,21 @@ struct Asking<'a> {
 
 const QUESTIONS: usize = 5;
 
+/// A number of teams, where they run, or both in either order. What isn't said stays as it is `now`.
+fn teams(typed: &str, now: (u8, Place)) -> Option<(u8, Place)> {
+    let (mut number, mut place) = (None, None);
+    for word in typed.split_whitespace() {
+        if let Ok(teams) = word.parse() {
+            if number.replace(teams).is_some() || !(1..=MAX_TEAMS).contains(&teams) {
+                return None;
+            }
+        } else if place.replace(Place::typed(word)?).is_some() {
+            return None;
+        }
+    }
+    (number.is_some() || place.is_some()).then(|| (number.unwrap_or(now.0), place.unwrap_or(now.1)))
+}
+
 /// The questions, in order. Stopping at one keeps the answers to those before it.
 fn ask(
     current: Settings,
@@ -377,42 +392,46 @@ impl Asking<'_> {
         };
         answers.key = key;
 
-        let shown = match settings.lamplighter {
-            Lamplighter::Window => "window",
-            Lamplighter::Background => "background",
-        };
         let Some(lamplighter) = self.answer(
             "The Watchman is the session you talk to. It splits the work, gives it to the teams and\n\
              checks what they finish.\n\n\
              The Lamplighter is the session that keeps Rally and your computer running well, so\n\
              the teams don't run out of memory or disk space.\n\
              Should it have its own window, or run in the background?",
-            shown,
+            settings.lamplighter.word(),
             "Please type window or background.",
-            |typed| match typed {
-                "window" | "w" => Some(Lamplighter::Window),
-                "background" | "b" => Some(Lamplighter::Background),
-                _ => None,
-            },
+            Place::typed,
         )?
         else {
             return Ok(None);
         };
         settings.lamplighter = lamplighter;
 
-        let Some(teams) = self.answer(
+        let now = (settings.teams, settings.teams_in.unwrap_or(Place::Window));
+        // The place that isn't shown, so that both are seen.
+        let example = match now.1 {
+            Place::Window => "3 background",
+            Place::Background => "3 window",
+        };
+        let Some((teams, place)) = self.answer(
             &format!(
-                "How many teams should work at once?\n\
-                 Each team is its own {each}."
+                "How many teams should work at once, and where?\n\
+                 Each team is its own {each}.\n\
+                 Each can have its own window, or they can all run in the background. The Watchman tells\n\
+                 you how they're doing, and `rally attach team-1` shows one.\n\
+                 Or type a number, a place or both, for example: {example}"
             ),
-            &settings.teams.to_string(),
-            &format!("Please type a number from 1 to {MAX_TEAMS}."),
-            |typed| typed.parse().ok().filter(|n| (1..=MAX_TEAMS).contains(n)),
+            &format!("{} {}", now.0, now.1.word()),
+            &format!(
+                "Please type a number from 1 to {MAX_TEAMS}, window or background, or both, such as: {example}"
+            ),
+            |typed| teams(typed, now),
         )?
         else {
             return Ok(None);
         };
         settings.teams = teams;
+        settings.teams_in = Some(place);
 
         if matches!(agent, Agent::Other(_)) {
             self.say_question(
@@ -822,7 +841,14 @@ mod tests {
     fn enter_each_time_is_the_defaults_and_grants_nothing() {
         let (got, out) = asked_with(None, SIGNED_IN, "\n\n\n\n\n");
         assert!(got.finished && got.key.is_none());
-        assert_eq!(got.settings, Settings::default());
+        let teams_in = Some(Place::Window);
+        assert_eq!(
+            got.settings,
+            Settings {
+                teams_in,
+                ..Settings::default()
+            }
+        );
         assert!(!got.settings.allow_rally_commands);
         assert_eq!(out.matches("Enter = ").count(), QUESTIONS, "{out}");
         assert!(out.contains("5 of 5. ") && out.contains("five short questions"));
@@ -834,17 +860,53 @@ mod tests {
         let (got, out) = asked(None, "\n\nattic\nBackground\n0\n13\nsix\n 6 \nmaybe\nY\n");
         assert_eq!(
             (got.lamplighter, got.teams, got.allow_rally_commands),
-            (Lamplighter::Background, 6, true)
+            (Place::Background, 6, true)
         );
-        assert_eq!(out.matches("Please type a number from 1 to 12.").count(), 3);
+        assert_eq!(out.matches("Please type a number from 1 to 12").count(), 3);
         assert_eq!(out.matches("Please type").count(), 5, "{out}");
+    }
+
+    /// RAL-330: how many teams and where they run is one question, and either half may be left out.
+    #[test]
+    fn where_the_teams_run_is_answered_with_how_many() {
+        use Place::{Background, Window};
+        for (typed, wanted) in [
+            ("", (4, Window)),
+            ("6", (6, Window)),
+            ("background", (4, Background)),
+            ("3 background", (3, Background)),
+            ("b 2", (2, Background)),
+            ("2 windows", (2, Window)),
+        ] {
+            let (got, _) = asked(None, &format!("\n\n\n{typed}\n\n"));
+            assert_eq!(
+                (got.teams, got.teams_in),
+                (wanted.0, Some(wanted.1)),
+                "{typed}"
+            );
+        }
+        for wrong in ["0 window", "3 4", "window background", "3 attic", "13 b"] {
+            let (_, out) = asked(None, &format!("\n\n\n{wrong}\n\n\n"));
+            assert!(
+                out.contains("both, such as: 3 background"),
+                "{wrong}: {out}"
+            );
+            assert!(
+                out.contains("or both, for example: 3 background\n"),
+                "{out}"
+            );
+        }
+        // Someone who set Rally up with 0.1.0 has said nothing yet.
+        let old: Settings = serde_json::from_str(r#"{"version": 1, "teams": 4}"#).unwrap();
+        assert_eq!(old.teams_in, None);
     }
 
     #[test]
     fn asked_again_enter_keeps_every_current_answer_and_field() {
         let mut current = Settings {
-            lamplighter: Lamplighter::Background,
+            lamplighter: Place::Background,
             teams: 2,
+            teams_in: Some(Place::Background),
             terminal: "kitty".to_owned(),
             allow_rally_commands: true,
             ..Settings::default()
@@ -852,7 +914,7 @@ mod tests {
         current.other.insert("later".to_owned(), 1.into());
         let (got, out) = asked(Some(current.clone()), "\n\n\n\n\n");
         assert_eq!(got, current);
-        for shown in ["background", "2", "yes"] {
+        for shown in ["background", "2 background", "yes"] {
             assert!(out.contains(&format!("Enter = {shown} >")), "{out}");
         }
         // And the permission can be taken back.
@@ -881,7 +943,7 @@ mod tests {
         let settings = got.settings;
         assert_eq!(
             (settings.lamplighter, settings.teams),
-            (Lamplighter::Background, 3)
+            (Place::Background, 3)
         );
         // They're the next setup's defaults, and nothing Rally would start from.
         let dir = tempfile::tempdir().unwrap();
@@ -957,6 +1019,7 @@ mod tests {
         let other = Settings {
             agent: AgentChoice::Other,
             agent_command: vec!["my-agent".to_owned()],
+            teams_in: Some(Place::Window),
             ..Settings::default()
         };
         let asked = |current: &Settings, typed: &str| {

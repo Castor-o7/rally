@@ -528,6 +528,46 @@ fn a_no_to_the_trust_question_says_what_to_do() {
     trial.wait_for(&["lamplighter 0", "watchman 1"]);
 }
 
+/// RAL-330: teams get a window each unless the person chose the background, or was never asked.
+#[test]
+fn teams_open_windows_only_when_the_person_wants_them() {
+    let trial = Trial::new();
+    // Writes down whose window it is, and shows nothing.
+    let app = trial.path("bin/xterm");
+    std::fs::write(
+        &app,
+        "#!/bin/sh\necho \"$@\" >> \"$STAND_IN_LOG.windows\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&app, std::fs::Permissions::from_mode(0o755)).unwrap();
+    trial.type_rally("one", "app");
+    trial.wait_for(&["lamplighter 0", "watchman 1"]);
+    let begin = |teams_in: &str| {
+        let settings = format!(r#"{{"teams": 1, "terminal": "xterm"{teams_in}}}"#);
+        std::fs::write(trial.path("h/settings.json"), settings).unwrap();
+        let begun = trial
+            .command(env!("CARGO_BIN_EXE_rally"), "app")
+            .args(["begin", "--teams-only"])
+            .env("DISPLAY", ":none")
+            .env_remove("SSH_CONNECTION")
+            .output()
+            .unwrap();
+        assert!(begun.status.success(), "{}", said(&begun));
+        let said: serde_json::Value = serde_json::from_slice(&begun.stdout).unwrap();
+        assert!(said["to_see_one"].as_str().unwrap().contains("attach"));
+        said["windows_opened"].clone()
+    };
+    assert_eq!(
+        begin(r#", "teams_in": "background""#),
+        serde_json::json!([])
+    );
+    trial.wait_for(&["lamplighter 0", "team-1 0", "watchman 1"]);
+    assert!(!trial.path("log.windows").exists());
+    for asked in [r#", "teams_in": "window""#, ""] {
+        assert_eq!(begin(asked), serde_json::json!(["team-1"]), "{asked}");
+    }
+}
+
 /// An agent Rally knows nothing about, started by the person's own command.
 #[test]
 fn another_agent_runs_every_role_from_its_own_command() {
