@@ -235,6 +235,7 @@ function wireRing(data, segments) {
 
 function teamWords(team) {
   if (team.running === false) return timed("Not running", null, "", "wrong");
+  if (team.waiting_for_you) return timed("Waiting for you, ", team.waiting_for_you, ": rally attach " + team.name, "you");
   const stopped = team.stopped;
   if (stopped && stopped.on_you) return timed("Waiting for you, ", stopped.at_ms, "", "you");
   if (team.not_started) return timed("Waiting for the Watchman to start it", null, "");
@@ -323,7 +324,7 @@ function drawTeams(data, ring, width, height, small) {
       if (off) orb.setAttribute("stroke-dasharray", "4 3");
       ring.picture.append(orb);
       if (off) ring.picture.append(s("path", { d: `M${x - 3.5} ${y - 3.5}l7 7m0 -7l-7 7`, stroke: colour, "stroke-width": 2 }));
-      else if (team.stopped) ring.picture.append(s("path", { d: `M${x - 3} ${y - 4}v8M${x + 3} ${y - 4}v8`, stroke: colour, "stroke-width": 2 }));
+      else if (team.stopped || team.waiting_for_you) ring.picture.append(s("path", { d: `M${x - 3} ${y - 4}v8M${x + 3} ${y - 4}v8`, stroke: colour, "stroke-width": 2 }));
     }
     list.append(item);
   }
@@ -347,7 +348,7 @@ function card(story, goal, team) {
   const facts = [story.title ? story.id : null, story.state === "ready" ? null : story.team].filter(Boolean)
     .flatMap((fact, i) => [i ? " · " : null, keep(String(fact))]);
   const on = team && team.story === story.id ? team : null;
-  const stuck = on && (on.running === false || on.not_started || on.stopped);
+  const stuck = on && (on.running === false || on.not_started || on.waiting_for_you || on.stopped);
   const item = h("li", "", mark(story.state), h("div", "", link, h("small", "", ...facts),
     stuck ? teamWords(on) : story.state === "sent_back" ? timed("Sent back ", story.at_ms, " ago", "back")
       : story.state === "ready" ? null : timed("", story.at_ms, story.state === "claimed" ? "" : " ago")));
@@ -443,6 +444,8 @@ function drawLamplighter(data) {
   const open = data.phase === "open";
   const down = open ? data.teams.filter((team) => team.running === false) : [];
   const waiting = open ? data.teams.filter((team) => team.not_started) : [];
+  const asking = [...(open ? data.teams : []).filter((team) => team.waiting_for_you).map((team) => String(team.name)),
+    ...(lamp.waiting_for_you ? ["lamplighter"] : [])];
   const watch = data.watchman || {};
   const wrong = parts.ok === false || lamp.running === false || watch.running === false || down.length > 0;
   const flame = parts.ok === null && lamp.check === "unknown" ? "unknown"
@@ -454,13 +457,16 @@ function drawLamplighter(data) {
       : watch.not_started ? "Watchman is starting"
       : lamp.not_started === "starting" ? "Lamplighter is starting"
       : lamp.not_started ? "Lamplighter: not started yet"
+      : asking.length ? (asking.length === 1 ? asking[0] + " is waiting for you" : asking.length + " agents are waiting for you")
       : waiting.length ? "Teams not started yet"
       : parts.ok ? "Everything is running" : "Lamplighter";
+  // The team's own line says how to see it; the Lamplighter has none.
+  const attach = asking.length && !wrong && lamp.waiting_for_you ? h("small", "", "rally attach lamplighter") : null;
   // Rally can't see whether that's the trust question, a sign-in or something else.
-  const check = lamp.not_started === "waiting" ? h("small", "", "The Watchman's window may be asking you something first")
+  const check = attach || (lamp.not_started === "waiting" ? h("small", "", "The Watchman's window may be asking you something first")
     : lamp.not_started ? null
     : lamp.check === "unknown" ? timed(parts.ok === null ? "Not known" : lamp.running === false ? "Type rally in a terminal" : "Lamplighter hasn't looked yet", null, "")
-    : timed("Lamplighter looked ", lamp.at_ms, lamp.check === "late" ? " ago, late" : " ago", lamp.check === "late" ? "wrong" : "");
+    : timed("Lamplighter looked ", lamp.at_ms, lamp.check === "late" ? " ago, late" : " ago", lamp.check === "late" ? "wrong" : ""));
   box.replaceChildren(flameOf(flame),
     h("div", "", h("span", wrong ? "wrong" : "", words), check || ""));
 }

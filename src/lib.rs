@@ -57,6 +57,7 @@ pub mod merge_check;
 pub mod merge_notes;
 pub mod next;
 pub mod parts;
+pub mod prompts;
 pub mod rally_room;
 pub mod rebased;
 pub mod record;

@@ -568,6 +568,107 @@ fn teams_open_windows_only_when_the_person_wants_them() {
     }
 }
 
+/// RAL-330: Claude Code's own hook tells of a prompt in a hidden team, and `rally status` says how to see it, until the
+/// turn ends, and never after a restart.
+#[test]
+fn a_hidden_team_at_a_prompt_says_so() {
+    let trial = Trial::new();
+    trial.type_rally("one", "app");
+    trial.wait_for(&["lamplighter 0", "watchman 1"]);
+    let begun = trial.rally(&["begin", "--teams-only", "--teams", "1"]);
+    assert!(begun.status.success(), "{}", said(&begun));
+    trial.wait_for(&["lamplighter 0", "team-1 0", "watchman 1"]);
+    // As Claude Code runs it: by the shell, with what happened on its input.
+    let run = |event: &str, told: &str| {
+        let settings = std::fs::read(trial.path("h/parts/agents/team-1.settings.json")).unwrap();
+        let settings: serde_json::Value = serde_json::from_slice(&settings).unwrap();
+        let ours = settings["hooks"][event].as_array().unwrap().last().unwrap();
+        let hook = &ours["hooks"][0];
+        assert_eq!(hook["async"], true, "the agent never waits for it");
+        let mut sh = trial.command("sh", "app");
+        let mut hook = sh
+            .args(["-c", hook["command"].as_str().unwrap()])
+            .env("RALLY_AGENT", "team-1")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        use std::io::Write as _;
+        let _ = hook.stdin.take().unwrap().write_all(told.as_bytes());
+        let out = hook.wait_with_output().unwrap();
+        assert!(
+            out.status.success() && said(&out).is_empty(),
+            "{}",
+            said(&out)
+        );
+        ours["matcher"].as_str().unwrap_or_default().to_owned()
+    };
+    let wanted = "team-1 is waiting for you: `rally attach team-1`";
+    let waits = |should: bool| {
+        let until = Instant::now() + Duration::from_secs(30);
+        loop {
+            let status = said(&trial.rally(&["status"]));
+            if status.contains(wanted) == should {
+                return status;
+            }
+            assert!(Instant::now() < until, "wanted {should}: {status}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+    let asked = r#"{"notification_type": "permission_prompt", "message": "Bash: a-secret"}"#;
+    let kinds = run("Notification", asked);
+    assert!(kinds.split('|').any(|kind| kind == "permission_prompt"));
+    let status = waits(true);
+    assert!(status.contains("stopped at a question for you"), "{status}");
+    let mark = trial.path("h/parts/agents/team-1.waiting.json");
+    let kept = std::fs::read_to_string(&mark).unwrap();
+    assert!(!kept.contains("a-secret"), "{kept}");
+
+    // Something that isn't a notification leaves the mark, and the hook still succeeds.
+    run("Notification", "not json");
+    // The person looks, in a window of another size, and leaves without an answer.
+    let rally = env!("CARGO_BIN_EXE_rally");
+    trial.outer(&[
+        "new-session",
+        "-d",
+        "-s",
+        "look",
+        "-x",
+        "70",
+        "-y",
+        "20",
+        rally,
+        "attach",
+        "team-1",
+    ]);
+    trial.wait_for(&["lamplighter 0", "team-1 1", "watchman 1"]);
+    trial.close("look");
+    trial.wait_for(&["lamplighter 0", "team-1 0", "watchman 1"]);
+    waits(true);
+
+    run("Stop", "{}");
+    waits(false);
+    run("Notification", asked);
+    waits(true);
+    // It goes with its session.
+    let pid = Command::new("tmux")
+        .arg("-S")
+        .arg(trial.path("h/sessions/tmux.sock"))
+        .args(["kill-session", "-t", "=team-1"])
+        .status();
+    assert!(pid.unwrap().success());
+    waits(false);
+    assert!(
+        trial
+            .rally(&["begin", "--teams-only", "--teams", "1"])
+            .status
+            .success()
+    );
+    trial.wait_for(&["lamplighter 0", "team-1 0", "watchman 1"]);
+    assert!(!mark.exists());
+}
+
 /// An agent Rally knows nothing about, started by the person's own command.
 #[test]
 fn another_agent_runs_every_role_from_its_own_command() {

@@ -186,6 +186,9 @@ enum Command {
     /// gives its sessions (RAL-291).
     #[command(hide = true)]
     ReadKey { agent: String },
+    /// Note that this agent is stopped at a prompt for the person. Its own hook runs this (RAL-330).
+    #[command(hide = true)]
+    SawPrompt,
     /// Show one agent's session in this terminal.
     Attach {
         /// Which one: watchman, lamplighter, team-1 and so on. Without it, says which are running.
@@ -1608,6 +1611,7 @@ fn launcher(command: Option<&Command>, with_db: bool) -> Option<Result<(), Strin
             println!("{}", key.reveal());
             Ok(())
         }),
+        Some(Command::SawPrompt) => run(&launch::saw_prompt),
         Some(Command::Attach { who }) => run(&|home| launch::attach_named(home, who.as_deref())),
         Some(Command::Status { json }) => run(&|home| {
             let mut status = launch::status(home)?;
@@ -5387,6 +5391,7 @@ fn run(cli: Cli, command: Command) -> Result<String, Box<dyn std::error::Error>>
         | Command::Key { .. }
         | Command::WithKey { .. }
         | Command::ReadKey { .. }
+        | Command::SawPrompt
         | Command::Attach { .. }
         | Command::Status { .. }
         | Command::Stop { .. }

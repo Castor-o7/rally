@@ -243,6 +243,13 @@ impl Agent {
                     "PostToolUse": [{"hooks": [hook("post-tool-use")]}],
                     "SessionEnd": [{"hooks": [hook("session-end")]}],
                 }});
+                for (event, hook) in crate::prompts::hooks(rally, dir, who) {
+                    let hooks = &mut settings["hooks"][event];
+                    match hooks.as_array_mut() {
+                        Some(hooks) => hooks.push(hook),
+                        None => *hooks = json!([hook]),
+                    }
+                }
                 // Marshal's plugin, if the person has it, would put this agent on their own Marshal
                 // as well.
                 let theirs: serde_json::Map<String, serde_json::Value> = claude_marshal_plugins()
@@ -389,7 +396,7 @@ fn claude_marshal_plugins() -> Vec<String> {
 }
 
 /// A path as one word in the shell that runs a hook.
-fn quoted(path: &str) -> String {
+pub(crate) fn quoted(path: &str) -> String {
     format!("'{}'", path.replace('\'', r"'\''"))
 }
 

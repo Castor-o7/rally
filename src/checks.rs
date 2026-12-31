@@ -4,7 +4,8 @@
 //! one while the last is unread. It sends through Rally's own Marshal, so it works with any agent
 //! that hears messages, whether or not that agent has a timer.
 //!
-//! It also wakes the Lamplighter early when memory or disk runs short (RAL-328, `room.rs`).
+//! It tells the Watchman when an agent is stopped at a prompt for the person (RAL-330, `prompts.rs`), and
+//! wakes the Lamplighter early when memory or disk runs short (RAL-328, `room.rs`).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -16,6 +17,7 @@ use serde_json::Value;
 use crate::home::Home;
 use crate::launch::{self, LAMPLIGHTER, WATCHMAN};
 use crate::marshal::{self, Sent};
+use crate::prompts::Mark;
 use crate::room::{self, Room};
 use crate::{client, parts, view};
 
@@ -43,6 +45,8 @@ pub struct Kept {
     /// Who couldn't be sent a check that was due, and why.
     pub unreached: BTreeMap<String, String>,
     pub room: room::Kept,
+    /// The prompt the Watchman was last told of, for each agent, by when it came (RAL-330).
+    pub prompts_told: BTreeMap<String, i64>,
 }
 
 /// The last check someone was sent.
@@ -163,6 +167,54 @@ fn tell_room(
     }
 }
 
+/// How long a prompt is open before the Watchman is told, so that one the person answers at once wakes nobody.
+const PROMPT_MS: i64 = 30 * 1000;
+
+/// Tells the Watchman, once for each, of the agents stopped at a prompt only the person can answer.
+fn tell_prompts(
+    kept: &mut Kept,
+    stopped: &[(String, Mark)],
+    now_ms: i64,
+    address: impl Fn(&str) -> Option<String>,
+    send: impl Fn(&str, &str) -> Sent,
+) {
+    let new: Vec<&(String, Mark)> = stopped
+        .iter()
+        .filter(|(who, mark)| {
+            who != WATCHMAN
+                && now_ms - mark.at_ms >= PROMPT_MS
+                && kept.prompts_told.get(who) != Some(&mark.at_ms)
+        })
+        .collect();
+    let Some(to) = address(WATCHMAN).filter(|_| !new.is_empty()) else {
+        return;
+    };
+    let lines: Vec<String> = new
+        .iter()
+        .map(|(who, _)| format!("{who} is waiting for the person: `rally attach {who}`"))
+        .collect();
+    let body = format!(
+        "{}\nIts agent has stopped at a question only the person can answer, such as a permission. Tell them now, \
+         with the command. Never answer it, and don't have another agent do it. Nobody is waiting for a reply.",
+        lines.join("\n")
+    );
+    match send(&to, &body) {
+        Sent::Delivered { .. } => {}
+        // It may have arrived, so it isn't sent again.
+        Sent::Failed(why) => {
+            kept.unreached.insert(WATCHMAN.to_owned(), why);
+        }
+        // Tried again at the next look.
+        Sent::NotHere(why) => {
+            kept.unreached.insert(WATCHMAN.to_owned(), why);
+            return;
+        }
+    }
+    for (who, mark) in new {
+        kept.prompts_told.insert(who.clone(), mark.at_ms);
+    }
+}
+
 /// What's kept. A file that can't be read is started again: at worst, one check comes early.
 fn read(home: &Home) -> Kept {
     view::read_json(&file(home))
@@ -202,6 +254,15 @@ pub fn look(home: &Home, marshal: &str, now_ms: i64) -> Result<Kept, String> {
     tell_room(
         &mut kept,
         &room,
+        now_ms,
+        |who| launch::address(home, who),
+        send,
+    );
+    // tmux not answering is said by `rally status`, and is no reason to miss a check.
+    let stopped = launch::all_stopped_at(home).unwrap_or_default();
+    tell_prompts(
+        &mut kept,
+        &stopped,
         now_ms,
         |who| launch::address(home, who),
         send,
@@ -313,6 +374,40 @@ mod tests {
             message_id: "m".into(),
             to_session_id: "s".into(),
         }
+    }
+
+    /// RAL-330: the Watchman hears of each prompt once, whether or not a rally is open, and not of its own.
+    #[test]
+    fn the_watchman_is_told_once_of_an_agent_that_waits_for_the_person() {
+        let mark = |at_ms| Mark {
+            kind: "permission_prompt".into(),
+            at_ms,
+        };
+        let mut kept = Kept::default();
+        let mut look = |stopped: &[(String, Mark)], now: i64, sent: fn() -> Sent| {
+            let told = RefCell::new(Vec::new());
+            let address = |who: &str| Some(format!("{who}-id"));
+            tell_prompts(&mut kept, stopped, now, address, |to, body| {
+                assert_eq!(to, "watchman-id");
+                told.borrow_mut().push(body.to_owned());
+                sent()
+            });
+            told.into_inner()
+        };
+        let team = |at_ms| vec![("team-2".to_owned(), mark(at_ms))];
+        assert!(
+            look(&team(0), PROMPT_MS - 1, delivered).is_empty(),
+            "just asked"
+        );
+        let gone = || Sent::NotHere("not here".into());
+        assert_eq!(look(&team(0), PROMPT_MS, gone).len(), 1);
+        let told = look(&team(0), 2 * PROMPT_MS, delivered);
+        assert!(told[0].contains("`rally attach team-2`"), "{told:?}");
+        assert!(told[0].contains("Never answer it"), "{told:?}");
+        assert!(look(&team(0), 9 * PROMPT_MS, delivered).is_empty(), "once");
+        assert_eq!(look(&team(1), 9 * PROMPT_MS, delivered).len(), 1, "another");
+        let own = vec![(WATCHMAN.to_owned(), mark(0))];
+        assert!(look(&own, 9 * PROMPT_MS, delivered).is_empty());
     }
 
     #[test]

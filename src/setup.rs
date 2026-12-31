@@ -127,7 +127,10 @@ pub fn run(home: &Home, current: Option<Settings>) -> Result<Option<Settings>, S
 
 /// `rally setup --yes`: the defaults, asking nothing, so it never grants a permission.
 pub fn defaults(home: &Home) -> Result<Settings, String> {
-    let settings = Settings::default();
+    let settings = Settings {
+        teams_in: Some(Place::Background),
+        ..Settings::default()
+    };
     settings.save(home)?;
     Ok(settings)
 }
@@ -407,7 +410,10 @@ impl Asking<'_> {
         };
         settings.lamplighter = lamplighter;
 
-        let now = (settings.teams, settings.teams_in.unwrap_or(Place::Window));
+        let now = (
+            settings.teams,
+            settings.teams_in.unwrap_or(Place::Background),
+        );
         // The place that isn't shown, so that both are seen.
         let example = match now.1 {
             Place::Window => "3 background",
@@ -841,7 +847,7 @@ mod tests {
     fn enter_each_time_is_the_defaults_and_grants_nothing() {
         let (got, out) = asked_with(None, SIGNED_IN, "\n\n\n\n\n");
         assert!(got.finished && got.key.is_none());
-        let teams_in = Some(Place::Window);
+        let teams_in = Some(Place::Background);
         assert_eq!(
             got.settings,
             Settings {
@@ -871,9 +877,9 @@ mod tests {
     fn where_the_teams_run_is_answered_with_how_many() {
         use Place::{Background, Window};
         for (typed, wanted) in [
-            ("", (4, Window)),
-            ("6", (6, Window)),
-            ("background", (4, Background)),
+            ("", (4, Background)),
+            ("6", (6, Background)),
+            ("window", (4, Window)),
             ("3 background", (3, Background)),
             ("b 2", (2, Background)),
             ("2 windows", (2, Window)),
@@ -887,14 +893,8 @@ mod tests {
         }
         for wrong in ["0 window", "3 4", "window background", "3 attic", "13 b"] {
             let (_, out) = asked(None, &format!("\n\n\n{wrong}\n\n\n"));
-            assert!(
-                out.contains("both, such as: 3 background"),
-                "{wrong}: {out}"
-            );
-            assert!(
-                out.contains("or both, for example: 3 background\n"),
-                "{out}"
-            );
+            assert!(out.contains("both, such as: 3 window"), "{wrong}: {out}");
+            assert!(out.contains("or both, for example: 3 window\n"), "{out}");
         }
         // Someone who set Rally up with 0.1.0 has said nothing yet.
         let old: Settings = serde_json::from_str(r#"{"version": 1, "teams": 4}"#).unwrap();
@@ -1019,7 +1019,7 @@ mod tests {
         let other = Settings {
             agent: AgentChoice::Other,
             agent_command: vec!["my-agent".to_owned()],
-            teams_in: Some(Place::Window),
+            teams_in: Some(Place::Background),
             ..Settings::default()
         };
         let asked = |current: &Settings, typed: &str| {
@@ -1138,7 +1138,11 @@ mod tests {
             ..Settings::default()
         };
         given.save(&home).unwrap();
-        assert_eq!(defaults(&home).unwrap(), Settings::default());
-        assert_eq!(Settings::load(&home).unwrap(), Some(Settings::default()));
+        let wanted = Settings {
+            teams_in: Some(Place::Background),
+            ..Settings::default()
+        };
+        assert_eq!(defaults(&home).unwrap(), wanted);
+        assert_eq!(Settings::load(&home).unwrap(), Some(wanted));
     }
 }

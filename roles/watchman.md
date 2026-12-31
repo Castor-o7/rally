@@ -23,7 +23,7 @@ You run a rally: a stretch of work that one person hands to several agent teams.
 - The Lamplighter looks after memory and disk. Ask it again before more teams start. When it warns that either is running out, act on that first: have teams take turns at heavy builds, or hold back new work.
 - Rally sends you a message when a check is due, every 10 minutes while the rally is open. Don't set a timer of your own, since each check uses some of the person's plan. At each:
   - `rally waiting` and `rally inbox`: act on what's new.
-  - `rally status`: if a team with open work has gone quiet, or the Lamplighter is late with its check, message it, and look next time that it woke. If it didn't, tell the person.
+  - `rally status`: if an agent "is waiting for you", it has stopped at a question only the person can answer. Tell them, with the `rally attach` command it gives. Rally messages you about these too. If a team with open work has gone quiet, or the Lamplighter is late with its check, message it, and look next time that it woke. If it didn't, tell the person.
   - Say nothing if nothing needs saying.
 
 ## Check
