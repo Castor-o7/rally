@@ -55,7 +55,7 @@ Where you use Rally:
   itself, and the error gives `--request-key <KEY>` to retry by hand; that records it once at most (RAL-224).
 - **Record a merge**: `rally merge <STORY> --commit <full commit>`, run in a checkout of the repository.
   It records only a commit on the default branch (RAL-220): it fetches, then asks git, or GitHub where the
-  checkout can't say; `--unconfirmed` records it without checking, and the record keeps that.
+  checkout can't say; `--unconfirmed` records it without that check, and merges nothing.
 - **Assign a story** (the watchman, once the roadmap is cleared):
   `rally assign <STORY> --team <team> --note "..."`, ended with `--end`.
 - **A story in parts**: `rally submit <STORY> --part k [--of n] ...`, then a verify or send-back

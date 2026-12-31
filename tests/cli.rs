@@ -2602,7 +2602,7 @@ fn a_merge_is_recorded_only_for_a_commit_on_the_default_branch() {
     assert!(!out.status.success());
     let error = String::from_utf8_lossy(&out.stderr);
     assert!(
-        error.contains("isn't on main") && error.contains("--unconfirmed"),
+        error.contains("isn't on main") && !error.contains("--unconfirmed"),
         "{error}"
     );
 
@@ -2610,7 +2610,10 @@ fn a_merge_is_recorded_only_for_a_commit_on_the_default_branch() {
     let out = merge(&unknown, &[]);
     assert!(!out.status.success());
     let error = String::from_utf8_lossy(&out.stderr);
-    assert!(error.contains("couldn't confirm"), "{error}");
+    assert!(
+        error.contains("couldn't confirm") && !error.contains("--unconfirmed"),
+        "{error}"
+    );
     let out = merge(&unknown, &["--unconfirmed"]);
     assert!(
         out.status.success(),

@@ -48,7 +48,8 @@ worktrees. That's accepted as evidence without `--not-checkable`, and:
   is the command's own check, on the machine it runs on. The service can't repeat it.
 - The service asks GitHub nothing, and records an `evidence_check` with `checkable: false`, the commit, and the reason
   "not checked against GitHub: the commit is in a local repository". It says nothing of CI.
-- `rally merge` looks for the commit on the repository's own `main`, or `master`, and fetches nothing.
+- `rally merge` looks for the commit on the repository's own `main`, or `master`, and fetches nothing. With
+  `--unconfirmed`, one that isn't there is recorded and marked: see "A merge that didn't happen" in [service.md](service.md).
 
 A service older than RAL-278 records such evidence as not checkable, without the commit.
 

@@ -107,6 +107,9 @@ struct Service {
     /// Whether a submit may carry its diff against the default branch (RAL-226). Off until the
     /// operator sets `--submit-diffs`.
     submit_diffs: bool,
+    /// Whether a merge may say its commit wasn't on the default branch (RAL-366). Off until the
+    /// operator sets `--merge-checks`.
+    merge_checks: bool,
     /// Whether the person's answers are taken (RAL-284): off unless the operator sets `--answers`.
     answers: bool,
     /// The open rally's room on Marshal (RAL-233), once started under `--rally-rooms`.
@@ -301,6 +304,8 @@ pub struct Rules {
     pub request_keys: bool,
     /// Take a submit's diff against the default branch into its record (RAL-226).
     pub submit_diffs: bool,
+    /// Take the mark on a merge whose commit wasn't on the default branch (RAL-366).
+    pub merge_checks: bool,
     /// Take the person's answers, from the dashboard's pairing (RAL-284).
     pub answers: bool,
     /// Keep the open rally's room on Marshal and serve `rally broadcast` (RAL-233).
@@ -380,6 +385,7 @@ fn router(
         rally_openers,
         request_keys,
         submit_diffs,
+        merge_checks,
         answers,
         rally_rooms,
     } = rules;
@@ -393,6 +399,7 @@ fn router(
         rally_openers,
         request_keys,
         submit_diffs,
+        merge_checks,
         answers,
         rooms: std::sync::OnceLock::new(),
         state_dir,
@@ -893,6 +900,12 @@ async fn write_record(
         return failure(
             StatusCode::BAD_REQUEST,
             "this service doesn't take a submit's diff yet (RAL-226): send it without one",
+        );
+    }
+    if !service.merge_checks && submit["change"] == "merge" && submit.get("not_on").is_some() {
+        return failure(
+            StatusCode::BAD_REQUEST,
+            "this service doesn't take a merge's `not_on` yet (RAL-366): send it without one",
         );
     }
     // A shelve is measured by the service's window, not one the writer chose (RAL-56).
@@ -1439,6 +1452,8 @@ async fn whoami(
         "request_keys": service.request_keys,
         // Whether a submit may carry its diff (RAL-226): the CLI sends it only then.
         "submit_diffs": service.submit_diffs,
+        // Whether a merge may say its commit wasn't on the default branch (RAL-366), the same way.
+        "merge_checks": service.merge_checks,
         "answers": service.answers, "viewer": identity.viewer,
     }))
     .into_response()

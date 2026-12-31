@@ -1247,6 +1247,7 @@ impl<'a> Set<'a> {
             .args([
                 "--request-keys",
                 "--submit-diffs",
+                "--merge-checks",
                 "--rally-rooms",
                 "--answers",
             ]);

@@ -1060,7 +1060,8 @@ running after this command ends.")]
         /// Record it without checking that the commit is on the repository's default branch
         /// (RAL-220), such as for a backfill or while GitHub is down. Without it, a commit the
         /// local checkout (after a fetch) or GitHub says isn't on the default branch is refused,
-        /// and so is one neither can say. The record keeps that it wasn't confirmed.
+        /// and so is one neither can say. The record keeps that it wasn't confirmed. In a project
+        /// with no GitHub remote, a commit that isn't on its default branch is still marked so.
         #[arg(long)]
         unconfirmed: bool,
     },
@@ -7077,26 +7078,41 @@ fn run(cli: Cli, command: Command) -> Result<String, Box<dyn std::error::Error>>
             // RAL-220: only a commit on the repository's default branch is recorded as merged,
             // unless the writer says it's unconfirmed, which skips the check.
             let mut body = json!({"change": "merge", "story": story, "commit": commit});
+            let here = std::env::current_dir()?;
             if unconfirmed {
                 body["unconfirmed"] = json!(true);
+                // In a project that isn't on GitHub there's always somewhere to look (RAL-366).
+                merge_found = rally::merge_check::local_project(&here, &commit)
+                    .map(|found| found.unwrap_or_else(rally::merge_check::Reach::Unknown));
             } else {
                 let config = config_path(cli.config.clone())?;
                 let found = merge_reach(location.as_ref(), &config, &story, &commit);
+                // Each refusal ends with what to do. An agent takes a way round that it's offered
+                // (RAL-366); `--help` has it.
                 match &found {
                     rally::merge_check::Reach::OnDefault { .. } => {}
+                    rally::merge_check::Reach::NotOnDefault { branch, .. }
+                        if !rally::merge_check::on_github(&here) =>
+                    {
+                        return Err(format!(
+                            "{commit} isn't on {branch}, this project's default branch: merge it \
+                             there first, then record it"
+                        )
+                        .into());
+                    }
                     rally::merge_check::Reach::NotOnDefault { branch, how } => {
                         return Err(format!(
                             "{commit} isn't on {branch}, the repository's default branch \
                              ({how}): push or merge it first, then record the commit on \
-                             {branch}; --unconfirmed records it without checking"
+                             {branch}"
                         )
                         .into());
                     }
                     rally::merge_check::Reach::Unknown(why) => {
                         return Err(format!(
                             "couldn't confirm {commit} is on the repository's default branch: \
-                             {why}. Run it in a checkout of the repository, or give \
-                             --unconfirmed to record it without checking"
+                             {why}. Merge it there first if it isn't, then record it in a \
+                             checkout of the repository that has it"
                         )
                         .into());
                     }
@@ -7181,6 +7197,14 @@ fn run(cli: Cli, command: Command) -> Result<String, Box<dyn std::error::Error>>
         )
     });
     let backend = Backend::choose(location.as_ref(), &config, true)?;
+    // Said before the rally closes, and again with what it prints (RAL-366).
+    let not_merged = (body["change"] == "close_rally")
+        .then(|| recorded_not_merged(&backend))
+        .flatten();
+    if let Some(warning) = &not_merged {
+        eprintln!("rally: {}", escape_for_terminal(warning));
+    }
+    let mut merge_marked = false;
     let mut out = match backend {
         Backend::File(store) => {
             let credential = cli
@@ -7204,8 +7228,16 @@ fn run(cli: Cli, command: Command) -> Result<String, Box<dyn std::error::Error>>
             {
                 body["diff"] = json!(diff);
             }
+            // So does what a merge's commit was missing from (RAL-366).
+            if let Some(rally::merge_check::Reach::NotOnDefault { branch, .. }) = &merge_found
+                && body["change"] == "merge"
+                && whoami_says(&pairing, "merge_checks")
+            {
+                body["not_on"] = json!(branch);
+            }
             let request = json!({"kind": kind, "declared_name": name, "body": body}).to_string();
             let mut out = post_record(&pairing, &request, &body, request_key.as_deref())?;
+            merge_marked = body.get("not_on").is_some();
             // Said for a submission only, which is the write that may carry one (RAL-226).
             if submit_diff.is_some() {
                 out["diff_recorded"] = json!(body.get("diff").is_some());
@@ -7228,6 +7260,20 @@ fn run(cli: Cli, command: Command) -> Result<String, Box<dyn std::error::Error>>
     // commit's CI says, read now and printed, recorded nowhere.
     if let Some(found) = merge_found {
         out["on_default_branch"] = found.note();
+        if let rally::merge_check::Reach::NotOnDefault { branch, .. } = &found {
+            let marked = if merge_marked {
+                format!(", marked as not on {branch}")
+            } else {
+                String::new()
+            };
+            out["warning"] = json!(format!(
+                "this commit isn't on {branch}, so the work isn't merged. It's recorded{marked}. \
+                 Merge it, then run `rally merge` again"
+            ));
+        }
+    }
+    if let Some(warning) = not_merged {
+        out["warning"] = json!(warning);
     }
     if let Some((story, commit)) = merged {
         merge_notes(
@@ -7696,6 +7742,50 @@ fn newest_submission(
         .unwrap_or_default())
 }
 
+/// The merges recorded in the open rally whose commits weren't on the default branch then, and
+/// aren't now by this folder's checkout (RAL-366). Where it can't say, what the record says stands.
+/// Nothing that can't be read keeps a rally open.
+fn recorded_not_merged(backend: &Backend) -> Option<String> {
+    let rallies = backend
+        .read_value("/v1/rallies", None, &Page::default(), views::rallies)
+        .ok()?;
+    let opened = rallies["open"]["seq"].as_u64()?;
+    let (stories, _) = backend
+        .read_all("/v1/stories", "stories", NEXT_PAGES, |ledger, page| {
+            views::stories(ledger, None, page)
+        })
+        .ok()?;
+    let here = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let missing: Vec<(String, String)> = stories["stories"]
+        .as_object()?
+        .iter()
+        .filter_map(|(id, story)| {
+            let mark = &story["not_on_default"];
+            let commit = mark["commit"].as_str()?;
+            if mark["seq"].as_u64()? < opened
+                || matches!(
+                    rally::merge_check::local_project(&here, commit),
+                    Some(Ok(rally::merge_check::Reach::OnDefault { .. }))
+                )
+            {
+                return None;
+            }
+            let said = mark["said"].as_str()?;
+            let branch = said
+                .strip_prefix("this commit wasn't on ")?
+                .strip_suffix(" when the merge was recorded")?;
+            let short = &commit[..commit.len().min(7)];
+            Some((branch.to_owned(), format!("{id} ({short})")))
+        })
+        .collect();
+    let branch = &missing.first()?.0;
+    let named: Vec<&str> = missing.iter().map(|(_, story)| story.as_str()).collect();
+    Some(format!(
+        "recorded as merged, but not on {branch}: {}. Closing the rally anyway.",
+        named.join(", ")
+    ))
+}
+
 /// Whether `commit` is on the default branch of the story's repository (RAL-220): this folder's
 /// checkout first, when it is that repository (or the story names none), then GitHub.
 fn merge_reach(
@@ -7714,7 +7804,10 @@ fn merge_reach(
             .unwrap_or_else(rally::merge_check::Reach::Unknown);
     }
     rally::merge_check::reach(
-        || rally::merge_check::local(&here, repo.as_deref(), commit),
+        || {
+            rally::merge_check::local_project(&here, commit)
+                .unwrap_or_else(|| rally::merge_check::local(&here, repo.as_deref(), commit))
+        },
         || match &repo {
             Some(repo) => rally::merge_check::github(repo, commit),
             None => Err("the story's evidence names no repository to ask".into()),

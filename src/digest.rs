@@ -1396,8 +1396,16 @@ pub fn render(
                     .as_u64()
                     .map(|n| format!("; landed in batch {n} [declared]"))
                     .unwrap_or_default();
+                // Loudly: a merge can be recorded and never have happened (RAL-366).
+                let missing = match r.body["not_on"].as_str() {
+                    Some(branch) => format!(
+                        "; NOT MERGED? this commit wasn't on {} when this was recorded",
+                        clean(branch)
+                    ),
+                    None => String::new(),
+                };
                 format!(
-                    "- {story}: at {} {} [declared]{batch}{note}",
+                    "- {story}: at {} {} [declared]{missing}{batch}{note}",
                     short(&r.text("commit")),
                     age(r.at_ms, now_ms)
                 )

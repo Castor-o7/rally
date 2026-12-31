@@ -2,6 +2,13 @@
 
 The notes for 0.1.0 and 0.1.1 are on the [releases page](https://github.com/Castor-o7/rally/releases).
 
+## Not released yet
+
+- In a repository with no GitHub remote, `rally merge --unconfirmed` marks a merge whose commit isn't on the default branch,
+  and `rally close-rally` names it. A refused `rally merge` ends with what to do, and no longer offers `--unconfirmed`.
+- `rally` says which role's program is missing before it starts anything, and `rally begin` before it opens a rally.
+- Codex no longer closes when a session goes on after `rally stop` and `rally`.
+
 ## 0.2.0
 
 To update from 0.1.1: `rally stop`, run the install line again, then `rally`. The ledger, settings and conversations stay.

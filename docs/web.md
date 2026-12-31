@@ -248,6 +248,7 @@ runs past the window. Reaching the page from a phone is a separate matter, RAL-3
   (whether the commit exists, names the story, and what its CI says, or why it wasn't checked), labelled
   observed. Each says how long ago it was written. A check of an earlier submission isn't shown as this one's.
   A submission whose commit changes no file, or is already on the default branch, says so, declared, here and on the story's page (RAL-365).
+  So does a merge whose commit wasn't on the default branch when it was recorded (RAL-366).
   The service has to run RAL-27's code for the evidence to appear; a viewer reading the host's database shows it
   either way.
 - **Track records** (RAL-27), under Teams, repeat `rally track-record`: each team's verifications and

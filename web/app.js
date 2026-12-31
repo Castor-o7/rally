@@ -584,6 +584,12 @@ function nothingNew(from) {
   return already && [already[1].replace(/^a/, "A"), "this commit " + already[2]];
 }
 
+// What the server says of a merge whose commit wasn't on the default branch (RAL-366), to follow
+// "Not merged: ".
+function notMerged(said) {
+  return said.replace(/the merge was recorded$/, "it was recorded");
+}
+
 // Evidence for stories in review or verified (RAL-27): what the team submitted, declared, beside
 // Rally's own check of it, observed, each with how old it is. Newest submission first.
 function evidenceGroup(stories, untrusted, now) {
@@ -607,6 +613,9 @@ function evidenceGroup(stories, untrusted, now) {
       const evidence = story.evidence;
       const check = evidence.check;
       const short = shortCommit(evidence.text);
+      const empty = nothingNew(evidence);
+      const remarks = empty ? [empty.join(": ")] : [];
+      if (story.not_on_default) remarks.push("Not merged: " + notMerged(story.not_on_default.said));
       const cells = [
         { text: id, className: "nowrap" },
         // A verified state is itself the watchman's record, so it isn't labelled "verified"
@@ -614,7 +623,7 @@ function evidenceGroup(stories, untrusted, now) {
         { text: statePill(story.state), label: story.state === "verified" ? undefined : "declared",
           className: "nowrap" },
         { text: ago(evidence.at_ms, now), className: "nowrap" },
-        nothingNew(evidence) ? { text: [short || evidence.text, " · " + nothingNew(evidence).join(": ")],
+        remarks.length ? { text: [short || evidence.text, ...remarks.map((said) => " · " + said)],
           label: "declared", className: "text" }
           : short ? { text: short, label: "declared", className: "nowrap" }
           : { text: evidence.text, label: "declared", className: "text" },
@@ -1725,6 +1734,7 @@ function renderStory(status, id, now) {
   if (detail.parts) fact("Parts", detail.parts, "declared");
   fact("Verified at", detail.verified_commit, "verified");
   fact("Merged at", detail.merged_commit, "declared");
+  if (detail.not_on_default) fact("Not merged", notMerged(detail.not_on_default), "declared");
   if (!handed && !detail.parts) work.append(el("p", "muted", "Nothing submitted yet."));
   root.append(work);
 

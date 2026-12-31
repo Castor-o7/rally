@@ -33,14 +33,15 @@ With Rally, agents have a method of reporting their current working state, and w
 
 ## Status
 
-This describes 0.2.0. [CHANGELOG.md](CHANGELOG.md) lists what changed since 0.1.1, and what is missing.
+This describes `main`. The release that the install line gives is 0.2.0. [CHANGELOG.md](CHANGELOG.md) lists what `main` has
+beyond it, and what is missing.
 
 | | |
 |---|---|
 | Platform | Linux x86_64 with glibc 2.31 or later. The code has macOS paths, but there is no macOS download |
 | Users | One person, one machine. The packaged service listens on loopback only |
 | Projects | One at a time, with one open rally, for each Rally home. While any session is open, `rally` typed in another folder opens the project already running |
-| Agents | Any that runs in a terminal can be started by its command, without messages, resuming or prompt detection. Two have an [agent file](#agents) that adds those. Claude Code is the agent Rally is used with. **Codex doesn't work yet. Qwen Code has been tried, and isn't supported**: see [Agents](#agents) |
+| Agents | Any that runs in a terminal can be started by its command, without messages, resuming or prompt detection. Two have an [agent file](#agents) that adds those. Claude Code is the only agent that has run whole rallies so far. **Codex doesn't work yet. Qwen Code has been tried, and isn't supported**: see [Agents](#agents) |
 | Shared machines | **0.1.0 is unsafe on one:** another account can read Rally's messages, send messages to the agents, and answer in the user's name. 0.1.1 closes this on Linux: see [Security](#security) |
 
 ## Install, run, remove
@@ -203,7 +204,8 @@ in and keeps the old one.
   record is accepted only for a story in review.
 - **`verify` needs a full commit hash.** If the evidence was amended, the hash must be the amended one.
 - **`merge` records a commit and changes no state.** The CLI first checks that the commit is on the default branch, unless
-  given `--unconfirmed`. `rally show` flags a merged commit that differs from the one verified.
+  given `--unconfirmed`. In a repository with no GitHub remote it checks even then, and marks a merge whose commit isn't
+  there (`not_on_default`, or `NOT MERGED?` in the digest). `rally show` flags a merged commit that differs from the one verified.
 - **A story can be in parts,** each submitted and verified separately ([docs/parts.md](docs/parts.md)).
 - **`correct`** appends a record that annotates an earlier one and can change the state. Nothing is edited in place.
 
@@ -299,8 +301,7 @@ a command of the user's own. Neither is supported yet.
 
 - **Codex** did not finish a story. Its default sandbox blocks the network, which `rally` commands need, and blocks a
   commit in a team's worktree. Rally doesn't change those settings or ask about them. Its agent file has been run
-  with the real Codex, but not with a model that answers. After `rally stop` and `rally`, a session that goes on with its
-  earlier conversation may close at once.
+  with the real Codex, but not with a model that answers.
 - **Qwen Code** has no agent file. As a team it finished one small story. As the Watchman it recorded a merge that it
   hadn't made.
 
