@@ -106,6 +106,14 @@ pub fn ci_note(read: Result<Ci, String>) -> Value {
                 crate::session::clean(url)
             ),
         ),
+        Ok(Ci::Cancelled { workflow, url }) => (
+            "cancelled",
+            format!(
+                "{} on the merged commit was cancelled before it finished, so it neither passed nor failed: {}",
+                crate::session::clean(workflow),
+                crate::session::clean(url)
+            ),
+        ),
         Ok(Ci::Running) => (
             "running",
             "running; the digest's RAL-102 section checks again".to_owned(),
@@ -255,6 +263,11 @@ mod tests {
         }));
         assert_eq!(failed["state"], "failed");
         assert!(failed["said"].as_str().unwrap().starts_with("CI failed"));
+        let cancelled = ci_note(Ok(Ci::Cancelled {
+            workflow: "CI".into(),
+            url: "u".into(),
+        }));
+        assert_eq!(cancelled["state"], "cancelled");
         assert_eq!(ci_note(Err("gh: offline".into()))["state"], "unread");
     }
 }

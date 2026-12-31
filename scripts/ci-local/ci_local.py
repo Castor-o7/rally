@@ -846,7 +846,7 @@ PG_START = r"""
 ci_pg_dir="$TMPDIR/pg"
 initdb -D "$ci_pg_dir" -U postgres --auth=trust -E UTF8 >/dev/null
 ci_pg_port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
-pg_ctl -D "$ci_pg_dir" -o "-p $ci_pg_port -k $ci_pg_dir -c listen_addresses=127.0.0.1" -l "$ci_pg_dir.log" -w start >/dev/null
+pg_ctl -D "$ci_pg_dir" -o "-p $ci_pg_port -k $ci_pg_dir -c listen_addresses=127.0.0.1 -c fsync=off" -l "$ci_pg_dir.log" -w start >/dev/null
 trap 'pg_ctl -D "$ci_pg_dir" -m fast -w stop >/dev/null 2>&1 || true' EXIT
 export CI_POSTGRES_PORT=$ci_pg_port
 export CI_POSTGRES_URL="postgres://postgres@127.0.0.1:$ci_pg_port/postgres"

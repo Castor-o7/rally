@@ -2,11 +2,11 @@
 # Builds the Marshal that Rally ships (RAL-274): the daemon and the shim, from Castor-o7/marshal at a pinned commit,
 # with the licences of everything in them.
 # usage: scripts/release/build-marshal.sh <out-dir> [work-dir]
-# Needs cargo, git, python3, a C compiler and what build-openssl.sh needs. OPENSSL_DIR names one already built.
+# Needs git, python3, a C compiler, the Rust that check-rust.sh names and what build-openssl.sh needs. OPENSSL_DIR names one already built.
 set -euo pipefail
 
 version=0.61.0
-commit=670bb65ade2685ee91dc55b2e7d6846a0f0b9c7e
+commit=507a46b8040aee330f9652532151e961cbfb2bee
 repo=https://github.com/Castor-o7/marshal
 
 here=$(cd "$(dirname "$0")" && pwd -P)
@@ -15,6 +15,7 @@ work=${2:-$(mktemp -d)}
 mkdir -p "$out" "$work"; out=$(cd "$out" && pwd -P); work=$(cd "$work" && pwd -P)
 [ -z "$(ls -A "$out")" ] || { echo "build-marshal: $out isn't empty" >&2; exit 1; }
 
+"$here/check-rust.sh"
 if [ -z "${OPENSSL_DIR:-}" ]; then
   "$here/build-openssl.sh" "$work/openssl-static" "$work"
   export OPENSSL_DIR=$work/openssl-static

@@ -151,9 +151,11 @@ pass checks the base's CI on what landed, until it can say how it went:
 - What landed is found as RAL-31 finds it: the merged pull request's merge or squash commit when the recorded
   commit was its head, or the commit itself. Then `gh run list --repo <owner/repo> --commit <it>` reads its runs,
   read-only, with the repository taken from the story's evidence. Only runs on a push count.
-- **A failed run** (failure, cancelled, timed out, startup failure, action required) is told at once in a
+- **A failed run** (failure, timed out, startup failure, action required) is told at once in a
   "Base CI after merges (RAL-102)" section, with the workflow, the commit and the run's address, and the digest
   goes now rather than after the quiet period.
+- **A cancelled run** (RAL-329), as when GitHub drops it for a newer push, is said to be that, and not a red base: it neither
+  passed nor failed. The line waits for a digest that's going anyway. A failed run, or one still going, comes first.
 - **Still running**: listed in a digest that's going anyway, and checked again each pass. After 2 hours it's told
   as not finished, and no longer checked.
 - **No run**: given 10 minutes, since GitHub starts one a little after a push, then told.
