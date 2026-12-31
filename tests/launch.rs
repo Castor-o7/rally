@@ -632,6 +632,19 @@ fn help_is_one_short_page_and_all_of_it_is_still_there() {
     help(&["status", "--on-behalf"]);
     // The options most people never need are there, after the rest.
     let view = help(&["view", "--help"]);
+    // RAL-334: the names people try first mean the same, and no help lists them.
+    for other in ["viewer", "dashboard"] {
+        assert_eq!(help(&[other, "--help"]), view);
+        for list in [help(&["--help"]), help(&["--help", "--all"])] {
+            assert!(
+                !list.lines().any(|line| {
+                    let line = line.trim_start().trim_start_matches("rally ");
+                    line.split_whitespace().next() == Some(other)
+                }),
+                "{other}: {list}"
+            );
+        }
+    }
     let (usual, advanced) = view.split_once("Advanced options:").unwrap();
     for option in [
         "--restart",
