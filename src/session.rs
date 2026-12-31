@@ -1044,11 +1044,9 @@ mod tests {
 
     #[test]
     fn an_unreachable_service_fails_quickly() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap().to_string();
-        drop(listener);
         let pairing = Pairing {
-            address,
+            // The system never hands a port this low out, as it may one just freed (RAL-319).
+            address: "127.0.0.1:1".into(),
             fingerprint: "00".repeat(32),
             token: "t".into(),
         };
