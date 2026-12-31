@@ -127,8 +127,12 @@ impl Trial {
 
     /// Types `rally` in a terminal of its own.
     fn type_rally(&self, terminal: &str, folder: &str) {
+        self.type_rally_with(terminal, folder, &[]);
+    }
+
+    fn type_rally_with(&self, terminal: &str, folder: &str, args: &[&str]) {
         let folder = self.path(folder).display().to_string();
-        let done = self.outer(&[
+        let mut typed = vec![
             "new-session",
             "-d",
             "-s",
@@ -140,12 +144,31 @@ impl Trial {
             "-c",
             &folder,
             env!("CARGO_BIN_EXE_rally"),
-        ]);
+        ];
+        typed.extend(args);
+        let done = self.outer(&typed);
         assert!(
             done.status.success(),
             "{}",
             String::from_utf8_lossy(&done.stderr)
         );
+    }
+
+    /// Types `rally key` in a terminal of its own, and each of `answers` once its question is there.
+    fn type_key(&self, terminal: &str, answers: &[(&str, &str)]) {
+        self.type_rally_with(terminal, "app", &["key"]);
+        for (question, answer) in answers {
+            let until = Instant::now() + Duration::from_secs(20);
+            loop {
+                let shown = said(&self.outer(&["capture-pane", "-p", "-t", terminal]));
+                if shown.contains(question) {
+                    break;
+                }
+                assert!(Instant::now() < until, "wanted {question:?}, have {shown}");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            self.outer(&["send-keys", "-t", terminal, answer, "Enter"]);
+        }
     }
 
     fn close(&self, terminal: &str) {
@@ -879,6 +902,46 @@ fn each_role_runs_its_own_agent() {
         digest["unsent"].is_null(),
         "the Watchman is sent it: {digest}"
     );
+}
+
+/// RAL-359: a role's own agent can be given its key, whether or not another role's agent takes one.
+#[test]
+fn a_role_s_own_agent_gets_its_key() {
+    let trial = Trial::new();
+    std::fs::copy(trial.path("bin/claude"), trial.path("bin/my-agent")).unwrap();
+    let own =
+        r#"{"agent": "other", "command": ["my-agent", "{start}"], "key_variable": "MY_AGENT_KEY"}"#;
+    let settings = |main: &str| {
+        let text = format!(
+            r#"{{"teams": 1, "terminal": "none", "agent": "{main}", "agents": {{"lamplighter": {own}}}}}"#
+        );
+        std::fs::write(trial.path("h/settings.json"), text).unwrap();
+    };
+    let kept = |name: &str| {
+        let until = Instant::now() + Duration::from_secs(20);
+        let file = trial.path("h/keys").join(name);
+        while !file.exists() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        std::fs::read_to_string(file).unwrap_or_default()
+    };
+    // Codex takes none, so there's nothing to ask.
+    settings("codex");
+    trial.type_key("k1", &[("Enter = leave it", "sk-made-up-only")]);
+    assert_eq!(kept("other-lamplighter").trim(), "sk-made-up-only");
+    std::fs::remove_file(trial.path("h/keys/other-lamplighter")).unwrap();
+
+    settings("claude");
+    let key = "sk-made-up-0123456789";
+    trial.type_key("k2", &[("Type a number", "2"), ("Enter = leave it", key)]);
+    assert_eq!(kept("other-lamplighter").trim(), key);
+    assert!(!trial.path("h/keys/claude").exists());
+    trial.type_rally("one", "app");
+    trial.wait_for(&["lamplighter 0", "watchman 1"]);
+    for start in trial.starts(2) {
+        let wanted = if start[0] == "lamplighter" { key } else { "" };
+        assert_eq!(start[4], wanted, "{start:?}");
+    }
 }
 
 /// An agent Rally knows nothing about, started by the person's own command.

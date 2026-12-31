@@ -11,7 +11,8 @@ a key, use is billed to the key. An `ANTHROPIC_API_KEY` in the person's own shel
 Another agent reads its key from a variable, which the person names in setup. `rally with-key` sets it and becomes the agent,
 so the key is on no command line. The commands that agent runs can see it, and setup says so.
 
-**Later.** `rally key` adds, replaces or removes it, typed hidden as in setup.
+**Later.** `rally key` adds, replaces or removes it, typed hidden as in setup. A role with an agent of its own has a key of its
+own, `keys/other-<role>` for one started by a command. When there's more than one agent to choose from, `rally key` asks whose.
 
 **What an agent is refused.** The same settings deny the reading command and the key's folder, and Claude Code asks
 the person before an agent runs `rally key`. An agent works

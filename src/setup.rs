@@ -12,7 +12,7 @@ use rustix::termios::{LocalModes, OptionalActions, SpecialCodeIndex, tcgetattr, 
 use crate::agent::{self, Agent, Own};
 use crate::home::Home;
 use crate::key::{self, Key};
-use crate::settings::{MAX_TEAMS, OWN_COMMAND, Place, Settings};
+use crate::settings::{MAX_TEAMS, OWN_COMMAND, Place, Role, Settings};
 use crate::terminal;
 
 /// How long a tool may take to answer before Rally goes on without its answer.
@@ -141,10 +141,17 @@ pub fn run(home: &Home, current: Option<Settings>) -> Result<Option<Settings>, S
     Ok(Some(answers.settings))
 }
 
-/// `rally setup --yes`: the defaults, asking nothing, so it never grants a permission.
+/// `rally setup --yes`: the defaults, asking nothing, so it never grants a permission. The agents the person chose aren't
+/// ours to change back (RAL-359).
 pub fn defaults(home: &Home) -> Result<Settings, String> {
+    // Settings that can't be read are what this replaces.
+    let before = Settings::load(home).ok().flatten().unwrap_or_default();
     let settings = Settings {
         teams_in: Some(Place::Background),
+        agent: before.agent,
+        agent_command: before.agent_command,
+        agent_key_variable: before.agent_key_variable,
+        agents: before.agents,
         ..Settings::default()
     };
     settings.save(home)?;
@@ -180,11 +187,58 @@ fn no_way_in(agent: &Agent) -> String {
     )
 }
 
+/// Asks which agent's key is meant, when the roles don't all use one.
+fn whose_key(
+    mut agents: Vec<(Agent, Vec<Role>)>,
+    input: &mut dyn BufRead,
+    out: &mut dyn Write,
+) -> Result<Option<Agent>, String> {
+    let mut menu = "Rally uses more than one agent that takes a key. Whose key?\n".to_owned();
+    for (at, (agent, roles)) in agents.iter().enumerate() {
+        let roles: Vec<&str> = roles.iter().map(|role| role.said()).collect();
+        menu += &format!(
+            "  {}  {}, for {}\n",
+            at + 1,
+            agent.name(),
+            roles.join(" and ")
+        );
+    }
+    say(out, &menu)?;
+    loop {
+        say(out, "Type a number > ")?;
+        let mut line = String::new();
+        let got = input.read_line(&mut line).map_err(cant_read)?;
+        match line.trim() {
+            "q" | "quit" => return Ok(None),
+            _ if got == 0 => return Ok(None),
+            typed => match typed.parse::<usize>() {
+                Ok(at) if (1..=agents.len()).contains(&at) => {
+                    return Ok(Some(agents.remove(at - 1).0));
+                }
+                _ => say(
+                    out,
+                    &format!("Please type a number from 1 to {}.\n", agents.len()),
+                )?,
+            },
+        }
+    }
+}
+
 /// `rally key`: adds, replaces or removes the key.
 pub fn change_key(home: &Home) -> Result<(), String> {
     let settings = Settings::load(home)?.unwrap_or_default();
-    let agent = chosen(&settings);
-    if matches!(agent, Agent::Own(_)) && settings.agent_key_variable.is_none() {
+    let mut out = std::io::stdout();
+    let mut input = std::io::stdin().lock();
+    let mut with_a_key = settings.with_a_key()?;
+    let agent = match with_a_key.len() {
+        0 => chosen(&settings),
+        1 => with_a_key.remove(0).0,
+        _ => match whose_key(with_a_key, &mut input, &mut out)? {
+            Some(agent) => agent,
+            None => return say(&mut out, "Nothing was changed.\n"),
+        },
+    };
+    if matches!(&agent, Agent::Own(own) if own.key_variable.is_none()) {
         return Err(
             "Rally doesn't know which variable your agent reads its key from. Type `rally setup`, \
              which asks for both"
@@ -198,7 +252,6 @@ pub fn change_key(home: &Home) -> Result<(), String> {
         ));
     }
     let kept = key::kept(home, kept_as);
-    let mut out = std::io::stdout();
     say(
         &mut out,
         &if kept {
@@ -213,7 +266,6 @@ pub fn change_key(home: &Home) -> Result<(), String> {
             )
         },
     )?;
-    let mut input = std::io::stdin().lock();
     let changed = loop {
         let typed = hidden_line(
             "Enter = leave it as it is > ",
@@ -1262,5 +1314,61 @@ mod tests {
         };
         assert_eq!(defaults(&home).unwrap(), wanted);
         assert_eq!(Settings::load(&home).unwrap(), Some(wanted));
+    }
+
+    /// RAL-359: nor is an agent the person chose changed back to ours.
+    #[test]
+    fn yes_keeps_the_agents_that_were_chosen() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().join("r"));
+        let text = r#"{"agent": "other", "agent_command": ["mine", "-x"], "agent_key_variable": "MINE", "teams": 7,
+            "agents": {"teams": {"agent": "other", "command": ["theirs"], "key_variable": "THEIRS"}}}"#;
+        let given: Settings = serde_json::from_str(text).unwrap();
+        given.save(&home).unwrap();
+        let wanted = Settings {
+            teams: Settings::default().teams,
+            teams_in: Some(Place::Background),
+            ..given
+        };
+        assert_eq!(defaults(&home).unwrap(), wanted);
+        assert_eq!(Settings::load(&home).unwrap(), Some(wanted));
+        // Settings that can't be read are what it's there to replace.
+        std::fs::write(home.settings_file(), "{").unwrap();
+        assert!(defaults(&home).is_ok());
+    }
+
+    #[test]
+    fn a_key_is_for_the_agent_that_was_picked() {
+        let settings: Settings = serde_json::from_str(
+            r#"{"agent": "codex", "agents": {"watchman": {"agent": "claude"},
+                "teams": {"agent": "other", "command": ["theirs"], "key_variable": "THEIRS"}}}"#,
+        )
+        .unwrap();
+        let ask = |typed: &str| {
+            let mut out = Vec::new();
+            let agents = settings.with_a_key().unwrap();
+            let agent = whose_key(agents, &mut typed.as_bytes(), &mut out).unwrap();
+            let agent = agent.map(|agent| agent.key_name().to_owned());
+            (agent, String::from_utf8(out).unwrap())
+        };
+        let (agent, out) = ask("\n3\n2\n");
+        assert_eq!(agent.as_deref(), Some("other-teams"));
+        assert!(
+            out.contains("  1  Claude Code, for the Watchman\n  2  theirs, for the teams\n"),
+            "{out}"
+        );
+        assert_eq!(
+            out.matches("Please type a number from 1 to 2.").count(),
+            2,
+            "{out}"
+        );
+        assert_eq!(ask("1\n").0.as_deref(), Some("claude"));
+        assert_eq!((ask("q\n").0, ask("").0), (None, None));
+        let one = Settings::default().with_a_key().unwrap();
+        assert_eq!(
+            (one.len(), one[0].1.len()),
+            (1, 3),
+            "one agent for all is asked nothing"
+        );
     }
 }

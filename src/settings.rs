@@ -68,6 +68,15 @@ pub enum Role {
 impl Role {
     pub const ALL: [Self; 3] = [Self::Watchman, Self::Lamplighter, Self::Teams];
 
+    /// Its name in a sentence.
+    pub fn said(self) -> &'static str {
+        match self {
+            Self::Watchman => "the Watchman",
+            Self::Lamplighter => "the Lamplighter",
+            Self::Teams => "the teams",
+        }
+    }
+
     /// The role of the agent called `who`.
     pub fn of(who: &str) -> Self {
         match who {
@@ -202,6 +211,24 @@ impl Settings {
             }
         }
         Ok(used)
+    }
+
+    /// The agents Rally can give a key, each with the roles that would use it.
+    pub fn with_a_key(&self) -> Result<Vec<(Agent, Vec<Role>)>, String> {
+        let mut found: Vec<(Agent, Vec<Role>)> = Vec::new();
+        for role in Role::ALL {
+            let agent = self.agent_in(role)?;
+            let takes = match &agent {
+                Agent::Own(own) => own.key_variable.is_some(),
+                Agent::Known(_) => agent.takes_key(),
+            };
+            match found.iter_mut().find(|(other, _)| *other == agent) {
+                Some((_, roles)) => roles.push(role),
+                None if takes => found.push((agent, vec![role])),
+                None => {}
+            }
+        }
+        Ok(found)
     }
 
     /// The saved settings, or `None` when Rally isn't set up yet.

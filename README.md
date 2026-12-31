@@ -260,7 +260,7 @@ What Rally knows about each is in one data file, [`agents/claude.toml`](agents/c
 [`agents/codex.toml`](agents/codex.toml), which lists what a first real run has to check, in the format of
 [docs/agent-files.md](docs/agent-files.md). Each role can run a different agent, set as `agents` in
 [`settings.json`](#configuration). A role whose agent is changed starts a new conversation: nothing is handed over yet but its role and what
-the ledger holds. `rally key` is for the agent in `agent` only.
+the ledger holds. When the roles use more than one agent that takes a key, `rally key` asks whose it is.
 
 The first time in a folder, Claude Code asks whether to trust it. A No closes the Watchman's session, and `rally` starts it
 again.
@@ -297,7 +297,7 @@ content security policy allows no inline script. See [docs/web.md](docs/web.md).
 
 ## Configuration
 
-`rally setup` asks the questions again, and `rally key` adds, replaces or removes an API key. Sessions read the
+`rally setup` asks the questions again (`rally setup --yes` takes the defaults and keeps the agents), and `rally key` adds, replaces or removes an API key. Sessions read the
 answers when they start, so `rally stop` and then `rally` puts either change in every session.
 
 | `settings.json` | Values | Default |
