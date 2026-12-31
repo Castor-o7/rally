@@ -53,7 +53,7 @@ to sign in or to trust the folder. Rally can't see what it asks.
 
 It knows of a question when the agent has a hook that tells it, and its [agent file](agent-files.md) names that hook.
 With Claude Code it takes about ten seconds. Codex's file names one too, which needs you to trust Rally's hooks, and
-nobody has tried it yet. It won't see:
+that hasn't been tried with a model that answers. It won't see:
 
 - a team that asks something in plain text and ends its turn. Its role tells it to use the inbox instead
 - anything, if your or your company's settings turn hooks off. Rally's messages don't reach the agents then either
