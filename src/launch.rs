@@ -588,12 +588,14 @@ pub fn status_words(status: &Value) -> String {
         };
         let who = text(&agent["name"]);
         let how = if let Some(at) = agent["waiting_for_you"]["at_ms"].as_i64() {
-            let what = if agent["waiting_for_you"]["kind"] == prompts::NOT_BEGUN {
-                "started, but not begun,"
+            if agent["waiting_for_you"]["kind"] == prompts::NOT_BEGUN {
+                format!("{how}; its session hasn't begun")
             } else {
-                "stopped at a question for you"
-            };
-            format!("{how}, {what} {}", ago(now_ms() - at))
+                format!(
+                    "{how}, stopped at a question for you {}",
+                    ago(now_ms() - at)
+                )
+            }
         } else if agent["ok"] == json!(true)
             && agent["on_a_screen"] == json!(false)
             && agent["prompts_seen"] == json!(false)

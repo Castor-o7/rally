@@ -801,7 +801,7 @@ fn a_team_that_never_begins_says_so() {
         assert!(Instant::now() < until, "{status}");
         std::thread::sleep(Duration::from_millis(500));
     };
-    assert!(status.contains("started, but not begun"), "{status}");
+    assert!(status.contains("its session hasn't begun"), "{status}");
     // The Watchman's hooks never ran either, but it has written its conversation: with hooks off nobody is told of it.
     assert!(!status.contains("watchman hasn't begun"), "{status}");
     // The person answers, and its session begins: Claude Code runs what Rally gave it for that.
