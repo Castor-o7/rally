@@ -1,10 +1,9 @@
 # Rally roadmap
 
-Goal: if Muster is the musculature of the network, Rally is the bones. Rally is the ledger of the
-current and past state of the muster's teams. The watchman uses it to verify work, see what each team
-has achieved and what it's facing, unblock teams, and plan, while respecting each team. Security of the
-information and the environment runs through all of it. A visually appealing web app shows the current
-ledger and past ones.
+Goal: if Muster is the musculature of the network, Rally is the bones. Rally is the ledger of the current and past
+state of the agents' teams. The watchman uses it to verify work, see what each team has achieved and what it's facing,
+unblock teams, and plan, while respecting each team. Security of the information and the environment runs through all
+of it. A visually appealing web app shows the current ledger and past ones.
 
 IDs are permanent. Don't reuse or renumber them, so they aren't in numeric order below. A story without
 a "done when" line isn't ready to claim.
