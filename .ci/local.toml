@@ -29,6 +29,8 @@ if [ -n "${CI_LOCAL_SHA:-}" ]; then
 fi
 # ci-local's own tests; the hosted check job runs the same command (RAL-255).
 python3 -m unittest discover -s scripts/ci-local
+# Murph's test limit counting what a test starts (RAL-377): scratch folders and its own short programs.
+python3 -W error::ResourceWarning -m unittest scripts/murph/test_murph_test_count.py
 PATH="$CI_PG_BIN:$PATH" RALLY_TEST_BIN="$CARGO_TARGET_DIR/debug/rally" scripts/murph/test_db_backup.sh
 # The README's "Try it" block, run as it's written (RAL-272).
 PATH="$CI_PG_BIN:$PATH" scripts/try-readme.sh "$CARGO_TARGET_DIR/debug/rally"
