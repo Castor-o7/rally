@@ -1,0 +1,49 @@
+#!/bin/bash
+# Murph's machine-wide limit on test programs (lamplighter, 2026-12-30; RAL-377). Set as cargo's `runner`, so every
+# `cargo test` on the computer, a person's, a team's or CI's, starts each test program through it: murph-test-runner <program> <args...>
+# - At most MURPH_TEST_SLOTS (3) test programs run at once on the whole computer. This shell holds the slot's lock, not the
+#   program, so a database or browser that a test leaves behind doesn't keep the slot.
+# - While others run, one more waits until there is room for it. Room counts everything the tests started (RAL-377): each
+#   test program gets MURPH_TEST_ID in its environment, its scratch Rally, panes, agents and database inherit it, and
+#   murph_test_count.py (beside this file) adds up what each such family holds and has yet to take. Without that file, or
+#   if it fails, room is a quarter of the memory available, as before. One alone always may run.
+# - Only test programs wait (cargo puts them in deps/): `cargo run` doesn't, nor a test that starts cargo itself.
+set -u
+case ${1:-} in */deps/*) ;; *) exec "$@" ;; esac
+[ -z "${MURPH_TEST_HELD:-}" ] || exec "$@"
+export MURPH_TEST_HELD=1
+slots=${MURPH_TEST_SLOTS:-3}
+dir=${MURPH_TEST_DIR:-${XDG_RUNTIME_DIR:-/tmp}/murph-test-slots}
+mkdir -p "$dir" 2>/dev/null || exec "$@"
+name=${1##*/}; name=${name%-*}
+count=${MURPH_TEST_COUNT:-$(dirname "$(readlink -f "$0")")/murph_test_count.py}
+[ -r "$count" ] || count=
+said=
+while :; do
+  mine=; busy=0
+  for ((n = 0; n < slots; n++)); do
+    exec 8>"$dir/slot$n" || exec "$@"
+    if flock -n 8; then [ -n "$mine" ] || { mine=$n; exec 9>&8; }; else busy=$((busy + 1)); fi
+    exec 8>&-
+  done
+  room=1; why=
+  if [ -n "$mine" ] && [ "$busy" != 0 ]; then
+    code=2
+    [ -z "$count" ] || { why=$(python3 -I "$count" room "$name" 2>/dev/null 9>&-); code=$?; }
+    case $code in
+      0) ;;
+      1) room=0 ;;
+      *) why=; room=$(awk '/^MemTotal:/{t=$2}/^MemAvailable:/{a=$2}END{print (a*4>=t)?1:0}' /proc/meminfo) ;;
+    esac
+  fi
+  if [ -n "$mine" ] && [ "$room" = 1 ]; then
+    started=$(sed 's/^.*) //' "/proc/$$/stat" | awk '{print $20}')     # when this shell started: pids come round again
+    export MURPH_TEST_ID="$$-$started" MURPH_TEST_NAME="$name"
+    [ -z "$count" ] || env -u MURPH_TEST_ID python3 -I "$count" watch "$MURPH_TEST_ID" "$name" $$ 9>&- >/dev/null 2>&1 </dev/null &
+    nice -n 5 ionice -c2 -n6 "$@" 9>&-
+    exit
+  fi
+  [ -z "$mine" ] || exec 9>&-
+  [ -n "$said" ] || { echo "murph: waiting for a test slot ($busy of $slots busy${why:+; $why})" >&2; said=1; }
+  sleep 0.$((RANDOM % 5 + 3))
+done
