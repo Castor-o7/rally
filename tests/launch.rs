@@ -48,7 +48,8 @@ impl Trial {
             ("marshal-daemon", MARSHAL),
             ("marshal-shim", MARSHAL),
             ("xdg-open", BROWSER),
-            ("xterm", "#!/bin/sh\nexec sleep 300\n"),
+            // A window in a process group of its own, which neither `rally stop` nor tmux ends: so it closes by itself.
+            ("xterm", "#!/bin/sh\n"),
         ] {
             let program = trial.path("bin").join(name);
             std::fs::write(&program, text).unwrap();
